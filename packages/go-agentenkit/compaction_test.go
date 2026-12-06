@@ -17,7 +17,7 @@ import (
 
 // Workstream E: a summary covers what it summarized, so the prompt stops
 // carrying it, a thread compacts once per time it outgrows the trigger, and
-// the kept tail starts at a user turn. The same cases run in the TS package
+// the kept tail never opens on a tool result. The same cases run in the TS package
 // (test/compaction.test.ts).
 
 // summarizingModel answers every streamed call "ok" and every summary
@@ -120,7 +120,7 @@ func TestCompaction_TheSummaryIsBilledToTheRunItServed(t *testing.T) {
 	t.Fatal("no compaction call recorded")
 }
 
-func TestCompaction_TheKeptTailStartsAtAUserTurn(t *testing.T) {
+func TestCompaction_TheKeptTailNeverOpensOnAToolResult(t *testing.T) {
 	h, _, _ := compactingRuntime(t)
 	deps := h.rt.Ports(nil)
 	th, _ := h.storage.Threads().Create(h.ctx, ports.ThreadInit{}, agentenkit.StorageContext{})
@@ -132,7 +132,7 @@ func TestCompaction_TheKeptTailStartsAtAUserTurn(t *testing.T) {
 	big := strings.Repeat("y", 2_400)
 	add(ports.RoleUser, core.TextContent("first "+big))
 	add(ports.RoleUser, core.TextContent("second "+big))
-	add(ports.RoleAssistant, core.PartsContent([]core.ContentPart{{Type: "tool-call", ToolCallID: "c1", ToolName: "lookup", Args: json.RawMessage(`{"q":"` + strings.Repeat("q", 300) + `"}`)}}))
+	add(ports.RoleAssistant, core.PartsContent([]core.ContentPart{{Type: "tool-call", ToolCallID: "c1", ToolName: "lookup", Args: json.RawMessage(`{"q":"` + strings.Repeat("q", 600) + `"}`)}}))
 	// A result that fits the tail on its own, with its call just outside it.
 	add(ports.RoleTool, core.ToolResultContent("c1", "lookup", strings.Repeat("z", 1_300)))
 	add(ports.RoleAssistant, core.TextContent("looked it up"))
@@ -142,8 +142,14 @@ func TestCompaction_TheKeptTailStartsAtAUserTurn(t *testing.T) {
 		t.Fatal(err)
 	}
 	mustEqual(t, out[0].Role, ports.RoleSystem, "the summary leads")
-	mustEqual(t, out[1].Role, ports.RoleUser, "the tail starts at a user turn")
-	mustEqual(t, len(out), 2, "summary + the last user turn")
+	mustEqual(t, out[1].Role, ports.RoleAssistant, "the tail starts at the next step, not on the result")
+	mustEqual(t, len(out), 3, "summary + the last step + the last user turn")
+	// Sent to a provider, a summary followed by an assistant turn goes as a
+	// user turn: Anthropic and Google refuse a list that opens on the model.
+	prompt := agentenkit.MessagesFromDTOs(out)
+	mustEqual(t, prompt[0].Role, provider.RoleUser, "the summary goes as a user turn")
+	// Followed by a user turn, it stays a system message, as before.
+	mustEqual(t, agentenkit.MessagesFromDTOs([]ports.MessageDTO{out[0], out[2]})[0].Role, provider.RoleSystem, "a summary before a user turn")
 }
 
 func TestCompaction_ASummaryFromBeforeTheCoverMarkIsLeftOut(t *testing.T) {

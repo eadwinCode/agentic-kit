@@ -135,7 +135,7 @@ export {
 } from './core/hitl.js';
 export { reclaimIfOrphaned } from './core/reclaim.js';
 export {
-  contextBudget, contextUsage, compactContext, isContextOverflow, CONTEXT_TOKEN_CEILING, type CompactOptions,
+  contextBudget, contextUsage, compactContext, compactionLine, historyTokens, isContextOverflow, CONTEXT_TOKEN_CEILING, type CompactOptions,
 } from './core/context.js';
 export { Semaphore, runNestedAgent, spawnSubagentTool, type SubagentCtx } from './core/subagent.js';
 export { run } from './core/run.js';

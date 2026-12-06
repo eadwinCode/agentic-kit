@@ -373,13 +373,41 @@ func anthropicReasoning(signature, data string, stored map[string]any) map[strin
 }
 
 // MessagesFromDTOs converts a stored history into goai messages.
+//
+// A compaction summary goes as a system message when a user turn follows
+// it. When the kept tail opens on an assistant turn instead (a cut in the
+// middle of a run), the summary goes as a user turn: Anthropic and Google
+// take system text out of the message list, and both refuse a list that
+// opens on the model's own turn.
 func MessagesFromDTOs(rows []ports.MessageDTO) []provider.Message {
 	out := make([]provider.Message, 0, len(rows))
-	for _, r := range rows {
-		out = append(out, MessageFromDTO(r))
+	for i, r := range rows {
+		m := MessageFromDTO(r)
+		if _, isSummary := summaryOf(r); isSummary && (i+1 == len(rows) || rows[i+1].Role != ports.RoleUser) {
+			m = summaryUserTurn(m)
+		}
+		out = append(out, m)
 	}
 	return out
 }
+
+// summaryUserTurn is a summary message sent as a user turn, marked so the
+// model reads it as a record of the past, not a new request.
+func summaryUserTurn(summary provider.Message) provider.Message {
+	text := ""
+	for _, p := range summary.Content {
+		if p.Type == provider.PartText {
+			text += p.Text
+		}
+	}
+	return provider.Message{Role: provider.RoleUser, Content: []provider.Part{{
+		Type: provider.PartText, Text: summaryTurnPrefix + text,
+	}}}
+}
+
+// summaryTurnPrefix opens a summary sent as a user turn. The TS package uses
+// the same words.
+const summaryTurnPrefix = "Summary of the conversation so far (earlier turns were compacted into it):\n\n"
 
 // RepairDanglingToolCalls closes every assistant tool call that has no tool
 // result before the next turn, with a synthetic result saying so. It also

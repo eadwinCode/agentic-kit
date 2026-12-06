@@ -1,7 +1,7 @@
 import type { RunFinishInfo, RuntimePorts } from '../ports/runtime.js';
 import type { ExecutionState, JobKind, ProviderOptions, ResumeInfo, RunPatch, UsageTotals } from './types.js';
 import { wireId } from './types.js';
-import { compactContext, isContextOverflow } from './context.js';
+import { compactContext, compactionLine, historyTokens, isContextOverflow } from './context.js';
 import type { TokenAttribution } from './usage.js';
 import { markPromptCaching } from './cache.js';
 import { promptMessages, repairDanglingToolCalls } from './messages.js';
@@ -835,20 +835,26 @@ export async function execute(
         // §3.3) and runs the loop. `force` compacts whatever the estimate
         // says; `steps` is how many steps are left.
         const progress: { steps: number; attribution?: TokenAttribution } = { steps: 0 };
-        const compactAndRun = async (force: boolean, steps: number) => {
+        // Compacts the stored history (§2.6) and builds the prompt from it,
+        // with its size.
+        const compact = async (opts: { force?: boolean; due?: boolean }) => {
           const history = await compactContext(deps, threadId, input.model, {
             runId,
             abortSignal: abort.signal,
             ledger,
-            force,
+            ...opts,
           });
-
           // Prompt caching (§2.6): stamp the stable prefix once — appended step
           // messages extend the prompt without invalidating the breakpoints.
           let messages = repairDanglingToolCalls(promptMessages(history) as any[]);
           if (deps.config.promptCaching) {
             messages = markPromptCaching(messages);
           }
+          return { messages, tokens: historyTokens(history) };
+        };
+        const { line, tail } = compactionLine(deps, input.model);
+        const compactAndRun = async (force: boolean, steps: number) => {
+          const { messages, tokens } = await compact({ force });
 
           progress.steps = 0;
           return runLoop(
@@ -887,6 +893,9 @@ export async function execute(
                 userArgs.onChunk?.({ chunk }); // the user callback sees every raw chunk
               },
               progress,
+              // The same check between steps, so one long run cannot grow past
+              // the window as its tool results pile up.
+              compaction: { tokens, line, tail, compact: () => compact({ due: true }) },
             },
             ledger,
           );

@@ -268,6 +268,33 @@ export interface LoopInput {
   /** Kept up to date with the steps this loop has saved and the tokens it
    *  spent, so a caller still knows both when the loop throws part way. */
   progress?: { steps: number; attribution?: TokenAttribution };
+  /** Keeps the prompt under the compaction line between steps (§2.6).
+   *  Absent never compacts inside the loop (a nested run). */
+  compaction?: StepCompaction;
+}
+
+/** What the loop needs to compact a thread between the steps of one run, not
+ *  only when the run starts (§2.6). Without it, a long run grows past the
+ *  window step by step as tool calls and results pile up.
+ *
+ *  It compacts rarely and in big pieces: only once the prompt is past the
+ *  line, and then down to the kept tail, so the cached prompt prefix holds
+ *  for many steps in between. */
+export interface StepCompaction {
+  /** The size of the prompt the loop starts with, counted the way
+   *  compactContext counts the stored history (see historyTokens). */
+  tokens: number;
+  /** The size past which the thread compacts (see compactionLine). */
+  line: number;
+  /** How much a compaction keeps word for word. After a compaction that could
+   *  not get under the line, the prompt must grow by this much before the
+   *  next try, so a step larger than the tail never makes the loop compact on
+   *  every step. */
+  tail: number;
+  /** Summarizes the stored history and returns the new prompt and its size.
+   *  The loop saves every step before the next one, so the stored history is
+   *  the prompt the loop holds. */
+  compact: () => Promise<{ messages: Array<any>; tokens: number }>;
 }
 
 export interface LoopOutcome {
@@ -324,6 +351,13 @@ export async function runLoop(
   let parkedToolCallId: string | undefined;
   let stepsLeft = input.maxSteps;
   let stepsRun = 0;
+  // The prompt's size, and the size at which it next compacts. A prompt that
+  // starts past the line was already compacted as far as it goes when the run
+  // started, so it waits to grow by a tail's worth first.
+  let promptTokens = input.compaction?.tokens ?? 0;
+  let compactAt = input.compaction
+    ? promptTokens > input.compaction.line ? promptTokens + input.compaction.tail : input.compaction.line
+    : 0;
   let costExhausted = false;
   let tokenExhausted = false;
   let interrupted = false;
@@ -487,6 +521,7 @@ export async function runLoop(
         content: m.content,
         agentId: input.agentId,
       });
+      promptTokens += estimateTokens(m.content);
     }
     input.messages.push(...step.responseMessages);
 
@@ -622,6 +657,33 @@ export async function runLoop(
     // 'tool-calls' → the SDK executed the step's tools; the loop feeds the
     // results back. Anything else ('stop', 'length', …) ends the run.
     if (step.finishReason !== 'tool-calls') break;
+
+    // The next step's prompt is past the line: compact before sending it.
+    const c = input.compaction;
+    if (c && stepsLeft > 0 && promptTokens > compactAt && !input.abortSignal.aborted) {
+      if (input.fenced?.()) throw new RunLockLostError(); // the summary is a write too
+      let compacted: { messages: Array<any>; tokens: number };
+      try {
+        compacted = await c.compact();
+      } catch (err) {
+        if (input.abortSignal.aborted) break; // a stop during the summary call
+        throw err;
+      }
+      // In place: the caller holds this array.
+      input.messages.splice(0, input.messages.length, ...compacted.messages);
+      promptTokens = compacted.tokens;
+      compactAt = c.line;
+      if (compacted.tokens > c.line) {
+        // What is left is the latest step or two, and they alone are past the
+        // line. The call goes as it is and the provider decides; the next try
+        // waits until there is more to cut.
+        compactAt = compacted.tokens + c.tail;
+        ((deps.log ?? console) as { warn?: (m: string, ...r: unknown[]) => void }).warn?.(
+          'prompt still past the compaction line after compacting between steps', {
+            threadId, runId: input.runId, estimatedTokens: compacted.tokens, lineTokens: c.line,
+          });
+      }
+    }
   }
 
   return {

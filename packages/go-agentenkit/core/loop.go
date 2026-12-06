@@ -453,6 +453,33 @@ type LoopInput struct {
 	// State is the run's state, handed to SystemFn (§2.10).
 	State             ports.AgentRunState
 	CacheSystemPrompt bool
+	// Compaction keeps the prompt under the compaction line between steps
+	// (§2.6). Nil never compacts inside the loop (a nested run).
+	Compaction *StepCompaction
+}
+
+// StepCompaction is what the loop needs to compact a thread between the
+// steps of one run, not only when the run starts (§2.6). Without it, a long
+// run grows past the window step by step as tool calls and results pile up.
+//
+// It compacts rarely and in big pieces: only once the prompt is past the
+// line, and then down to the kept tail, so the cached prompt prefix holds
+// for many steps in between.
+type StepCompaction struct {
+	// Tokens is the size of the prompt the loop starts with, counted the way
+	// CompactContext counts the stored history (see HistoryTokens).
+	Tokens int
+	// Line is the size past which the thread compacts (see CompactionLine).
+	Line int
+	// Tail is how much a compaction keeps word for word. After a compaction
+	// that could not get under the line, the prompt must grow by this much
+	// before the next try, so a step larger than the tail never makes the
+	// loop compact on every step.
+	Tail int
+	// Compact summarizes the stored history and returns the new prompt and
+	// its size. The loop saves every step before the next one, so the stored
+	// history is the prompt the loop holds.
+	Compact func(ctx context.Context) ([]provider.Message, int, error)
 }
 
 // LoopOutcome is how a loop ended.
@@ -526,6 +553,16 @@ func RunLoop(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 	}
 	messages := input.Messages
 	stepsLeft := input.MaxSteps
+	// The prompt's size, and the size at which it next compacts. A prompt
+	// that starts past the line was already compacted as far as it goes when
+	// the run started, so it waits to grow by a tail's worth first.
+	var promptTokens, compactAt int
+	if c := input.Compaction; c != nil {
+		promptTokens, compactAt = c.Tokens, c.Line
+		if promptTokens > c.Line {
+			compactAt = promptTokens + c.Tail
+		}
+	}
 	// The input count of the last finished call. A call cut off before its
 	// finish never reports one, and its prompt was the same size as the
 	// previous step's plus a little, so this is the honest floor to bill.
@@ -642,11 +679,13 @@ func RunLoop(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 			if !keep {
 				continue
 			}
+			content := ContentFromMessage(persisted)
 			if _, err := deps.Storage.Messages.Append(ctx, threadID, ports.NewMessage{
-				Role: ports.MessageRole(m.Role), Content: ContentFromMessage(persisted), AgentID: input.AgentID,
+				Role: ports.MessageRole(m.Role), Content: content, AgentID: input.AgentID,
 			}); err != nil {
 				return out, err
 			}
+			promptTokens += estimateTokens(content)
 		}
 		messages = append(messages, step.ResponseMessages...)
 
@@ -796,6 +835,29 @@ func RunLoop(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 		// results back. Anything else (stop, length, …) ends the run.
 		if step.FinishReason != provider.FinishToolCalls {
 			break
+		}
+
+		// The next step's prompt is past the line: compact before sending it.
+		if c := input.Compaction; c != nil && stepsLeft > 0 && promptTokens > compactAt && !aborted() {
+			if input.Fenced != nil && input.Fenced() {
+				return out, ErrRunLockLost // the summary is a write too
+			}
+			compacted, tokens, err := c.Compact(ctx)
+			if err != nil {
+				if aborted() {
+					break // a stop during the summary call
+				}
+				return out, err
+			}
+			messages, promptTokens, compactAt = compacted, tokens, c.Line
+			if tokens > c.Line {
+				// What is left is the latest step or two, and they alone are
+				// past the line. The call goes as it is and the provider
+				// decides; the next try waits until there is more to cut.
+				compactAt = tokens + c.Tail
+				Logger(deps).Warn("prompt still past the compaction line after compacting between steps",
+					"thread", threadID, "run", input.RunID, "estimatedTokens", tokens, "lineTokens", c.Line)
+			}
 		}
 	}
 

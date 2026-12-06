@@ -76,9 +76,23 @@ export function promptHistory<T extends { id: string; content: unknown }>(histor
   return coveredAt >= 0 ? [history[latest]!, ...rest] : rest;
 }
 
-/** `promptMessage` over a whole history. */
+/** `promptMessage` over a whole history.
+ *
+ *  A compaction summary goes as a system message when a user turn follows it.
+ *  When the kept tail opens on an assistant turn instead (a cut in the middle
+ *  of a run), the summary goes as a user turn: Anthropic and Google take
+ *  system text out of the message list, and both refuse a list that opens on
+ *  the model's own turn. */
 export const promptMessages = (messages: Array<{ role: string; content: unknown }>) =>
-  messages.map(promptMessage);
+  messages.map((m, i) => {
+    const out = promptMessage(m);
+    if (!summaryOf(m) || messages[i + 1]?.role === 'user') return out;
+    return { role: 'user', content: SUMMARY_TURN_PREFIX + String(out.content) };
+  });
+
+/** Opens a summary sent as a user turn, so the model reads it as a record of
+ *  the past, not a new request. The Go package uses the same words. */
+const SUMMARY_TURN_PREFIX = 'Summary of the conversation so far (earlier turns were compacted into it):\n\n';
 
 export const DANGLING_CALL_RESULT = {
   cancelled: true,

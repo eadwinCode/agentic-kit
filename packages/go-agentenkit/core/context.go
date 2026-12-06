@@ -74,22 +74,39 @@ func EstimateMessages(messages []provider.Message) int {
 // ContextUsage is the read-only view of the §2.6 budget math: what
 // CompactContext would see on the next run, without summarizing anything.
 func ContextUsage(ctx context.Context, deps ports.RuntimePorts, threadID, model string) (ports.ContextUsage, error) {
-	budget := ContextBudget(deps, model) - deps.Config.ContextOutputReserveTokens
+	budget, line, _ := CompactionLine(deps, model)
 	// The main agent's stream only: a nested run's turns are its own (§2.7)
 	history, err := deps.Storage.Messages.List(ctx, threadID, ports.MainAgent)
 	if err != nil {
 		return ports.ContextUsage{}, err
 	}
 	history = PromptHistory(history)
+	return ports.ContextUsage{
+		UsedTokens: HistoryTokens(history), BudgetTokens: budget,
+		CompactAtTokens: line,
+		Messages:        len(history),
+	}, nil
+}
+
+// CompactionLine is the §2.6 math in one place. budget is what the prompt
+// may hold (the model's window less room for the answer), line is the size
+// past which a thread compacts, and tail is how much a compaction keeps word
+// for word.
+func CompactionLine(deps ports.RuntimePorts, model string) (budget, line, tail int) {
+	budget = ContextBudget(deps, model) - deps.Config.ContextOutputReserveTokens
+	line = int(float64(budget) * deps.Config.CompactionTrigger)
+	tail = int(float64(budget) * deps.Config.ContextTailShare)
+	return budget, line, tail
+}
+
+// HistoryTokens is the size of a stored history, counted the way compaction
+// counts it.
+func HistoryTokens(history []ports.MessageDTO) int {
 	used := 0
 	for _, m := range history {
 		used += estimateTokens(m.Content)
 	}
-	return ports.ContextUsage{
-		UsedTokens: used, BudgetTokens: budget,
-		CompactAtTokens: int(float64(budget) * deps.Config.CompactionTrigger),
-		Messages:        len(history),
-	}, nil
+	return used
 }
 
 // CompactOptions is what a compaction needs to know about the run it serves.
@@ -104,9 +121,13 @@ type CompactOptions struct {
 	// run's caps like any other call. Nil records the row on its own.
 	Ledger *RunLedger
 	// Force compacts whatever the history's size: everything older than the
-	// recent tail goes into the summary. Used when a provider has refused a
+	// latest step goes into the summary. Used when a provider has refused a
 	// prompt as too long, and for a compaction someone asked for.
 	Force bool
+	// Due says the caller has already found the prompt past the line (the
+	// check between a run's steps), so the size is not measured again. The
+	// kept tail is the usual share.
+	Due bool
 }
 
 // CompactContext returns a history guaranteed to fit the model's budget.
@@ -117,7 +138,7 @@ type CompactOptions struct {
 // the summary and only what came after (see PromptHistory), so a thread
 // compacts once each time it grows past the trigger, not on every run.
 func CompactContext(ctx context.Context, deps ports.RuntimePorts, threadID, model string, opts CompactOptions) ([]ports.MessageDTO, error) {
-	budget := ContextBudget(deps, model) - deps.Config.ContextOutputReserveTokens
+	budget, line, tailBudget := CompactionLine(deps, model)
 	// Scoped to the main agent: unscoped, delegated turns would be compacted
 	// into, and then fed back through, the parent's prompt (§2.7)
 	stored, err := deps.Storage.Messages.List(ctx, threadID, ports.MainAgent)
@@ -125,35 +146,32 @@ func CompactContext(ctx context.Context, deps ports.RuntimePorts, threadID, mode
 		return nil, err
 	}
 	history := PromptHistory(stored)
-	total := 0
-	for _, m := range history {
-		total += estimateTokens(m.Content)
-	}
-	if !opts.Force && float64(total) <= float64(budget)*deps.Config.CompactionTrigger {
+	total := HistoryTokens(history)
+	if !opts.Force && !opts.Due && total <= line {
 		return history, nil
 	}
 
 	// Keep the most recent tail verbatim ...
-	tailBudget := float64(budget) * deps.Config.ContextTailShare
 	tailStart := len(history)
 	tailTokens := 0
 	for i := len(history) - 1; i >= 0; i-- {
 		t := estimateTokens(history[i].Content)
-		if float64(tailTokens+t) > tailBudget {
+		if tailTokens+t > tailBudget {
 			break
 		}
 		tailStart = i
 		tailTokens += t
 	}
-	// ... starting at a user turn. Cut anywhere else and the tail can open on
-	// a tool result whose call went into the summary, which no provider
-	// accepts. The first user turn inside the budget, or failing that the
-	// last one before it.
-	tailStart = userTurnAtOrAfter(history, tailStart)
+	// ... starting at a step boundary: a user turn, or an assistant turn
+	// (all results of the step before it come before it). Cut anywhere else
+	// and the tail can open on a tool result whose call went into the
+	// summary, which no provider accepts. Cutting before an assistant turn
+	// lets one long run be shrunk part way through, not only between runs.
+	tailStart = stepStartAtOrAfter(history, tailStart)
 	if opts.Force {
 		// Forced (a refusal, or asked for): the tail share is what proved
-		// too much, so only the latest user turn stays verbatim.
-		tailStart = userTurnAtOrAfter(history, len(history))
+		// too much, so only the latest step stays verbatim.
+		tailStart = stepStartAtOrAfter(history, len(history))
 	}
 	older := history[:tailStart]
 	tail := history[tailStart:]
@@ -194,13 +212,9 @@ func CompactContext(ctx context.Context, deps ports.RuntimePorts, threadID, mode
 	out = append(out, *summary)
 	out = append(out, tail...)
 	// Still over the window: a tail turn alone is larger than it. The next
-	// run compacts from this summary on, so this never loops; the call goes
+	// compaction starts from this summary, so this never loops; the call goes
 	// as it is and the provider decides, but it is worth saying.
-	used := 0
-	for _, m := range out {
-		used += estimateTokens(m.Content)
-	}
-	warnOverBudget(deps, threadID, used, budget)
+	warnOverBudget(deps, threadID, HistoryTokens(out), budget)
 	return out, nil
 }
 
@@ -212,21 +226,32 @@ func warnOverBudget(deps ports.RuntimePorts, threadID string, used, budget int) 
 	}
 }
 
-// userTurnAtOrAfter moves a tail start onto a user turn: the first one at or
-// after start, or failing that the last one before it. With no user turn at
+// stepStartAtOrAfter moves a tail start onto a step boundary: the first one
+// at or after start, or failing that the last one before it. With none at
 // all, the tail is empty.
-func userTurnAtOrAfter(history []ports.MessageDTO, start int) int {
+func stepStartAtOrAfter(history []ports.MessageDTO, start int) int {
 	for i := start; i < len(history); i++ {
-		if history[i].Role == ports.RoleUser {
+		if isStepStart(history[i]) {
 			return i
 		}
 	}
 	for i := min(start, len(history)) - 1; i >= 0; i-- {
-		if history[i].Role == ports.RoleUser {
+		if isStepStart(history[i]) {
 			return i
 		}
 	}
 	return len(history)
+}
+
+// isStepStart reports whether a tail may open on this message. A user turn
+// may. So may an assistant turn: tool results always follow the call that
+// asked for them, so every result before it answers a call before it too.
+// A tool result never may, and neither may a summary.
+func isStepStart(m ports.MessageDTO) bool {
+	if _, isSummary := summaryOf(m); isSummary {
+		return false
+	}
+	return m.Role == ports.RoleUser || m.Role == ports.RoleAssistant
 }
 
 // contextOverflow matches the "prompt too long" refusals providers send.

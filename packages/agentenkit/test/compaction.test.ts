@@ -7,13 +7,13 @@ import { MemoryAdminStore } from '../src/admin/memory.js';
 import { MemoryBus, MemoryKv, MemoryQueue, MemoryStorage } from '../src/adapters/memory.js';
 import { bindStorage } from '../src/core/state.js';
 import { compactContext } from '../src/core/context.js';
-import { promptHistory } from '../src/core/messages.js';
+import { promptHistory, promptMessages } from '../src/core/messages.js';
 import { resolveConfig } from '../src/core/types.js';
 import type { RuntimePorts } from '../src/ports/runtime.js';
 
 // Workstream E: a summary covers what it summarized, so the prompt stops
 // carrying it, a thread compacts once per time it outgrows the trigger, and
-// the kept tail starts at a user turn. The same cases run in the Go package
+// the kept tail never opens on a tool result. The same cases run in the Go package
 // (compaction_test.go).
 
 /** Answers every streamed call "ok" and every summary request "summary", and
@@ -91,7 +91,7 @@ describe('compaction (§2.6)', () => {
     expect(row?.runId).toBe(compacting.runId);
   });
 
-  it('the kept tail starts at a user turn', async () => {
+  it('the kept tail never opens on a tool result', async () => {
     const r = await compactingRuntime();
     const th = await r.storage.threads.create({});
     const add = (role: string, content: unknown) => r.storage.messages.append(th.id, { role: role as any, content });
@@ -99,14 +99,20 @@ describe('compaction (§2.6)', () => {
     await add('user', `first ${big}`);
     await add('user', `second ${big}`);
     await add('assistant', [
-      { type: 'tool-call', toolCallId: 'c1', toolName: 'lookup', args: { q: 'q'.repeat(300) } },
+      { type: 'tool-call', toolCallId: 'c1', toolName: 'lookup', args: { q: 'q'.repeat(600) } },
     ]);
     // A result that fits the tail on its own, with its call just outside it.
     await add('tool', [{ type: 'tool-result', toolCallId: 'c1', toolName: 'lookup', result: 'z'.repeat(1_300) }]);
     await add('assistant', 'looked it up');
     await add('user', 'third');
     const out = await compactContext(r.ports, th.id, 'gpt-4o');
-    expect(out.map((m) => m.role)).toEqual(['system', 'user']); // summary + the last user turn
+    // summary + the last step (opening on its assistant turn, not the result) + the last user turn
+    expect(out.map((m) => m.role)).toEqual(['system', 'assistant', 'user']);
+    // Sent to a provider, a summary followed by an assistant turn goes as a
+    // user turn: Anthropic and Google refuse a list that opens on the model.
+    expect(promptMessages(out)[0]!.role).toBe('user');
+    // Followed by a user turn, it stays a system message, as before.
+    expect(promptMessages([out[0]!, out[2]!])[0]!.role).toBe('system');
   });
 
   it('a summary from before the cover mark is left out', () => {
