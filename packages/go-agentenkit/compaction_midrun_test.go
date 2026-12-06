@@ -108,6 +108,21 @@ func midRunRuntime(t *testing.T, toolSteps, resultChars int) (*harness, *agenten
 	return h, chat, summarizer, logs
 }
 
+// userWords is a request whose exact words matter: a link and copy text.
+const userWords = "look it all up at https://example.com/menu?id=42 and use this copy as is: Fresh Bread Daily, since 1987"
+
+// promptHasText reports whether any text part of a prompt holds text.
+func promptHasText(messages []provider.Message, text string) bool {
+	for _, m := range messages {
+		for _, p := range m.Content {
+			if p.Type == provider.PartText && strings.Contains(p.Text, text) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // promptTokens sizes a prompt the way compaction sizes the stored history.
 func promptTokens(messages []provider.Message) int {
 	rows := make([]ports.MessageDTO, 0, len(messages))
@@ -121,7 +136,7 @@ func TestCompaction_ALongRunCompactsBetweenItsSteps(t *testing.T) {
 	// Each fetch result is about 300 tokens: eight of them are far past the
 	// line, and the run starts well under it.
 	h, chat, summarizer, _ := midRunRuntime(t, 8, 1_200)
-	ran := h.run(t, chat, agentenkit.RunInput{Prompt: "look it all up"})
+	ran := h.run(t, chat, agentenkit.RunInput{Prompt: userWords})
 	h.handleNext(t)
 
 	mustEqual(t, h.thread(t, ran.ThreadID).State, ports.StateCompleted, "the run finishes")
@@ -170,8 +185,16 @@ func TestCompaction_ALongRunCompactsBetweenItsSteps(t *testing.T) {
 	}
 	mustEqual(t, after[0].Role, provider.RoleUser, "the summary goes as a user turn")
 	mustEqual(t, after[1].Role, provider.RoleAssistant, "the kept tail opens on an assistant turn")
-	if strings.Contains(string(promptJSON(after)), "look it all up") {
-		t.Fatal("the run's own user turn went into the summary")
+	// The run's own user turn went into the summary, but the summary keeps
+	// it word for word, and so does every later call.
+	params := h.model.Params()
+	for _, p := range []provider.GenerateParams{{Messages: after}, params[len(params)-1]} {
+		if !promptHasText(p.Messages, userWords) {
+			t.Fatalf("a call after the cut lost the user's words: %s", promptJSON(p.Messages))
+		}
+	}
+	if !promptHasText(after[:1], "The user's latest request, word for word") {
+		t.Fatal("the summary turn does not say it quotes the user")
 	}
 
 	// Billed to the run, and announced.
@@ -224,5 +247,81 @@ func TestCompaction_AFailedSummaryBetweenStepsDoesNotFailTheRun(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "compaction between steps failed") {
 		t.Fatalf("no warning logged; logs:\n%s", logs.String())
+	}
+}
+
+func TestCompaction_ANestedRunCompactsItsOwnStreamBetweenSteps(t *testing.T) {
+	// The parent spawns one child. The child calls "fetch" eight times, each
+	// result about 300 tokens, then answers; the parent then finishes.
+	steps := []step{{calls: []call{{"s1", "spawnSubagent", spawnArgs}}}}
+	for i := 1; i <= 8; i++ {
+		steps = append(steps, step{calls: []call{{id: fmt.Sprintf("c%d", i), name: "fetch", args: `{}`}}})
+	}
+	steps = append(steps, step{text: "child done"}, step{text: "parent done"})
+	summarizer := &countingSummarizer{}
+	var h *harness
+	h = makeRuntimeOpts(t, scripted(steps...), func(o *agentenkit.RuntimeOptions) {
+		o.ResolveModel = func(name string) (agentenkit.ResolvedModel, error) {
+			if name == "summarizer" {
+				return agentenkit.ResolvedModel{Instance: func() provider.LanguageModel { return summarizer }, ContextWindow: 128_000}, nil
+			}
+			return agentenkit.ResolvedModel{Instance: func() provider.LanguageModel { return h.model }, ContextWindow: 128_000}, nil
+		}
+	}, func(c *agentenkit.AgentConfig) {
+		c.ContextCeilingTokens = 2_000
+		c.ContextOutputReserveTokens = 200
+		c.CompactionModel = "summarizer"
+		c.PromptCaching = false
+	})
+	n := 0
+	chat := h.rt.CreateStreamTextAgent(agentenkit.StreamTextAgentSpec{
+		Name: "chat", Model: "gpt-4o",
+		Subagents: &agentenkit.SubagentsConfig{Tools: []agentenkit.Tool{tool("fetch", func(context.Context, map[string]any) (string, error) {
+			n++
+			return fmt.Sprintf("result-%d %s", n, strings.Repeat("r", 1_200)), nil
+		})}},
+	})
+	ran := h.run(t, chat, agentenkit.RunInput{Prompt: "research this"})
+	h.handleNext(t)
+
+	mustEqual(t, h.thread(t, ran.ThreadID).State, ports.StateCompleted, "the run finishes")
+	mustEqual(t, h.model.Calls(), 11, "every step ran")
+	for i, p := range h.model.Params() {
+		if got := promptTokens(p.Messages); got > 1_440 {
+			t.Fatalf("call %d sent %d tokens, past the 1440 line", i+1, got)
+		}
+	}
+
+	// The summary is in the child's stream, not the parent's.
+	childID := subagentsOf(t, h, ran.ThreadID).started[0].SubagentID
+	count := func(scope *ports.MessageScope) int {
+		msgs, _ := h.storage.Messages().List(h.ctx, ran.ThreadID, scope, agentenkit.StorageContext{})
+		k := 0
+		for _, m := range msgs {
+			if strings.Contains(string(m.Content), core.ContextSummaryType) {
+				k++
+			}
+		}
+		return k
+	}
+	if count(agentenkit.AgentScope(childID)) == 0 {
+		t.Fatal("the child's stream has no summary")
+	}
+	mustEqual(t, count(agentenkit.MainAgent), 0, "the parent's stream has no summary")
+
+	// The child's brief is kept word for word after the cut.
+	params := h.model.Params()
+	if !promptHasText(params[len(params)-2].Messages, "Find the answer and report back.") {
+		t.Fatal("the child's last call lost its brief")
+	}
+	// Billed to the run, and announced for the child.
+	for _, r := range h.storage.UsageRows() {
+		if r.Kind == agentenkit.KindCompaction {
+			mustEqual(t, r.RunID, ran.RunID, "the summary call is billed to the run")
+		}
+	}
+	events := h.events(ran.ThreadID, "CONTEXT_COMPACTED")
+	if len(events) == 0 || !strings.Contains(string(promptJSON(events[0].Payload)), childID) {
+		t.Fatalf("no CONTEXT_COMPACTED for the child: %s", promptJSON(events))
 	}
 }

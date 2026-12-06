@@ -269,7 +269,7 @@ export interface LoopInput {
    *  spent, so a caller still knows both when the loop throws part way. */
   progress?: { steps: number; attribution?: TokenAttribution };
   /** Keeps the prompt under the compaction line between steps (§2.6).
-   *  Absent never compacts inside the loop (a nested run). */
+   *  Absent never compacts inside the loop. */
   compaction?: StepCompaction;
 }
 

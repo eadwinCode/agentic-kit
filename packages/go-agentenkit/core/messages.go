@@ -136,8 +136,33 @@ func PartsContent(parts []ContentPart) json.RawMessage {
 // the id of the last message it summarizes: the prompt carries the summary
 // and only what came after that message (see PromptHistory).
 func ContextSummaryContent(text, coversUpTo string) json.RawMessage {
-	b, _ := json.Marshal(map[string]any{"type": ContextSummaryType, "text": text, "coversUpTo": coversUpTo})
+	return contextSummary(text, coversUpTo, nil)
+}
+
+// contextSummary is ContextSummaryContent with the latest user turn kept
+// word for word (as it was stored), when the summary covers it.
+func contextSummary(text, coversUpTo string, userTurn json.RawMessage) json.RawMessage {
+	env := map[string]any{"type": ContextSummaryType, "text": text, "coversUpTo": coversUpTo}
+	if len(userTurn) > 0 {
+		env["userTurn"] = userTurn
+	}
+	b, _ := json.Marshal(env)
 	return b
+}
+
+// summaryUserTurnContent is the user turn a summary keeps word for word, or
+// nil when it is not a summary or keeps none.
+func summaryUserTurnContent(m ports.MessageDTO) json.RawMessage {
+	if _, ok := summaryOf(m); !ok {
+		return nil
+	}
+	var env struct {
+		UserTurn json.RawMessage `json:"userTurn"`
+	}
+	if json.Unmarshal(bytes.TrimSpace(m.Content), &env) != nil || len(env.UserTurn) == 0 || string(env.UserTurn) == "null" {
+		return nil
+	}
+	return env.UserTurn
 }
 
 // summaryOf reads a stored message as a compaction summary: whether it is
@@ -382,32 +407,58 @@ func anthropicReasoning(signature, data string, stored map[string]any) map[strin
 func MessagesFromDTOs(rows []ports.MessageDTO) []provider.Message {
 	out := make([]provider.Message, 0, len(rows))
 	for i, r := range rows {
-		m := MessageFromDTO(r)
-		if _, isSummary := summaryOf(r); isSummary && (i+1 == len(rows) || rows[i+1].Role != ports.RoleUser) {
-			m = summaryUserTurn(m)
+		if _, isSummary := summaryOf(r); isSummary {
+			out = append(out, summaryMessage(r, i+1 == len(rows) || rows[i+1].Role != ports.RoleUser))
+			continue
 		}
-		out = append(out, m)
+		out = append(out, MessageFromDTO(r))
 	}
 	return out
 }
 
-// summaryUserTurn is a summary message sent as a user turn, marked so the
-// model reads it as a record of the past, not a new request.
-func summaryUserTurn(summary provider.Message) provider.Message {
+// summaryMessage renders a stored summary. As a user turn it is marked so
+// the model reads it as a record of the past, not a new request. A user
+// turn the summary keeps word for word follows its text: every part of it
+// in a user turn, its text in a system message.
+func summaryMessage(r ports.MessageDTO, asUser bool) provider.Message {
+	summary := MessageFromDTO(r)
 	text := ""
 	for _, p := range summary.Content {
 		if p.Type == provider.PartText {
 			text += p.Text
 		}
 	}
-	return provider.Message{Role: provider.RoleUser, Content: []provider.Part{{
-		Type: provider.PartText, Text: summaryTurnPrefix + text,
-	}}}
+	var kept []provider.Part
+	if turn := summaryUserTurnContent(r); turn != nil {
+		kept = MessageFromDTO(ports.MessageDTO{Role: ports.RoleUser, Content: turn}).Content
+	}
+	if !asUser {
+		keptText := ""
+		for _, p := range kept {
+			if p.Type == provider.PartText {
+				keptText += p.Text
+			}
+		}
+		if keptText != "" {
+			text += userTurnHeading + keptText
+		}
+		return provider.Message{Role: provider.RoleSystem, Content: []provider.Part{{Type: provider.PartText, Text: text}}}
+	}
+	parts := []provider.Part{{Type: provider.PartText, Text: summaryTurnPrefix + text}}
+	if len(kept) > 0 {
+		parts = append(parts, provider.Part{Type: provider.PartText, Text: userTurnHeading})
+		parts = append(parts, kept...)
+	}
+	return provider.Message{Role: provider.RoleUser, Content: parts}
 }
 
-// summaryTurnPrefix opens a summary sent as a user turn. The TS package uses
-// the same words.
-const summaryTurnPrefix = "Summary of the conversation so far (earlier turns were compacted into it):\n\n"
+// summaryTurnPrefix opens a summary sent as a user turn, and userTurnHeading
+// introduces the user turn it keeps word for word. The TS package uses the
+// same words.
+const (
+	summaryTurnPrefix = "Summary of the conversation so far (earlier turns were compacted into it):\n\n"
+	userTurnHeading   = "\n\nThe user's latest request, word for word:\n\n"
+)
 
 // RepairDanglingToolCalls closes every assistant tool call that has no tool
 // result before the next turn, with a synthetic result saying so. It also

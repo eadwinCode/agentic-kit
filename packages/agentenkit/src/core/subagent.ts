@@ -20,6 +20,7 @@ import { withToolTimeout } from './steplimit.js';
 import { markPromptCaching } from './cache.js';
 import { promptMessages, repairDanglingToolCalls } from './messages.js';
 import { runLoop, type LoopOutcome, type RunLedger } from './loop.js';
+import { compactContext, compactionLine, historyTokens } from './context.js';
 
 /** Everything a nested run needs from the run that spawned it (§2.7). The
  *  thread, lock, run id, abort signal and token ledger are the parent's; the
@@ -456,6 +457,25 @@ export async function runNestedAgent(
   }
 
   const { resolved, modelKey } = resolveNestedModel(ctx, d.model);
+  // A nested run compacts its own stream (§2.6, §2.7) the way the main agent
+  // does: when it starts or re-enters, and between its steps. Its model can
+  // take far more than the window the app declares, so the provider would
+  // never refuse a prompt that grew past it.
+  const compact = async (opts: { due?: boolean }) => {
+    const history = await compactContext(ports, threadId, modelKey, {
+      ...opts,
+      agentId: d.agentId,
+      ...(ctx.billingRunId ? { runId: ctx.billingRunId } : {}),
+      ...(abortSignal ? { abortSignal } : {}),
+      ledger: ctx.ledger,
+    });
+    // Stamped like the parent's (§2.6). A nested run re-sends its whole brief
+    // and history on every step, so it is exactly the shape caching is for.
+    const messages = maybeCache(ports, repairDanglingToolCalls(promptMessages(history) as any[]));
+    return { messages, tokens: historyTokens(history) };
+  };
+  const { messages, tokens } = await compact({});
+  const { line, tail } = compactionLine(ports, modelKey);
   // A profile brings its own persona and step cap (§2.7); the descriptor
   // carries the name, so a re-entry after an approval finds the same one.
   const profile = profileFor(ctx, d.name);
@@ -473,13 +493,7 @@ export async function runNestedAgent(
       runId: d.agentId,
       kind: ctx.sub.kind ?? 'stream-text',
       model: resolved.instance(),
-      // Stamped like the parent's (§2.6). A nested run re-sends its whole
-      // brief and history on every step, so it is exactly the shape caching
-      // is for — it was the one prompt in the system going out unstamped.
-      messages: maybeCache(
-        ports,
-        repairDanglingToolCalls(promptMessages(persisted) as any[]),
-      ),
+      messages,
       tools: nestedTools(ctx, d, frames, abortSignal),
       maxSteps,
       abortSignal: abortSignal ?? new AbortController().signal,
@@ -504,6 +518,7 @@ export async function runNestedAgent(
         // Namespaced into the shared thread event log → same multi-user pipeline (§2.2)
         await publish(ports, threadId, 'SUBAGENT_CHUNK', { agentId: d.agentId, chunk });
       },
+      compaction: { tokens, line, tail, compact: () => compact({ due: true }) },
     },
     ctx.ledger,
   );

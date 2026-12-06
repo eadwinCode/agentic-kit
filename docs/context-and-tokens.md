@@ -42,13 +42,25 @@ past the line, nothing more can be cut: a warning is logged, the call goes as
 it is, and the next try waits until the prompt has grown by another tail's
 worth. A summary call that fails between steps is logged and the run goes on
 without it, since the prompt is past the line but still inside the window.
-The token and cost caps are checked again after the summary call. Nested runs
-do not compact between steps.
+The token and cost caps are checked again after the summary call.
+
+Nested runs (subagents) compact too, the same way: when they start or
+re-enter, and between their steps. Each compacts its own stream, against its
+own model's window, and its summary is stored in that stream, so the parent's
+history never sees it. The summary call is billed to the parent run, and the
+`CONTEXT_COMPACTED` entry carries the nested run's `agentId`.
 
 When the kept tail opens on an assistant turn, the summary is sent as a user
 turn (starting "Summary of the conversation so far"), because Anthropic and
 Google refuse a message list that opens on the model's own turn. Before a user
 turn it stays a system message.
+
+When the kept tail has no user turn, the summary also keeps the latest user
+turn word for word (as `userTurn` in the stored summary), and sends it right
+after the summary text under "The user's latest request, word for word". So
+exact words, links and copy in the request are never lost to the summarizer's
+retelling, however many times the run compacts. A nested run keeps its brief
+the same way.
 
 | Setting | Default | Meaning |
 | :--- | :--- | :--- |
