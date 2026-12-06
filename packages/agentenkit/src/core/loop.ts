@@ -271,6 +271,66 @@ export interface LoopInput {
   /** Keeps the prompt under the compaction line between steps (§2.6).
    *  Absent never compacts inside the loop. */
   compaction?: StepCompaction;
+  /** Takes what waits in the run's inbox into the history and returns the
+   *  turns it appended (steer messages, detached parks' results). Main loop
+   *  only; a nested loop never takes. */
+  takeInbox?: () => Promise<Array<{ role: string; content: unknown }>>;
+  /** Cuts the model call in flight when an interrupt comes (see Steering).
+   *  Main loop only. */
+  steering?: Steering;
+  /** Forgets the parks a cut step raised: the step is dropped, so they never
+   *  happened. */
+  dropParks?: () => void;
+}
+
+/** One segment's steering state (main agent only). An interrupt cuts the
+ *  model call in flight; one that comes between calls waits for the top of
+ *  the next step. Each interrupt is a nonce, acted on once. */
+export class Steering {
+  private cancelStep: (() => void) | null = null;
+  private pending = false;
+  private seen = '';
+  private cut = false;
+
+  /** An interrupt came, named by `nonce`. */
+  interrupt(nonce: string): void {
+    if (nonce === this.seen) return;
+    this.seen = nonce;
+    if (this.cancelStep) {
+      this.cut = true;
+      this.cancelStep();
+    } else {
+      this.pending = true;
+    }
+  }
+
+  /** A model call starts: an interrupt now calls `cancel`. Returns what to
+   *  call once the call is over. */
+  stepStarted(cancel: () => void): () => void {
+    this.cancelStep = cancel;
+    this.cut = false;
+    return () => {
+      this.cancelStep = null;
+    };
+  }
+
+  /** Whether an interrupt cut the last call. */
+  wasCut(): boolean {
+    return this.cut;
+  }
+
+  /** Whether an interrupt came between calls; clears it. */
+  takePending(): boolean {
+    const p = this.pending;
+    this.pending = false;
+    return p;
+  }
+
+  /** The inbox was taken: the interrupt named `nonce` is done with. */
+  markTaken(nonce: string | null): void {
+    if (nonce) this.seen = nonce;
+    this.pending = false;
+  }
 }
 
 /** What the loop needs to compact a thread between the steps of one run, not
@@ -366,7 +426,101 @@ export async function runLoop(
   // previous step's plus a little, so this is the honest floor to bill.
   let lastInput = 0;
 
+  // Budget checks BETWEEN steps (§2.1, §4): tokens, then money. The
+  // defaults check the run's own caps; a host can give its own, such as
+  // a live balance. A check that throws is logged and read as false: a
+  // check that fails must never fail a run.
+  const exhausted = async (name: string, run: () => boolean | Promise<boolean>) => {
+    try {
+      return await run();
+    } catch (err) {
+      (deps.log ?? console).error(`${name} check failed`, { run: input.billingRunId, err });
+      return false;
+    }
+  };
+  const checkTokens = deps.checkTokenBudgetExhausted ?? defaultCheckTokenBudgetExhausted;
+  const checkCost = deps.checkCostBudgetExhausted ?? defaultCheckCostBudgetExhausted;
+  // Runs both checks after `marker`'s step and marks the one that stops the
+  // run.
+  const capHit = async (marker: StepRecord, willContinue: boolean) => {
+    const check = {
+      ...(input.billingRunId ? { runId: input.billingRunId } : {}),
+      threadId,
+      agentId: input.agentId,
+      ...(input.state ? { state: input.state } : {}),
+      step: marker,
+      willContinue,
+      // A failed publish is logged, never thrown: a check that decided to
+      // stop must stop, as in Go.
+      publish: async (type: string, payload: Record<string, unknown>) => {
+        try {
+          await publish(deps, threadId, type, payload);
+        } catch (err) {
+          (deps.log ?? console).error('budget event not published', { run: input.billingRunId, type, err });
+        }
+      },
+    };
+    if (await exhausted('token budget', () => checkTokens({
+      ...check,
+      super: defaultCheckTokenBudgetExhausted,
+      tokensUsed: ledger.tokensUsed,
+      ...(input.tokenBudget ? { tokenBudget: input.tokenBudget } : {}),
+    }))) {
+      tokenExhausted = true;
+      return true;
+    }
+    if (await exhausted('cost budget', () => checkCost({
+      ...check,
+      super: defaultCheckCostBudgetExhausted,
+      costMicros: ledger.costMicros,
+      ...(ledger.currency ? { currency: ledger.currency } : {}),
+      ...(input.costBudgetMicros ? { costBudgetMicros: input.costBudgetMicros } : {}),
+    }))) {
+      costExhausted = true;
+      return true;
+    }
+    return false;
+  };
+
+  // Takes the run's inbox into the history and the prompt; returns how many
+  // turns it appended. Only the main loop has an inbox.
+  const takeInbox = async (): Promise<number> => {
+    if (!input.takeInbox) return 0;
+    if (input.fenced?.()) throw new RunLockLostError(); // a take writes too
+    const taken = await input.takeInbox();
+    for (const m of taken) {
+      input.messages.push(m);
+      promptTokens += estimateTokens(m.content);
+    }
+    return taken.length;
+  };
+
+  // A model call an interrupt cut (§ steering): nothing of it is saved, its
+  // tool calls included, and it does not count as a step. The run goes on
+  // with what the inbox holds. True when a budget check ends the run here.
+  const interruptedStep = async (marker: StepRecord): Promise<boolean> => {
+    // Only a notice: a failed publish is logged, and the run goes on.
+    await publishNotice(deps, threadId, 'STEP_INTERRUPTED', { runId: input.runId, step: stepsRun + 1 }).catch((err) => {
+      (deps.log ?? console).error('step interrupted notice not published', { threadId, runId: input.runId, err });
+    });
+    input.dropParks?.();
+    stepsLeft++;
+    if (await capHit(marker, true)) return true;
+    await takeInbox();
+    return false;
+  };
+  // The budget check's view of a cut step: it has no tokens of its own (its
+  // usage row is already billed) and no tools.
+  const cutMarker = (startedAt: number): StepRecord => ({
+    runId: input.runId ?? '', threadId, agentId: input.agentId, index: stepsRun + 1,
+    durationMs: Date.now() - startedAt, finishReason: '',
+    inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, totalTokens: 0, tools: [], at: new Date(),
+  });
+
   while (stepsLeft > 0 && !input.abortSignal.aborted) {
+    // An interrupt that came between calls: its message goes in before the
+    // next call.
+    if (input.steering?.takePending()) await takeInbox();
     stepsLeft--;
     const stepStartedAt = Date.now();
     // Built per step with the run's state (§3.1): what the agent is acting
@@ -391,6 +545,10 @@ export async function runLoop(
     const partial = { text: '' };
     let step: StepResult;
     const batcher = input.publishChunk ? new ChunkBatcher(input.publishChunk) : null;
+    // An interrupt cuts this call; the step's own limit still applies.
+    const steerDone = input.steering?.stepStarted(() => stepAbort.abort(new Error('the user sent a new message')));
+    // Cut by an interrupt, not by a stop. A cut wins over the step's limit.
+    const steered = () => !!input.steering?.wasCut() && !input.abortSignal.aborted;
     try {
       step = await executeStep(agent, {
         kind: input.kind,
@@ -415,18 +573,19 @@ export async function runLoop(
     } catch (err) {
       await batcher?.flush();
       limit.stop();
+      steerDone?.();
       input.abortSignal.removeEventListener('abort', onRunAbort);
-      // The call ended without a finish: a user stop, or the provider failing
-      // part way. Either way the provider billed for what it had already
-      // produced, so the call is recorded rather than dropped — with
-      // estimated counters where it never reported real ones (§4).
+      // The call ended without a finish: a user stop, an interrupt, or the
+      // provider failing part way. Either way the provider billed for what it
+      // had already produced, so the call is recorded rather than dropped —
+      // with estimated counters where it never reported real ones (§4).
       // Nothing finished on this run yet, so estimate the prompt that was
       // certainly sent rather than billing the call as free.
       const cut = unfinishedUsage(
         input,
         stepsRun + 1,
         partial.text,
-        input.abortSignal.aborted ? 'aborted' : 'error',
+        input.abortSignal.aborted || steered() ? 'aborted' : 'error',
         lastInput || estimateTokens(input.messages),
       );
       if (cut.totalTokens > 0) {
@@ -435,12 +594,17 @@ export async function runLoop(
         tokensUsed += priced.totalTokens;
       }
       if (input.abortSignal.aborted) break; // user stop mid-step
+      if (steered()) {
+        if (await interruptedStep(cutMarker(stepStartedAt))) break;
+        continue;
+      }
       if (limit.expired) throw timeoutError(err); // → §2.8 retry policy
       throw err; // real failure → §2.8 redrive policy
     }
     limit.stop();
+    steerDone?.();
     input.abortSignal.removeEventListener('abort', onRunAbort);
-    if (limit.expired && !step.finished && !input.abortSignal.aborted) {
+    if (limit.expired && !step.finished && !input.abortSignal.aborted && !steered()) {
       // The step's own deadline cut the stream: billed like any cut call,
       // then a failure for the retry policy.
       const cut = unfinishedUsage(input, stepsRun + 1, partial.text, 'error', lastInput || estimateTokens(input.messages));
@@ -459,13 +623,17 @@ export async function runLoop(
         input,
         stepsRun + 1,
         partial.text,
-        input.abortSignal.aborted ? 'aborted' : 'error',
+        input.abortSignal.aborted || steered() ? 'aborted' : 'error',
         lastInput || estimateTokens(input.messages),
       );
       if (cut.totalTokens > 0) {
         const priced = await ledger.record(deps, threadId, cut);
         addAttribution(attribution, priced);
         tokensUsed += priced.totalTokens;
+      }
+      if (steered()) {
+        if (await interruptedStep(cutMarker(stepStartedAt))) break;
+        continue;
       }
       if (!input.abortSignal.aborted) interrupted = true;
       break;
@@ -488,9 +656,14 @@ export async function runLoop(
     if (limit.expired && !input.abortSignal.aborted) {
       // Time ran out as the finish came in: still a step past its limit, as
       // in Go. The call did finish, so its real counters are billed.
-      const priced = await ledger.record(deps, threadId, { ...stepUsage, outcome: 'error' });
+      const priced = await ledger.record(deps, threadId, { ...stepUsage, outcome: steered() ? 'aborted' : 'error' });
       addAttribution(attribution, priced);
       tokensUsed += priced.totalTokens;
+      // A cut wins here too, as in Go: the step is dropped, not failed.
+      if (steered()) {
+        if (await interruptedStep(cutMarker(stepStartedAt))) break;
+        continue;
+      }
       throw timeoutError();
     }
 
@@ -603,65 +776,19 @@ export async function runLoop(
       break;
     }
 
-    // Budget checks BETWEEN steps (§2.1, §4): tokens, then money. The
-    // defaults check the run's own caps; a host can give its own, such as
-    // a live balance. A check that throws is logged and read as false: a
-    // check that fails must never fail a run.
-    const check = {
-      ...(input.billingRunId ? { runId: input.billingRunId } : {}),
-      threadId,
-      agentId: input.agentId,
-      ...(input.state ? { state: input.state } : {}),
-      step: marker,
-      willContinue: step.finishReason === 'tool-calls',
-      // A failed publish is logged, never thrown: a check that decided to
-      // stop must stop, as in Go.
-      publish: async (type: string, payload: Record<string, unknown>) => {
-        try {
-          await publish(deps, threadId, type, payload);
-        } catch (err) {
-          (deps.log ?? console).error('budget event not published', { run: input.billingRunId, type, err });
-        }
-      },
-    };
-    const exhausted = async (name: string, run: () => boolean | Promise<boolean>) => {
-      try {
-        return await run();
-      } catch (err) {
-        (deps.log ?? console).error(`${name} check failed`, { run: input.billingRunId, err });
-        return false;
-      }
-    };
-    const checkTokens = deps.checkTokenBudgetExhausted ?? defaultCheckTokenBudgetExhausted;
-    const checkCost = deps.checkCostBudgetExhausted ?? defaultCheckCostBudgetExhausted;
-    // Runs both checks and marks the one that stops the run.
-    const capHit = async () => {
-      if (await exhausted('token budget', () => checkTokens({
-        ...check,
-        super: defaultCheckTokenBudgetExhausted,
-        tokensUsed: ledger.tokensUsed,
-        ...(input.tokenBudget ? { tokenBudget: input.tokenBudget } : {}),
-      }))) {
-        tokenExhausted = true;
-        return true;
-      }
-      if (await exhausted('cost budget', () => checkCost({
-        ...check,
-        super: defaultCheckCostBudgetExhausted,
-        costMicros: ledger.costMicros,
-        ...(ledger.currency ? { currency: ledger.currency } : {}),
-        ...(input.costBudgetMicros ? { costBudgetMicros: input.costBudgetMicros } : {}),
-      }))) {
-        costExhausted = true;
-        return true;
-      }
-      return false;
-    };
-    if (await capHit()) break;
+    // Budget checks BETWEEN steps (§2.1, §4).
+    const willContinue = step.finishReason === 'tool-calls';
+    if (await capHit(marker, willContinue)) break;
+
+    // What the user sent while the step ran goes in now, after the step's
+    // tool results. Taken, it keeps the run going even past a final answer:
+    // the run goes on to answer it.
+    const took = stepsLeft > 0 && !input.abortSignal.aborted ? await takeInbox() : 0;
 
     // 'tool-calls' → the SDK executed the step's tools; the loop feeds the
-    // results back. Anything else ('stop', 'length', …) ends the run.
-    if (step.finishReason !== 'tool-calls') break;
+    // results back. Anything else ('stop', 'length', …) ends the run, unless
+    // a message was just taken.
+    if (!willContinue && took === 0) break;
 
     // The next step's prompt is past the line: compact before sending it.
     const c = input.compaction;
@@ -692,7 +819,7 @@ export async function runLoop(
       lastInput = 0;
       // The summary call was billed to the run: it may have used up what the
       // caps allowed.
-      if (await capHit()) break;
+      if (await capHit(marker, true)) break;
       if (compacted.tokens > c.line) {
         // What is left is the latest step or two, and they alone are past the
         // line. The call goes as it is and the provider decides; the next try

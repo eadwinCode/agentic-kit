@@ -24,6 +24,9 @@ const (
 	JobExpiry JobKind = "expiry"
 	// JobReclaim re-dispatches an orphaned thread (§2.5).
 	JobReclaim JobKind = "reclaim"
+	// JobWake is a poke: something is in the run's inbox (a steer message or
+	// a detached park's result).
+	JobWake JobKind = "wake"
 )
 
 // PriorityLow is the priority of the platform's own housekeeping: park

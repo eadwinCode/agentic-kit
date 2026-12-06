@@ -126,6 +126,9 @@ export interface InputRequiredEvent {
   resume?: unknown;
   reason: string;
   expiresAt?: string;
+  /** The park may be detached when the user sends a new message: the run
+   *  goes on and the job's result comes back later as a notice. */
+  detachable?: boolean;
 }
 
 export interface SubagentStartedEvent {

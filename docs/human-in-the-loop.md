@@ -54,7 +54,8 @@ await runtime.hitl.respond({
 ```
 
 `delivered: false` means the wait is gone: it expired, it was already answered,
-or the thread moved on. Show it as "too late", not as an error. The first answer
+or the thread moved on. A park that [stepped aside](#a-park-that-steps-aside)
+can still be answered after the run moved on. Show it as "too late", not as an error. The first answer
 wins: a second one, from another tab or a retry, gets `This request was already
 answered` and never replaces the first.
 
@@ -131,6 +132,53 @@ Three things to know:
   reported to the model as a tool error; if a job needs a second wait, start a
   new tool call.
 
+## A park that steps aside
+
+A park on long work blocks the whole run. If the user sends a message while it
+waits, they wait too. Mark the park `detachable` (Go `Detachable`) and it can
+step aside instead:
+
+```ts
+throw parkForInput({ reason: 'job', payload: { jobId: job.id }, detachable: true });
+```
+
+```go
+return "", agentenkit.ParkForInput(agentenkit.ParkRequest{
+    Reason: "job", Payload: map[string]any{"jobId": job.ID}, Detachable: true,
+})
+```
+
+When a [steer message](./steering.md) arrives while the run waits on such a
+park, the park steps aside. The model sees a placeholder as the tool's result
+(set your own with `placeholder` / `Placeholder`), `PARK_DETACHED` is sent, and
+the run goes on with the message. The job's result comes back later as a
+notice the model reads at a step boundary.
+
+Only a park that is not an approval, belongs to the main agent (not a
+subagent), and has not had its answer yet can step aside. An approval never
+does: a person must still decide. A park that is not marked works as before.
+The run does not step aside on its own: only a waiting message makes it.
+
+### Answering a detached park
+
+Call `respond` as usual. It does not matter what the thread is doing now:
+running, parked on something else, or ended.
+
+- The answer is queued as `PARK_RESULT_QUEUED` (`finished` when approved,
+  `denied` when not), and the run is woken to read it.
+- On approval the tool's resume runs when the result is read, the same way an
+  approved park runs. The model then sees one line:
+  `[Background job <toolCallId> (<toolName>) finished] <result>`.
+- If no run is going, `detachedResults` decides: `"wait"` (the default) keeps
+  the result for the user's next message; `"wake"` starts a run on its own.
+- A second answer gets `This request was already answered`. An answer after
+  the park's deadline gets `This request has expired`.
+- When the deadline passes with no answer, the model sees a "timed out" line
+  and the tool does not run again.
+
+See [Run steering](./steering.md#detached-parks) for the full rules and the
+events.
+
 ## Several approvals at once
 
 A single step can park more than one request — most often when a step spawns two
@@ -156,6 +204,10 @@ run goes on. An unwind cut short by a dead worker carries on from the first
 level still waiting when the job comes back. Only the current run's requests
 are ever open: one left behind by an earlier run (a failed one, or turns an
 edit cut away) is ignored.
+
+An approval can also be closed by the user: a steer message in `interrupt`
+mode closes it as denied (`INPUT_EXPIRED` with `reason: "steered"`), and the
+run goes on with the message. See [Run steering](./steering.md).
 
 ## Building the UI
 

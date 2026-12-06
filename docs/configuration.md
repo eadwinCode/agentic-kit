@@ -32,6 +32,13 @@ be opened should be a startup error.
 | `hitlTtlMs` | `900000` (15 min) | How long a parked approval stays answerable. On expiry it resolves as a timeout denial and the run continues. |
 | `reclaimGraceMs` | `60000` | Grace beyond the TTL before orphan reclamation may claim a thread. |
 
+### Run steering
+
+| Setting | Default | Meaning |
+| :--- | ---: | :--- |
+| `steerInboxMax` (`SteerInboxMax`) | `20` | The most steer messages that may wait at once on one thread. More are refused with `inbox_full`. |
+| `detachedResults` (`DetachedResults`) | `"wait"` | What a background job's result does when it arrives after its run ended: `"wait"` for the user's next message, or `"wake"` to start a run. See [Run steering](./steering.md). |
+
 ### Deadlines and overload
 
 The same four settings in both runtimes (Go names in brackets, as durations):
@@ -151,4 +158,4 @@ by *your* code, not the library's.
 See [React](./react.md#everything-else-you-can-change) for the full table. In
 brief: `routes`, `baseUrl`, `fetch`, `headers`, `openStream`, `defaultModel`,
 `persistence`, `labels`, `format`, `onEvent`, `onCustom`, `threadsRefreshMs`,
-`loadThreadsOnMount`, `initialThreadId`.
+`loadThreadsOnMount`, `whenBusy`, `initialThreadId`.

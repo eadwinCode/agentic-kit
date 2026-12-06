@@ -197,6 +197,21 @@ async function route(req: Request): Promise<Response> {
       const res = await runtime.hitl.respond((await body()) as Parameters<typeof runtime.hitl.respond>[0]);
       return json(res, res.delivered ? 200 : 409);
     }
+    // A message sent while a run is going: queued for the next step, or
+    // (mode "interrupt") cutting the step that runs now.
+    case 'POST /api/agent/steer': {
+      const b = await body();
+      const res = await chat.steer({
+        threadId: b.threadId, prompt: b.prompt, attachments: b.attachments,
+        mode: b.mode, clientMessageId: b.clientMessageId,
+      });
+      return json(res, res.accepted ? 202 : 409);
+    }
+    case 'POST /api/agent/steer/cancel': {
+      const b = await body();
+      const res = await chat.cancelSteer({ threadId: b.threadId, messageId: b.messageId });
+      return json(res, res.accepted ? 200 : 409);
+    }
     case 'GET /api/agent/stream': {
       const id = threadId();
       void runtime.hitl.reclaimIfOrphaned(id);

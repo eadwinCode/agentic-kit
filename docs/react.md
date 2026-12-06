@@ -59,6 +59,9 @@ is assumed.
 | `currentRun` | the thread's latest run: `{ id, startedAt?, endedAt? }`, or `null` before the first |
 | `connection` | the live stream: `connecting` · `open` · `reconnecting` · `closed` |
 | `error` | why the last send did not go through, or why the server refused the run (`RUN_REFUSED`); `null` otherwise |
+| `queuedMessages` | messages sent while a run is going, waiting for the run to take them — see [Steering](#steering) |
+| `returnedMessages` | queued messages the run never took (it stopped or failed), kept so the user can send them again |
+| `backgroundJobs` | tools that stepped aside so the run could go on; each leaves once its result is read |
 
 `currentRun` is what a "running for 1:32" timer counts from. It is hydrated
 from the snapshot's `runs` and then kept from `STATE_CHANGE` alone: every one
@@ -84,8 +87,8 @@ messages in place — no second request, no reload. See
 
 **Actions**
 
-`run`, `stop`, `respondToInput`, `newThread`, `selectThread`, `deleteThread`,
-`loadThreads`, `loadUsage`.
+`run`, `steer`, `cancelQueued`, `dismissReturned`, `stop`, `respondToInput`,
+`newThread`, `selectThread`, `deleteThread`, `loadThreads`, `loadUsage`.
 
 `run()` is refused while a run is queued, running or waiting on an approval,
 and while an earlier send is still on its way: a second send would wipe the
@@ -190,6 +193,33 @@ The hook adds the user's turn locally before the request goes out, then replaces
 it with the durable one when the server confirms — so the id is real and the
 message can be edited.
 
+## Steering
+
+A message can go to a run that is still going:
+
+```ts
+await steer('also check the logs');                          // read at the next step
+await steer('stop, do this instead', { interrupt: true });   // cut the step now
+await cancelQueued(queuedMessages[0].messageId);             // take it back
+```
+
+The message shows in `queuedMessages` at once, with `status: 'sending'`, and
+then `'queued'` with the server's id. When the run takes it, it leaves the
+queue and shows in `entries`. A message the run never took, because it was
+stopped or failed, moves to `returnedMessages` with a `reason`; offer it back
+and clear it with `dismissReturned(messageId)`.
+
+To make `run()` steer instead of refuse while a run is going, set
+`whenBusy: 'queue'` (or `'interrupt'`). The default, `'refuse'`, keeps the old
+behavior.
+
+`backgroundJobs` lists tools that stepped aside so the run could go on. A
+job's result shows in `entries` as a `system` line, such as "Background job
+generate_image finished". When a step is cut, the hook drops the text it had
+streamed.
+
+See [Run steering](./steering.md) for the server side and the events.
+
 ## Routes
 
 | Route | Method | Default |
@@ -197,6 +227,8 @@ message can be edited.
 | `run` | POST | `/api/agent/run` |
 | `stop` | POST | `/api/agent/control` |
 | `respond` | POST | `/api/agent/respond` |
+| `steer` | POST | `/api/agent/steer` |
+| `cancelSteer` | POST | `/api/agent/steer/cancel` |
 | `stream` | GET (SSE) | `/api/agent/stream` — params `{ threadId, since, cursor, lastMessageId }` |
 | `history` | GET | `/api/agent/history` |
 | `usage` | GET | `/api/agent/usage` |
@@ -250,6 +282,7 @@ route without restating the rest.
 | `onCustom` | none | `(name, value)` for your own events, once each, live or durable |
 | `threadsRefreshMs` | `30000` | background thread-list refresh; `false` disables |
 | `loadThreadsOnMount` | `true` | off for a single-thread embed |
+| `whenBusy` | `'refuse'` | what `run()` does while a run is going: `'refuse'`, or steer it with `'queue'` / `'interrupt'` |
 
 ### Authentication on the stream
 

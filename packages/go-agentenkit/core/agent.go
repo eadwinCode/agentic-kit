@@ -100,6 +100,17 @@ func (h *Handle) Run(ctx context.Context, input ports.RunInput) (ports.RunResult
 	return Run(ctx, h.scope(input.State, ""), h.agent, input)
 }
 
+// Steer sends a message to the thread's active run (see Steer). A wake job
+// it queues dispatches back to THIS handle.
+func (h *Handle) Steer(ctx context.Context, input ports.SteerInput) (ports.SteerResult, error) {
+	return Steer(ctx, h.scope(input.State, ""), h.agent, input)
+}
+
+// CancelSteer takes back a steer message the run has not taken yet.
+func (h *Handle) CancelSteer(ctx context.Context, input ports.CancelSteerInput) (ports.CancelSteerResult, error) {
+	return CancelSteer(ctx, h.scope(input.State, ""), input)
+}
+
 // Stop is the platform stop (§2.1); works regardless of which agent's run
 // is active. A run it ends with no worker holding it is settled here, by
 // the agent that run belongs to (§5.6).

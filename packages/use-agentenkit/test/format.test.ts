@@ -202,3 +202,34 @@ describe('formatCost', () => {
       .toBe('0.2500 CREDITS');
   });
 });
+
+describe('background job notices', () => {
+  const notice = (status: string, toolName = 'generate_image') =>
+    msg([{ type: 'park-result', toolCallId: 'c1', toolName, status, result: { url: 'x' } }], { role: 'user' });
+
+  it('shows a job result as a system line, not as something the user typed', () => {
+    const entry = messageToEntry(notice('finished'), defaultFormat)!;
+    expect(entry.role).toBe('system');
+    expect(entry.kind).toBe('tool');
+    expect(entry.text).toBe('Background job generate_image finished');
+    expect(entry.parts).toEqual([
+      { type: 'park-result', toolCallId: 'c1', toolName: 'generate_image', status: 'finished', result: { url: 'x' } },
+    ]);
+  });
+
+  it('says how the job ended', () => {
+    expect(contentToText(notice('denied').content, defaultFormat)).toBe('Background job generate_image was denied');
+    expect(contentToText(notice('timed_out').content, defaultFormat)).toBe('Background job generate_image timed out');
+  });
+
+  it('uses the default line when a format has no parkResult', () => {
+    const { parkResult: _parkResult, ...old } = defaultFormat;
+    expect(contentToText(notice('finished').content, old as typeof defaultFormat)).toBe(
+      'Background job generate_image finished',
+    );
+  });
+
+  it('leaves a plain user turn as the user', () => {
+    expect(messageToEntry(msg('hi', { role: 'user' }), defaultFormat)!.role).toBe('user');
+  });
+});

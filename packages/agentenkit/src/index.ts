@@ -62,6 +62,11 @@ export type {
   SystemFn,
   PrepareStepFn,
   ReclaimReport,
+  SteerMode,
+  SteerInput,
+  SteerResult,
+  CancelSteerInput,
+  CancelSteerResult,
 } from './ports/runtime.js';
 
 // runtime — the factory that binds ports to behaviors
@@ -106,7 +111,7 @@ export type { AgentRunState, BoundStorage, StorageContext } from './core/state.j
 export type { AdminThread, ThreadStart, StepRecord, RunFilter, AdminThreadFilter, RunCursor, RunDeltas, RunTotals } from './ports/admin.js';
 export type { BillingCheck } from './core/types.js';
 export { isToolUse, TOOL_USE_PREFIX } from './core/types.js';
-export { claimRun, redriveKey, runIdKey } from './core/keys.js';
+export { claimRun, inboxClaimKey, inboxKey, interruptKey, redriveKey, runIdKey } from './core/keys.js';
 export { countTokens, sumUsage, emptyTotals, UsageMerger, type UsageGroup } from './core/usage.js';
 
 /** Pricing (§4): the pricers that ship with the platform. `pricing.table(...)`
@@ -128,6 +133,13 @@ export {
   HITL_PARKED,
   HITL_TTL_MS,
   hitlKey,
+  hitlDetachedKey,
+  steerMarker,
+  STEER_DETACH_MARKER,
+  STEER_SKIP_MARKER,
+  canDetach,
+  loadDetachedParks,
+  DEFAULT_PLACEHOLDER,
   type HitlFrame,
   type HitlResponse,
   type ParkInput,
@@ -139,6 +151,8 @@ export {
 } from './core/context.js';
 export { Semaphore, runNestedAgent, spawnSubagentTool, type SubagentCtx } from './core/subagent.js';
 export { run } from './core/run.js';
+export { steer, cancelSteer, STEER_MODE_QUEUE, STEER_MODE_INTERRUPT } from './core/steer.js';
+export { loadInbox, type InboxItem } from './core/inbox.js';
 export {
   publishEvent,
   withPublishEvent,
@@ -148,7 +162,7 @@ export {
 } from './core/publish.js';
 export { stop } from './core/stop.js';
 export { isPermanentError } from './core/permanent.js';
-export { repairDanglingToolCalls, DANGLING_CALL_RESULT } from './core/messages.js';
+export { repairDanglingToolCalls, DANGLING_CALL_RESULT, parkResultText, type ParkResultPart } from './core/messages.js';
 
 // types
 export {

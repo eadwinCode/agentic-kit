@@ -14,6 +14,8 @@ Router; the shape is the same anywhere.
 | Start a run | `POST /api/agent/run` | `agent.run(...)` |
 | Stop a run | `POST /api/agent/control` | `agent.stop(threadId)` |
 | Answer an approval | `POST /api/agent/respond` | `runtime.hitl.respond(...)` |
+| Steer a run | `POST /api/agent/steer` | `agent.steer(...)` |
+| Take back a steer | `POST /api/agent/steer/cancel` | `agent.cancelSteer(...)` |
 | Hydrate a client | `GET /api/agent/history` | `runtime.getThreadSnapshot(...)` |
 | Live stream | `GET /api/agent/stream` | `runtime.events.*` |
 | Token + context usage | `GET /api/agent/usage` | `runtime.getThreadUsage(...)` |
@@ -74,6 +76,20 @@ export async function POST(req: NextRequest) {
 ```
 
 See [Human in the loop](./human-in-the-loop.md).
+
+## Steer a run
+
+```ts
+export async function POST(req: NextRequest) {
+  const { threadId, prompt, attachments, mode, clientMessageId } = await req.json();
+  const result = await chat.steer({ threadId, prompt, attachments, mode, clientMessageId });
+  return NextResponse.json(result, { status: result.accepted ? 202 : 409 });
+}
+```
+
+Sends a message to the run that is going. `mode` is `queue` (the default) or
+`interrupt`. The cancel route takes `{ threadId, messageId }` and calls
+`chat.cancelSteer(...)`. See [Run steering](./steering.md).
 
 ## Hydrate a client
 

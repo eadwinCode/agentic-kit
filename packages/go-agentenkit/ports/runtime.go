@@ -221,6 +221,59 @@ type RunInput struct {
 	// it can swap its optimistic copy for the real one by id, never by
 	// matching text. Opaque to the platform, and not stored.
 	ClientMessageID string
+	// IfActive says what to do when the thread already has a run. Empty
+	// refuses with RefusedActiveRun. SteerModeQueue or SteerModeInterrupt
+	// sends the prompt to that run instead, as Steer does, and the result
+	// says Steered.
+	IfActive string
+}
+
+// How a steer message reaches a run that is already working.
+const (
+	// SteerModeQueue: the run takes the message at its next step boundary.
+	SteerModeQueue = "queue"
+	// SteerModeInterrupt: the model call in flight is cut, and the run goes
+	// on with the message.
+	SteerModeInterrupt = "interrupt"
+)
+
+// SteerInput sends a message to a run that is already working.
+type SteerInput struct {
+	ThreadID    string
+	Prompt      string
+	Attachments []Attachment
+	// Mode is SteerModeQueue (the default when empty) or SteerModeInterrupt.
+	Mode string
+	// ClientMessageID is the sending client's own name for the message. A
+	// resend with the same one is a no-op.
+	ClientMessageID string
+	// State is for the storage calls steering makes (§2.10).
+	State AgentRunState
+}
+
+// SteerResult is what Steer answers. Accepted false carries a reason in
+// Error and, for the refusals a host acts on, a code in Reason.
+type SteerResult struct {
+	Accepted  bool   `json:"accepted"`
+	ThreadID  string `json:"threadId"`
+	RunID     string `json:"runId,omitempty"`
+	MessageID string `json:"messageId,omitempty"`
+	Mode      string `json:"mode,omitempty"`
+	Error     string `json:"error,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+// CancelSteerInput takes back a steer message the run has not taken yet.
+type CancelSteerInput struct {
+	ThreadID  string
+	MessageID string
+	State     AgentRunState
+}
+
+// CancelSteerResult is what CancelSteer answers.
+type CancelSteerResult struct {
+	Accepted bool   `json:"accepted"`
+	Error    string `json:"error,omitempty"`
 }
 
 // Attachment is one image on a user turn: a URL the provider can fetch, or
@@ -263,6 +316,12 @@ const (
 	RefusedQueueFull = "queue_full"
 	// RefusedBilling: the BillingPreCheck said no.
 	RefusedBilling = "billing"
+	// RefusedNoActiveRun: a steer found no run on the thread; send it with Run.
+	RefusedNoActiveRun = "no_active_run"
+	// RefusedInboxFull: too many steer messages are waiting on the thread.
+	RefusedInboxFull = "inbox_full"
+	// RefusedBadInput: a bad steer mode, or a message with no text and no image.
+	RefusedBadInput = "bad_input"
 )
 
 // RunResult is what Run answers. Accepted false carries a reason in Error
@@ -274,6 +333,10 @@ type RunResult struct {
 	State    ExecutionState `json:"state,omitempty"`
 	Error    string         `json:"error,omitempty"`
 	Reason   string         `json:"reason,omitempty"`
+	// Steered is true when IfActive sent the prompt to the active run.
+	Steered bool `json:"steered,omitempty"`
+	// MessageID is the steer message's id, when Steered.
+	MessageID string `json:"messageId,omitempty"`
 }
 
 // StopResult is what Stop answers.

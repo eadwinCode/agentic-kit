@@ -1,14 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import type { RuntimePorts } from '../ports/runtime.js';
 import type { RespondInput, RespondResult } from '../ports/runtime.js';
-import type { AgentEvent, NestedDescriptor, ResumeInfo } from './types.js';
-import { publish, runStatePayload, transition } from './publish.js';
-import { currentRunId } from './keys.js';
+import type { AgentEvent, NestedDescriptor, ProviderOptions, ResumeInfo } from './types.js';
+import type { AgentRunState } from './state.js';
+import { publish, publishEvent, runStatePayload, transition } from './publish.js';
+import { currentRunId, setInboxHint } from './keys.js';
 import { reclaimIfOrphaned } from './reclaim.js';
 import { enqueueJob } from './lease.js';
 import { DuplicateJobError, PRIORITY_LOW } from '../ports/queue.js';
 import { callWithSandboxHook } from './builtin/sandbox.js';
-import { TOOL_RUN, toolRunOf } from './builtin/run.js';
+import { TOOL_RUN, toolRunOf, type ToolRun } from './builtin/run.js';
 
 export const HITL_TTL_MS = 15 * 60_000;
 
@@ -19,6 +20,24 @@ export const HITL_TTL_MS = 15 * 60_000;
 export const HITL_PARKED = '__hitl_parked__';
 
 export const hitlKey = (toolCallId: string) => `agent:hitl:${toolCallId}`;
+/** The answer to a park the run detached: the first answer (or the timeout)
+ *  to write it wins. Kept apart from hitlKey, which holds the segment's
+ *  steer marker for that park. */
+export const hitlDetachedKey = (toolCallId: string) => `agent:hitl-detached:${toolCallId}`;
+
+/** What a segment writes in a park's hitlKey before it detaches or skips the
+ *  park for a steer message: its claim on the park, so an answer that lands
+ *  at the same time is not lost. A marker is not an answer. */
+export const STEER_DETACH_MARKER = '{"steered":"detach"}';
+export const STEER_SKIP_MARKER = '{"steered":"skip"}';
+
+/** The steer action a hitlKey value names, or null when it is an answer (or
+ *  nothing). */
+export function steerMarker(raw: string | null): 'detach' | 'skip' | null {
+  if (raw === STEER_DETACH_MARKER) return 'detach';
+  if (raw === STEER_SKIP_MARKER) return 'skip';
+  return null;
+}
 /** A park's expiry row on the queue, so an answer can withdraw it. */
 export const expiryJobKey = (toolCallId: string) => `hitl-expiry:${toolCallId}`;
 /** A park's resume row on the queue: one per answer, so the queue itself
@@ -66,7 +85,22 @@ export interface ParkRequest {
   /** How long the park stays answerable; absent keeps `config.hitlTtlMs`. A
    *  job that outlives it resumes as expired, like an unanswered approval. */
   ttlMs?: number;
+  /** The park may be detached when the user sends a new message while the
+   *  run waits on it: the call gets `placeholder` as its result for now, the
+   *  run goes on, and the job's result comes back later as a notice
+   *  message. Only a main-agent park that is not an approval can detach. */
+  detachable?: boolean;
+  /** The result the call gets when it is detached. Absent, a note that says
+   *  the job is still running (see DEFAULT_PLACEHOLDER). */
+  placeholder?: unknown;
 }
+
+/** What a detached call gets as its result when the tool gave no
+ *  placeholder of its own. */
+export const DEFAULT_PLACEHOLDER = {
+  status: 'running',
+  note: 'This job is still running. Its result will arrive later as a message. Do not start it again.',
+};
 
 /** What a tool throws to park itself:
  *
@@ -114,6 +148,10 @@ export interface ParkInput {
   nested?: NestedDescriptor;
   /** Dispatch ticket persisted in the INPUT_REQUIRED payload (§2.5) */
   resume: ResumeInfo;
+  /** See ParkRequest.detachable. */
+  detachable?: boolean;
+  /** See ParkRequest.placeholder. */
+  placeholder?: unknown;
 }
 
 /** Holds the parks a segment raised until the step that raised them is saved
@@ -172,7 +210,10 @@ export function withHitl(
 ): Record<string, any> {
   const out: Record<string, any> = {};
   for (const [name, t] of Object.entries(tools)) {
-    const park = async (toolCallId: string, args: unknown, request: ParkRequest) => {
+    const park = async (toolCallId: string, args: unknown, request: ParkRequest, signal?: AbortSignal) => {
+      // A call whose step was already cut (a steer, a stop) parks nothing:
+      // the step is dropped, and its park with it.
+      if (signal?.aborted) throw signal.reason ?? new Error('the step was cut');
       const p: ParkInput = {
         threadId,
         toolCallId,
@@ -184,6 +225,8 @@ export function withHitl(
         resume: ctx.resume,
         ...(request.reason ? { reason: request.reason } : {}),
         ...(request.ttlMs !== undefined ? { ttlMs: request.ttlMs } : {}),
+        ...(request.detachable ? { detachable: true } : {}),
+        ...(request.placeholder !== undefined ? { placeholder: request.placeholder } : {}),
       };
       // Written once the step is saved; with no box, at once.
       if (ctx.parks) ctx.parks.add(p);
@@ -193,8 +236,8 @@ export function withHitl(
     if ((t as any)?.requiresConfirmation) {
       out[name] = {
         ...t,
-        execute: (args: unknown, opts: { toolCallId?: string }) =>
-          park(opts?.toolCallId ?? randomUUID(), args, { reason: REASON_APPROVAL }),
+        execute: (args: unknown, opts: { toolCallId?: string; abortSignal?: AbortSignal }) =>
+          park(opts?.toolCallId ?? randomUUID(), args, { reason: REASON_APPROVAL }, opts?.abortSignal),
       };
       continue;
     }
@@ -237,7 +280,7 @@ export function withHitl(
           if (opts?.approval) {
             throw new Error(`tool ${name} parked again on resume; a resumed call must return`);
           }
-          return park(opts?.toolCallId ?? randomUUID(), err.request.payload ?? null, err.request);
+          return park(opts?.toolCallId ?? randomUUID(), err.request.payload ?? null, err.request, (opts as any)?.abortSignal);
         }
       },
     };
@@ -289,6 +332,8 @@ export async function parkForApproval(deps: RuntimePorts, i: ParkInput): Promise
     // an approval on the config's TTL.
     reason: i.reason ?? REASON_APPROVAL,
     expiresAt,
+    ...(i.detachable ? { detachable: true } : {}),
+    ...(i.placeholder !== undefined ? { placeholder: i.placeholder } : {}),
   });
   // The park names its run and when the run started, like every other
   // STATE_CHANGE, so a client keeps its timer without refetching history.
@@ -363,6 +408,18 @@ export interface PendingHitl {
    *  carries on from `resumeFrame`, the first frame still waiting. */
   landed?: boolean;
   resumeFrame?: number;
+  /** See ParkRequest.detachable. */
+  detachable?: boolean;
+  /** See ParkRequest.placeholder. */
+  placeholder?: unknown;
+}
+
+/** Whether a park can be detached (see ParkRequest.detachable): the tool
+ *  asked for it, it is not an approval, the main agent raised it, and its
+ *  call has no result yet. */
+export function canDetach(p: PendingHitl): boolean {
+  return !!p.detachable && !isApprovalPark(p) && p.agentId === null && p.frames.length === 0
+    && !p.nested && !p.landed;
 }
 
 /** When a park stops being answerable, epoch ms. */
@@ -395,6 +452,8 @@ function fromInputRequired(pending: AgentEvent): PendingHitl {
     reason?: string;
     expiresAt?: string;
     resume?: ResumeInfo;
+    detachable?: boolean;
+    placeholder?: unknown;
   };
   const expiresAt = p.expiresAt ? new Date(p.expiresAt).getTime() : NaN;
   return {
@@ -409,6 +468,8 @@ function fromInputRequired(pending: AgentEvent): PendingHitl {
     ...(Number.isFinite(expiresAt) ? { expiresAt } : {}),
     ...(p.reason ? { reason: p.reason } : {}),
     ...(p.resume ? { resume: p.resume } : {}),
+    ...(p.detachable ? { detachable: true } : {}),
+    ...(p.placeholder !== undefined && p.placeholder !== null ? { placeholder: p.placeholder } : {}),
   };
 }
 
@@ -474,8 +535,11 @@ export async function respond(deps: RuntimePorts, input: RespondInput): Promise<
   const open = await loadOpenHitls(deps, input.threadId);
   const match = open.find((p) => p.toolCallId === input.toolCallId && !p.landed);
 
-  if (thread?.state !== 'WAITING_FOR_INPUT' || !match) {
-    return { delivered: false, error: 'No matching pending input request' };
+  // A park the run detached is not open any more, but it still takes its
+  // answer, whatever the thread is doing now.
+  if (thread && !match) return respondDetached(deps, input);
+  if (!thread || thread.state !== 'WAITING_FOR_INPUT' || !match) {
+    return { delivered: false, error: NO_MATCH };
   }
 
   // Remaining-TTL expiry so a stale answer can never outlive its request: the
@@ -493,15 +557,17 @@ export async function respond(deps: RuntimePorts, input: RespondInput): Promise<
     JSON.stringify({ approved: input.approved, payload: input.payload }),
     { exSeconds: remainingSec, onlyIfNotExists: true },
   );
-  if (!written) return { delivered: false, error: 'This request was already answered' };
-  // Bus-only fast-path notice (seq 0 = never persisted) for live UIs (§2.5)
-  await deps.bus.publish(input.threadId, {
-    threadId: input.threadId,
-    seq: 0,
-    type: 'HITL_RESPONSE',
-    payload: { toolCallId: input.toolCallId, approved: input.approved },
-    createdAt: new Date(),
-  } as AgentEvent);
+  if (!written) {
+    // A segment that claimed the park for a steer got there first. Detached,
+    // the park still takes its answer as a detached one (its PARK_DETACHED
+    // entry may not be written yet; the open park has all that is needed).
+    // Skipped, there is nothing left to answer.
+    const marker = steerMarker(await deps.kv.get(hitlKey(input.toolCallId)));
+    if (marker === 'detach') return answerDetached(deps, input, match);
+    if (marker === 'skip') return { delivered: false, error: NO_MATCH };
+    return { delivered: false, error: ALREADY_ANSWERED };
+  }
+  await hitlResponseNotice(deps, input);
 
   // Resume the run segment through the queue — same dispatch path as the
   // original run, rebuilt from the ticket persisted in the event payload.
@@ -540,18 +606,233 @@ export async function respond(deps: RuntimePorts, input: RespondInput): Promise<
     // same answer is refused by the queue itself.
     }, { key: resumeJobKey(input.toolCallId) });
   } catch (err) {
-    if (err instanceof DuplicateJobError) return { delivered: false, error: 'This request was already answered' };
+    if (err instanceof DuplicateJobError) return { delivered: false, error: ALREADY_ANSWERED };
     // The answer is withdrawn so a retry of the request can land it.
     await deps.kv.del(hitlKey(input.toolCallId)).catch(() => undefined);
     throw new Error(`resume dispatch: ${err instanceof Error ? err.message : String(err)}`);
   }
-  // The park's own deadline is answered for: its row is withdrawn rather than
-  // left to be delivered as a no-op. Best-effort, like the row itself.
-  await deps.queue.cancel(expiryJobKey(input.toolCallId)).catch((err) => {
-    ((deps.log ?? console) as { warn?: (m: string, ...r: unknown[]) => void }).warn?.(
-      'park expiry row not withdrawn', { threadId: input.threadId, toolCallId: input.toolCallId, err },
-    );
-  });
+  await withdrawExpiry(deps, input.threadId, input.toolCallId);
 
   return { delivered: true };
+}
+
+const NO_MATCH = 'No matching pending input request';
+const ALREADY_ANSWERED = 'This request was already answered';
+
+/** Bus-only fast-path notice (seq 0 = never persisted) for live UIs (§2.5). */
+async function hitlResponseNotice(deps: RuntimePorts, input: RespondInput): Promise<void> {
+  await deps.bus.publish(input.threadId, {
+    threadId: input.threadId,
+    seq: 0,
+    type: 'HITL_RESPONSE',
+    payload: { toolCallId: input.toolCallId, approved: input.approved },
+    createdAt: new Date(),
+  } as AgentEvent);
+}
+
+/** The park's own deadline is answered for: its row is withdrawn rather than
+ *  left to be delivered as a no-op. Best-effort, like the row itself. */
+async function withdrawExpiry(deps: RuntimePorts, threadId: string, toolCallId: string): Promise<void> {
+  await deps.queue.cancel(expiryJobKey(toolCallId)).catch((err) => {
+    ((deps.log ?? console) as { warn?: (m: string, ...r: unknown[]) => void }).warn?.(
+      'park expiry row not withdrawn', { threadId, toolCallId, err },
+    );
+  });
+}
+
+/** The answer to a park the run detached (see ParkRequest.detachable). It
+ *  does not resume the park: it goes in the run's inbox as a result, and the
+ *  run that holds the thread takes it at a step boundary. The thread's state
+ *  does not matter: the run may be working, parked on something else, or
+ *  ended. */
+async function respondDetached(deps: RuntimePorts, input: RespondInput): Promise<RespondResult> {
+  const park = (await loadDetachedParks(deps, input.threadId)).find((p) => p.toolCallId === input.toolCallId);
+  if (!park) return { delivered: false, error: NO_MATCH };
+  return answerDetached(deps, input, park);
+}
+
+/** Queue the answer to a detached park as its result. */
+async function answerDetached(deps: RuntimePorts, input: RespondInput, park: PendingHitl): Promise<RespondResult> {
+  const remainingMs = hitlDeadline(park, deps.config) - Date.now();
+  if (remainingMs <= 0) return { delivered: false, error: 'This request has expired' };
+  // The first answer wins, as for an open park. The key stays as the guard
+  // against a second answer until it lapses.
+  const written = await deps.kv.set(
+    hitlDetachedKey(input.toolCallId),
+    JSON.stringify({ approved: input.approved, payload: input.payload }),
+    { exSeconds: Math.max(60, Math.floor(remainingMs / 1000)), onlyIfNotExists: true },
+  );
+  if (!written) return { delivered: false, error: ALREADY_ANSWERED };
+  try {
+    await queueParkResult(
+      deps, input.threadId, park, input.approved ? 'finished' : 'denied', input.approved, input.payload,
+    );
+  } catch (err) {
+    // The answer is taken back, so a retry of the request (or the park's
+    // expiry) can land it. A crash between the two writes can still lose
+    // it: the key then refuses every later answer until it lapses.
+    await deps.kv.del(hitlDetachedKey(input.toolCallId)).catch(() => {});
+    throw err;
+  }
+  await hitlResponseNotice(deps, input);
+  await withdrawExpiry(deps, input.threadId, input.toolCallId);
+  // The thread's current run takes it. The park's ticket only fits that run
+  // when the park is its own.
+  const runId = await currentRunId(deps, input.threadId);
+  const ticket = park.resume && park.resume.runId === runId ? park.resume : undefined;
+  await poke(deps, input.threadId, runId, park.resume?.agent ?? '', ticket).catch((err) => {
+    (deps.log ?? console).error('wake not queued; a later look takes the result', {
+      threadId: input.threadId, toolCallId: input.toolCallId, err,
+    });
+  });
+  return { delivered: true };
+}
+
+/** Save a detached park's result in the inbox, then set the hint. */
+export async function queueParkResult(
+  deps: RuntimePorts,
+  threadId: string,
+  p: PendingHitl,
+  status: 'finished' | 'denied' | 'timed_out',
+  approved: boolean,
+  payload: unknown,
+): Promise<void> {
+  await publish(deps, threadId, 'PARK_RESULT_QUEUED', {
+    toolCallId: p.toolCallId,
+    toolName: p.toolName,
+    runId: p.resume?.runId ?? '',
+    status,
+    approved,
+    payload: payload ?? null,
+    agent: p.resume?.agent ?? '',
+  });
+  await setInboxHint(deps, threadId);
+}
+
+/** Parks a run detached whose result has not come back yet (see
+ *  ParkRequest.detachable), from any run on the thread. */
+export async function loadDetachedParks(deps: RuntimePorts, threadId: string): Promise<PendingHitl[]> {
+  const events = await deps.storage.events.list(threadId, {
+    types: ['INPUT_REQUIRED', 'PARK_DETACHED', 'PARK_RESULT_QUEUED'],
+  });
+  const detached = new Set<string>();
+  const queued = new Set<string>();
+  for (const e of events) {
+    const id = (e.payload as { toolCallId?: string } | null)?.toolCallId;
+    if (!id) continue;
+    if (e.type === 'PARK_DETACHED') detached.add(id);
+    if (e.type === 'PARK_RESULT_QUEUED') queued.add(id);
+  }
+  return events
+    .filter((e) => e.type === 'INPUT_REQUIRED')
+    .map(fromInputRequired)
+    .filter((p) => detached.has(p.toolCallId) && !queued.has(p.toolCallId));
+}
+
+/** Queue a poke (a `wake` job) so a run that is idle or parked looks at its
+ *  inbox. It carries the run's ticket: the one given, else an open park's,
+ *  else the run record's. With none of these it names the thread's model and
+ *  `agentName`. Housekeeping: it has no enqueue time, so it is never counted
+ *  against `maxQueueWaitMs`. */
+export async function poke(
+  deps: RuntimePorts,
+  threadId: string,
+  runId: string | undefined,
+  agentName: string | undefined,
+  ticket?: ResumeInfo,
+): Promise<void> {
+  const thread = await deps.storage.threads.get(threadId);
+  if (!thread) return;
+  let resume = ticket;
+  if (!resume && thread.state === 'WAITING_FOR_INPUT') {
+    resume = (await loadOpenHitls(deps, threadId)).find((p) => p.resume)?.resume;
+  }
+  if (resume) {
+    await enqueueJob(deps, {
+      kind: 'wake',
+      threadId,
+      runId,
+      model: resume.model,
+      // An empty agent on the ticket falls back to the caller's agent.
+      ...(resume.agent || agentName ? { agent: resume.agent || agentName } : {}),
+      ...(resume.tokenBudget !== undefined ? { tokenBudget: resume.tokenBudget } : {}),
+      ...(resume.costBudgetMicros !== undefined ? { costBudgetMicros: resume.costBudgetMicros } : {}),
+      ...(resume.providerOptions ? { providerOptions: resume.providerOptions } : {}),
+      ...(resume.state ? { state: resume.state } : {}),
+      ...(resume.maxSteps ? { maxSteps: resume.maxSteps } : {}),
+      ...(resume.dispatchedAt ? { dispatchedAt: resume.dispatchedAt } : {}),
+    });
+    return;
+  }
+  // A failed read is the caller's to log: a poke with the wrong budget or
+  // agent would be worse than none.
+  const rec = runId ? await deps.admin.runs.get(runId) : null;
+  const agent = rec?.agent || agentName;
+  await enqueueJob(deps, {
+    kind: 'wake',
+    threadId,
+    runId,
+    model: rec?.model ?? thread.model,
+    ...(agent ? { agent } : {}),
+    ...(rec?.costBudgetMicros ? { costBudgetMicros: rec.costBudgetMicros } : {}),
+    ...(rec?.maxSteps ? { maxSteps: rec.maxSteps } : {}),
+    ...(rec?.runState ? { state: rec.runState } : {}),
+    ...(rec?.providerOptions ? { providerOptions: rec.providerOptions as ProviderOptions } : {}),
+    ...(rec?.tokenBudget ? { tokenBudget: rec.tokenBudget } : {}),
+  });
+}
+
+/** How long an approved tool's output is kept for a retry that has to land
+ *  it: far past any retry backoff. */
+const HITL_DONE_TTL_SECONDS = 24 * 60 * 60;
+
+/** Run a call a human (or a job) answered yes to (§2.5): the same tool, with
+ *  the answer's payload on its `approval`, and the same context a live call
+ *  gets. Used for an approved park and for a detached park's result.
+ *
+ *  The output is kept under `hitlDoneKey` the moment it returns, so a worker
+ *  that dies before the result is saved does not run the tool a second time
+ *  on the retry: the retry reuses the output. A tool that fails gives
+ *  `{ error }`: the model reads it as the call's result. */
+export async function runApprovedTool(
+  deps: RuntimePorts,
+  threadId: string,
+  call: { toolCallId: string; toolName: string; arguments: unknown },
+  target: { execute?: (args: unknown, opts: unknown) => Promise<unknown> } | undefined,
+  payload: unknown,
+  signal: AbortSignal,
+  state: AgentRunState,
+  toolRun: ToolRun,
+): Promise<unknown> {
+  if (!target?.execute) return { error: `Unknown tool: ${call.toolName}` };
+
+  const done = await deps.kv.get(hitlDoneKey(call.toolCallId));
+  if (done !== null) return JSON.parse(done); // it already ran
+
+  let result: unknown;
+  try {
+    // The approved call is a sandbox call like a live one: the hook runs
+    // after it the same way.
+    result = await callWithSandboxHook(toolRun, call.toolName, call.toolCallId, () => false, (run) =>
+      target.execute!(call.arguments, {
+        toolCallId: call.toolCallId,
+        abortSignal: signal,
+        // The resumed tool gets the same context a live one does (§2.10).
+        state,
+        publishEvent: (type: string, p: unknown, options?: { durable?: boolean }) =>
+          publishEvent(deps, threadId, type, p, options),
+        // What the human sent back with the approval (§2.5): answers to
+        // the questions the tool asked, a corrected value, a reason.
+        approval: { payload },
+        threadId,
+        runId: toolRun.runId,
+        [TOOL_RUN]: run ?? toolRun,
+      }));
+  } catch (err) {
+    result = { error: err instanceof Error ? err.message : String(err) };
+  }
+  await deps.kv.set(hitlDoneKey(call.toolCallId), JSON.stringify(result ?? null), {
+    exSeconds: HITL_DONE_TTL_SECONDS,
+  });
+  return result;
 }

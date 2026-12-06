@@ -257,6 +257,12 @@ export interface RunInput {
    *  optimistic copy for the real one by id, never by matching text. Opaque
    *  to the platform, and not stored. */
   clientMessageId?: string;
+  /** What to do when the thread already has an active run. Absent, the run
+   *  is refused with `active_run`. `'queue'` or `'interrupt'` sends the
+   *  prompt to that run instead, as `steer` does with that mode; the result
+   *  then has `steered: true` and the message's id. An edit cannot be sent
+   *  this way. */
+  ifActive?: SteerMode;
 }
 
 /** An image on a user turn: a URL the provider can fetch, or a data: URL. */
@@ -265,10 +271,13 @@ export interface Attachment {
   mediaType?: string;
 }
 
-/** Why a run was refused, for a host that answers differently to each:
- *  `active_run` (the thread already has one), `queue_full` (try again
- *  shortly), `billing` (the billing check said no). */
-export type RefusedReason = 'active_run' | 'queue_full' | 'billing';
+/** Why a run or a steer was refused, for a host that answers differently to
+ *  each: `active_run` (the thread already has one), `queue_full` (try again
+ *  shortly), `billing` (the billing check said no), `no_active_run` (a steer
+ *  with no run to take it), `inbox_full` (too many steer messages wait
+ *  already), `bad_input` (an unknown mode, or a message with no text and no
+ *  image). */
+export type RefusedReason = 'active_run' | 'queue_full' | 'billing' | 'no_active_run' | 'inbox_full' | 'bad_input';
 
 export interface RunResult {
   accepted: boolean;
@@ -279,6 +288,52 @@ export interface RunResult {
    *  in-process worker must pass it back, or its dispatch has no identity. */
   runId?: string;
   state?: ExecutionState;
+  error?: string;
+  /** True when the prompt went to the active run (see RunInput.ifActive). */
+  steered?: boolean;
+  /** The steer message's id, when `steered`. */
+  messageId?: string;
+}
+
+/** How a steer message reaches the run. `'queue'` (the default): the run
+ *  takes it at its next step boundary. `'interrupt'`: the model call in
+ *  flight is cut, and the run goes on with the message at once. */
+export type SteerMode = 'queue' | 'interrupt';
+
+/** A message for a run that is already working (see AgentHandle.steer). */
+export interface SteerInput {
+  threadId: string;
+  prompt: string;
+  attachments?: Attachment[];
+  /** Absent means `'queue'`. */
+  mode?: SteerMode;
+  /** The sender's own name for the message, as on RunInput. A second steer
+   *  with the same one is not sent again. */
+  clientMessageId?: string;
+  /** The run state (§2.10) for the storage calls the steer makes. */
+  state?: AgentRunState;
+}
+
+export interface SteerResult {
+  accepted: boolean;
+  threadId: string;
+  /** The run the message went to. */
+  runId?: string;
+  /** The message's id while it waits. Pass it to `cancelSteer`. */
+  messageId?: string;
+  mode?: SteerMode;
+  error?: string;
+  reason?: RefusedReason;
+}
+
+export interface CancelSteerInput {
+  threadId: string;
+  messageId: string;
+  state?: AgentRunState;
+}
+
+export interface CancelSteerResult {
+  accepted: boolean;
   error?: string;
 }
 
@@ -515,6 +570,16 @@ export interface AgentHandle {
 
   /** Platform stop (§2.1) — works regardless of which agent's run is active. */
   stop(threadId: string, state?: AgentRunState): Promise<StopResult>;
+
+  /** Send a message to the run the thread has now. It waits in the run's
+   *  inbox; the run takes it at its next step boundary (`'queue'`), or cuts
+   *  the model call in flight and goes on with it (`'interrupt'`). A run
+   *  parked on a detachable job detaches it and goes on. Refused with
+   *  `no_active_run` when the thread has no run: send it with `run`. */
+  steer(input: SteerInput): Promise<SteerResult>;
+
+  /** Take back a steer message the run has not taken yet. */
+  cancelSteer(input: CancelSteerInput): Promise<CancelSteerResult>;
 }
 
 /** Operational reads (§2.9); see `AgentCore.admin`. */

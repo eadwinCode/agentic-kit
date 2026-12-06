@@ -21,6 +21,12 @@ export const RECORD_EVENT_TYPES: ReadonlySet<string> = new Set([
   'MESSAGES_DROPPED',
   'RUN_STARTED',
   'RUN_ENDED',
+  'MESSAGE_QUEUED',
+  'MESSAGE_STEERED',
+  'MESSAGE_UNQUEUED',
+  'PARK_DETACHED',
+  'PARK_RESULT_QUEUED',
+  'PARK_RESULT_DELIVERED',
 ]);
 
 /** The run an entry belongs to: the one given, else the one its payload
@@ -133,6 +139,13 @@ export const RESERVED_EVENT_TYPES: ReadonlySet<string> = new Set([
   'RUN_ENDED',
   'RECORD_CHANGED',
   'SNAPSHOT',
+  'MESSAGE_QUEUED',
+  'MESSAGE_STEERED',
+  'MESSAGE_UNQUEUED',
+  'PARK_DETACHED',
+  'PARK_RESULT_QUEUED',
+  'PARK_RESULT_DELIVERED',
+  'STEP_INTERRUPTED',
 ]);
 
 export interface PublishEventOptions {

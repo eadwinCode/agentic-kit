@@ -1,4 +1,4 @@
-import type { StreamEvent } from './types.js';
+import type { ParkResultStatus, SteerMode, StreamEvent } from './types.js';
 
 /** Just the call signature. `typeof fetch` also carries runtime-specific
  *  extras (Bun adds `preconnect`) that a plain wrapper cannot satisfy. */
@@ -22,6 +22,11 @@ export interface AgentRoutes {
   stop: string;
   /** POST { threadId, toolCallId, approved, payload? } — answer an approval */
   respond: string;
+  /** POST { threadId, prompt, mode, clientMessageId, attachments? } →
+   *  SteerResult. Sends a message to the run that is going. */
+  steer: string;
+  /** POST { threadId, messageId } — take back a message that still waits */
+  cancelSteer: string;
   /** GET, server-sent events. Resumes from `cursor` ("<seq> <streamId>
    *  <offset>"); `since` is the record seq alone, for an older server.
    *  `lastMessageId` lets a catch-up carry only the messages after it. */
@@ -40,6 +45,8 @@ export const defaultRoutes: AgentRoutes = {
   run: '/api/agent/run',
   stop: '/api/agent/control',
   respond: '/api/agent/respond',
+  steer: '/api/agent/steer',
+  cancelSteer: '/api/agent/steer/cancel',
   stream: '/api/agent/stream',
   history: '/api/agent/history',
   usage: '/api/agent/usage',
@@ -81,6 +88,12 @@ export interface ActivityLabels {
   stopFailed: string;
   responseFailed: string;
   loadFailed: string;
+  /** `steer()` was called with no open thread. */
+  steerNoThread: string;
+  /** The steer request failed on the way, with no word from the server. */
+  steerFailed: string;
+  /** `cancelQueued()` did not go through. */
+  cancelQueuedFailed: string;
 }
 
 export const defaultLabels: ActivityLabels = {
@@ -110,6 +123,9 @@ export const defaultLabels: ActivityLabels = {
   stopFailed: 'Could not stop run',
   responseFailed: 'Could not send response',
   loadFailed: 'Could not load conversation',
+  steerNoThread: 'There is no run to send this to',
+  steerFailed: 'Could not send message',
+  cancelQueuedFailed: 'Could not cancel message',
 };
 
 /** How a message turns into display text. The defaults are plain and
@@ -119,6 +135,8 @@ export interface EntryFormat {
   toolCall(toolName: string, args: unknown): string;
   toolResult(toolName: string | undefined, result: unknown): string;
   subagentStarted(name: string): string;
+  /** The line a background job's result shows as. */
+  parkResult(toolName: string, status: ParkResultStatus, result: unknown): string;
 }
 
 const json = (value: unknown) => {
@@ -136,6 +154,8 @@ export const defaultFormat: EntryFormat = {
   toolResult: (toolName, result) =>
     `↳ ${toolName ? `${toolName}: ` : ''}${defaultFormat.truncate(json(result), 220)}`,
   subagentStarted: (name) => `▸ subagent "${name}" started`,
+  parkResult: (toolName, status) =>
+    `Background job ${toolName} ${status === 'denied' ? 'was denied' : status === 'timed_out' ? 'timed out' : 'finished'}`,
 };
 
 /** Where the open thread id is remembered between reloads. This is app policy,
@@ -264,6 +284,12 @@ export interface AgentRunConfig {
   threadsRefreshMs?: number | false;
   /** Load the thread list on mount. Off for a single-thread embed. */
   loadThreadsOnMount?: boolean;
+  /** What `run()` does while the thread already has a run going.
+   *  `refuse` (the default) refuses with `labels.runBusy`. `queue` sends the
+   *  message to that run, to be read at the end of its current step.
+   *  `interrupt` sends it and cuts the step that is running. Both use the
+   *  `steer` route, and an edit is still refused. */
+  whenBusy?: 'refuse' | SteerMode;
 }
 
 export interface ResolvedConfig {
@@ -280,6 +306,7 @@ export interface ResolvedConfig {
   onCustom: ((name: string, value: unknown) => void) | undefined;
   threadsRefreshMs: number | false;
   loadThreadsOnMount: boolean;
+  whenBusy: 'refuse' | SteerMode;
 }
 
 export function resolveConfig(config: AgentRunConfig = {}): ResolvedConfig {
@@ -302,6 +329,7 @@ export function resolveConfig(config: AgentRunConfig = {}): ResolvedConfig {
     onCustom: config.onCustom,
     threadsRefreshMs: config.threadsRefreshMs ?? 30_000,
     loadThreadsOnMount: config.loadThreadsOnMount ?? true,
+    whenBusy: config.whenBusy ?? 'refuse',
   };
 }
 

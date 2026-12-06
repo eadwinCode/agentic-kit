@@ -291,6 +291,10 @@ func (s *SegmentStream) mapLocked(typ string, p map[string]any, payload json.Raw
 				OutputTokens: num(p["outputTokens"]), TotalTokens: num(p["totalTokens"]),
 			},
 		})
+	// A steer cut the model call in flight: what it was writing ends here.
+	// Nothing of the cut step is saved, so no STEP_FINISHED follows.
+	case "STEP_INTERRUPTED":
+		return s.endBlocksLocked("")
 	case "INPUT_REQUIRED":
 		var e ports.InputRequiredEvent
 		_ = json.Unmarshal(payload, &e)

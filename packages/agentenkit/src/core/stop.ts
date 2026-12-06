@@ -1,6 +1,7 @@
 import type { RuntimePorts } from '../ports/runtime.js';
 import { ACTIVE_STATES, publish, transition } from './publish.js';
-import { loadOpenHitls } from './hitl.js';
+import { loadOpenHitls, type PendingHitl } from './hitl.js';
+import { unqueueMessages } from './inbox.js';
 import type { StopResult } from '../ports/runtime.js';
 import { currentRunId } from './keys.js';
 import type { RegisteredAgent } from './agent.js';
@@ -51,6 +52,12 @@ export async function stop(deps: RuntimePorts, threadId: string, opts: StopOptio
   });
 
   if (wasParked) await closeOpenParks(deps, threadId);
+
+  // The steer messages still waiting never reach a run now. Park results
+  // stay: they go with the next run.
+  await unqueueMessages(deps, threadId, 'stopped').catch((err) => {
+    (deps.log ?? console).error('steer messages not unqueued after a stop', { threadId, runId, err });
+  });
 
   return { accepted: true };
 }
@@ -107,37 +114,52 @@ async function settleAfterStop(
  *  close their whole chain: the child's call and every spawnSubagent call
  *  waiting on it (§2.7), whose run records end CANCELLED too. */
 export async function closeOpenParks(deps: RuntimePorts, threadId: string): Promise<void> {
-  const result = { cancelled: true, reason: 'stopped' };
-  const toolResult = (toolCallId: string, toolName: string) => [
-    { type: 'tool-result', toolCallId, toolName, result },
-  ];
   const closed = new Set<string>(); // two parks in one child share its frames
+  const result = { cancelled: true, reason: 'stopped' };
   for (const pending of await loadOpenHitls(deps, threadId)) {
-    let frames = pending.frames;
-    if (pending.landed) {
-      // Its own call has its result already; only the levels above wait.
-      frames = frames.slice(pending.resumeFrame ?? 0);
-    } else {
-      await deps.storage.messages.append(threadId, {
-        role: 'tool',
-        agentId: pending.agentId,
-        content: toolResult(pending.toolCallId, pending.toolName),
-      });
-      if (pending.nested) {
-        await recordStoppedRun(deps, pending.nested.agentId, new Date());
-      }
+    await closePark(deps, threadId, pending, result, result, closed);
+  }
+}
+
+/** Answer ONE open park with `result`, and every call waiting on it above
+ *  (§2.7) with `frameResult`; their run records end CANCELLED too. `closed`
+ *  holds the frames already closed, so two parks in one child close its
+ *  frames once. */
+export async function closePark(
+  deps: RuntimePorts,
+  threadId: string,
+  pending: PendingHitl,
+  result: unknown,
+  frameResult: unknown,
+  closed: Set<string> = new Set(),
+): Promise<void> {
+  const toolResult = (toolCallId: string, toolName: string, value: unknown) => [
+    { type: 'tool-result', toolCallId, toolName, result: value },
+  ];
+  let frames = pending.frames;
+  if (pending.landed) {
+    // Its own call has its result already; only the levels above wait.
+    frames = frames.slice(pending.resumeFrame ?? 0);
+  } else {
+    await deps.storage.messages.append(threadId, {
+      role: 'tool',
+      agentId: pending.agentId,
+      content: toolResult(pending.toolCallId, pending.toolName, result),
+    });
+    if (pending.nested) {
+      await recordStoppedRun(deps, pending.nested.agentId, new Date());
     }
-    for (const frame of frames) {
-      if (closed.has(frame.toolCallId)) continue;
-      closed.add(frame.toolCallId);
-      await deps.storage.messages.append(threadId, {
-        role: 'tool',
-        agentId: frame.agentId,
-        content: toolResult(frame.toolCallId, 'spawnSubagent'),
-      });
-      if (frame.nested) {
-        await recordStoppedRun(deps, frame.nested.agentId, new Date());
-      }
+  }
+  for (const frame of frames) {
+    if (closed.has(frame.toolCallId)) continue;
+    closed.add(frame.toolCallId);
+    await deps.storage.messages.append(threadId, {
+      role: 'tool',
+      agentId: frame.agentId,
+      content: toolResult(frame.toolCallId, 'spawnSubagent', frameResult),
+    });
+    if (frame.nested) {
+      await recordStoppedRun(deps, frame.nested.agentId, new Date());
     }
   }
 }

@@ -53,15 +53,26 @@ func verdictReady(ctx context.Context, deps ports.RuntimePorts, pending PendingH
 	if pending.Landed {
 		return "answered", nil // its result is in the history already
 	}
-	if _, found, err := deps.Kv.Get(ctx, HitlKey(pending.ToolCallID)); err != nil {
+	raw, found, err := deps.Kv.Get(ctx, HitlKey(pending.ToolCallID))
+	if err != nil {
 		return "", err
-	} else if found {
-		return "answered", nil
 	}
-	if !time.Now().Before(pending.Deadline(deps.Config)) {
-		return "expired", nil
+	return readinessFrom(pending, raw, found, deps.Config), nil
+}
+
+// readinessFrom is verdictReady given the park's answer key. A steer marker
+// is not an answer.
+func readinessFrom(pending PendingHitl, raw string, found bool, cfg ports.AgentConfig) string {
+	if pending.Landed {
+		return "answered" // its result is in the history already
 	}
-	return "open", nil
+	if _, marked := steerMarker(raw); found && !marked {
+		return "answered"
+	}
+	if !time.Now().Before(pending.Deadline(cfg)) {
+		return "expired"
+	}
+	return "open"
 }
 
 // settleVerdict turns a settled approval into the tool result the
@@ -82,7 +93,8 @@ func settleVerdict(ctx, genCtx context.Context, deps ports.RuntimePorts, threadI
 	if err != nil {
 		return nil, false, err
 	}
-	if !found {
+	if _, marked := steerMarker(raw); !found || marked {
+		// No answer: a steer marker only held the key.
 		return MarshalPayload(map[string]any{"responded": false, "cancelled": true, "reason": "timeout"}), true, nil
 	}
 	var answer struct {
@@ -95,13 +107,23 @@ func settleVerdict(ctx, genCtx context.Context, deps ports.RuntimePorts, threadI
 	if !answer.Approved {
 		return MarshalPayload(map[string]any{"denied": true}), false, nil
 	}
+	result, err := runApprovedCall(ctx, genCtx, deps, threadID, pending, answer.Payload, target, state, toolRun)
+	return result, false, err
+}
+
+// runApprovedCall runs an answered park's tool call again, with the answer's
+// payload on its Approval (§2.5), and keeps the output under HitlDoneKey
+// before it returns. A kept output is reused instead: the call already ran
+// and its result was never saved. Used by settleVerdict and by the take of a
+// detached park's result, so both run the call the same way.
+func runApprovedCall(ctx, genCtx context.Context, deps ports.RuntimePorts, threadID string, pending PendingHitl, payload json.RawMessage, target *ports.Tool, state ports.AgentRunState, toolRun ToolRun) (json.RawMessage, error) {
 	if target == nil || target.Execute == nil {
-		return MarshalPayload(map[string]any{"error": "Unknown tool: " + pending.ToolName}), false, nil
+		return MarshalPayload(map[string]any{"error": "Unknown tool: " + pending.ToolName}), nil
 	}
 	if done, found, err := deps.Kv.Get(ctx, HitlDoneKey(pending.ToolCallID)); err != nil {
-		return nil, false, err
+		return nil, err
 	} else if found {
-		return json.RawMessage(done), false, nil // it already ran; its result was never saved
+		return json.RawMessage(done), nil // it already ran; its result was never saved
 	}
 	args := pending.Arguments
 	if len(args) == 0 {
@@ -110,7 +132,7 @@ func settleVerdict(ctx, genCtx context.Context, deps ports.RuntimePorts, threadI
 	// The resumed tool gets the same context a live one does (§2.10), plus
 	// what the human sent back with the approval.
 	toolCtx := ContextWithPublisher(ContextWithRunState(genCtx, state), ThreadPublisher(deps, threadID))
-	toolCtx = ContextWithApproval(ContextWithToolCallID(toolCtx, pending.ToolCallID), Approval{Payload: answer.Payload})
+	toolCtx = ContextWithApproval(ContextWithToolCallID(toolCtx, pending.ToolCallID), Approval{Payload: payload})
 	toolCtx = ContextWithToolRun(toolCtx, toolRun)
 	var output string
 	result := json.RawMessage(nil)
@@ -128,9 +150,9 @@ func settleVerdict(ctx, genCtx context.Context, deps ports.RuntimePorts, threadI
 		result = jsonOrString(output)
 	}
 	if _, err := deps.Kv.Set(ctx, HitlDoneKey(pending.ToolCallID), string(result), ports.SetOptions{Expiry: hitlDoneTTL}); err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	return result, false, nil
+	return result, nil
 }
 
 // hitlDoneTTL is how long an approved tool's output is kept for a retry
@@ -474,6 +496,16 @@ func finishedEarlier(ctx context.Context, deps ports.RuntimePorts, threadID, run
 	return text, true
 }
 
+// runSettled reports whether a run's settle already ran (§5.6). A run with
+// no record is not.
+func runSettled(ctx context.Context, deps ports.RuntimePorts, runID string) bool {
+	if runID == "" {
+		return false
+	}
+	rec, err := deps.Admin.Runs().Get(ctx, runID)
+	return err == nil && rec != nil && rec.SettledAt != nil
+}
+
 // isTerminal reports whether a state is one a run cannot leave.
 func isTerminal(state ports.ExecutionState) bool {
 	return state == ports.StateCancelled || state == ports.StateCompleted || state == ports.StateFailed
@@ -774,6 +806,14 @@ func Execute(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 	genCtx, cancel := context.WithCancel(genBase)
 	var abortedFlag, lockLost atomic.Bool
 	aborted := func() bool { return abortedFlag.Load() }
+	// The main loop's interrupt state: the poll below cuts the model call in
+	// flight when an interrupt-mode steer message comes in. Steering needs a
+	// run id (a take claims items for its run), so a run with none has it
+	// off: no take, no detach or skip, no inbox look.
+	var steering *Steering
+	if runID != "" {
+		steering = &Steering{}
+	}
 	pollDone := make(chan struct{})
 	go func() {
 		defer close(pollDone)
@@ -793,6 +833,14 @@ func Execute(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 					abortedFlag.Store(true)
 					cancel()
 					return
+				}
+				// The key is per thread, and a replaced run stopped above, so
+				// any value here is for this run.
+				if steering == nil {
+					continue
+				}
+				if nonce, _, err := deps.Kv.Get(ctx, InterruptKey(threadID)); err == nil && nonce != "" {
+					steering.interrupt(nonce)
 				}
 			}
 		}
@@ -862,6 +910,22 @@ func Execute(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 		settleEndedRun(ctx, deps, agent, threadID, runID)
 		return OutcomeExecuted, nil
 	}
+	// A wake job only matters to a parked run, whose parks the inbox may let
+	// go of. A queued run's dispatch or retry takes the inbox itself, and a
+	// running one's lock holder does: nothing to do here, and no segment,
+	// pickup or bill for it.
+	if input.Kind == ports.JobWake && durable.State != ports.StateWaitingForInput {
+		return OutcomeExecuted, nil
+	}
+	// A wake that can change nothing ends here, before the billing check
+	// and the segment: the run stays parked as it was.
+	if input.Kind == ports.JobWake {
+		if can, err := wakeCanAct(ctx, deps, threadID); err != nil {
+			return "", err
+		} else if !can {
+			return OutcomeExecuted, nil
+		}
+	}
 
 	// A wait has a ceiling (§2.8): a job picked up long past it fails with
 	// the reason, instead of doing work nobody is waiting for any more.
@@ -883,9 +947,7 @@ func Execute(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 		budget := &ports.RunBudget{CostBudgetMicros: costBudget, MaxSteps: input.MaxSteps}
 		check := ports.BillingCheck{
 			ThreadID: threadID, RunID: runID, State: input.State, Stage: ports.BillingAtPickup, Budget: budget,
-			PublishEvent: func(ctx context.Context, typ string, payload any, durable bool) (ports.AgentEvent, error) {
-				return PublishEvent(ctx, deps, threadID, typ, payload, PublishOptions{Durable: durable})
-			},
+			PublishEvent: billingPublisher(deps, threadID),
 		}
 		if err := deps.Config.BillingPreCheck(ctx, check); err != nil {
 			log.Warn("run refused at pickup", "err", err)
@@ -996,6 +1058,33 @@ func Execute(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 	toolRun := ToolRun{Deps: deps, ThreadID: threadID, RunID: runID, AgentName: agent.Name, Ledger: ledger, State: input.State}
 	tools := WithToolRun(WithRunState(WithPublishEvent(deps, threadID, WithHitl(deps, threadID, rawTools, HitlCtx{Resume: resume, Parks: parks})), input.State), toolRun)
 
+	// takeFromInbox moves what waits in the inbox into the history (see
+	// takeInbox), for the main loop only. The interrupt key is read first: a
+	// take that handled everything clears the interrupt it was for, and one
+	// set after the read stays for the next take.
+	var takeFromInbox func(c context.Context) ([]provider.Message, error)
+	if steering != nil {
+		takeFromInbox = func(c context.Context) ([]provider.Message, error) {
+			nonce, _, err := deps.Kv.Get(c, InterruptKey(threadID))
+			if err != nil {
+				return nil, err
+			}
+			taken, err := takeInbox(c, deps, inboxTake{
+				threadID: threadID, runID: runID, genCtx: genCtx, rawTools: rawTools, state: input.State, toolRun: toolRun,
+			})
+			if err != nil {
+				return taken, err
+			}
+			if nonce != "" {
+				if _, err := deps.Kv.DelIfValue(c, InterruptKey(threadID), nonce); err != nil {
+					return taken, err
+				}
+			}
+			steering.markTaken(nonce)
+			return taken, nil
+		}
+	}
+
 	// §2.5 resume: a WAITING thread at segment start is either the /respond
 	// continuation or a redelivery of the original job while still parked.
 	if durable.State == ports.StateWaitingForInput {
@@ -1004,9 +1093,27 @@ func Execute(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 			return "", err
 		}
 		if len(open) == 0 {
-			// WAITING without a pending request cannot be continued: fail into
-			// the §2.8 policy rather than corrupting the conversation.
-			return "", fmt.Errorf("thread %s is WAITING_FOR_INPUT without a pending INPUT_REQUIRED", threadID)
+			// A steer that let go of every park and died before the resume
+			// left this: the message that did it still waits, so the run goes
+			// on. Anything else is WAITING without a pending request, which
+			// cannot be continued: fail into the §2.8 policy rather than
+			// corrupting the conversation.
+			waiting := false
+			if steering != nil {
+				if waiting, err = messageWaiting(ctx, deps, threadID); err != nil {
+					return "", err
+				}
+			}
+			if !waiting {
+				return "", fmt.Errorf("thread %s is WAITING_FOR_INPUT without a pending INPUT_REQUIRED", threadID)
+			}
+		}
+		// A message waiting for this run may let it go of some parks: it
+		// detaches the ones that can, and an interrupt closes the rest.
+		if steering != nil {
+			if open, err = steerParked(ctx, deps, threadID, runID, open); err != nil {
+				return "", err
+			}
 		}
 		resumed, err := resumePendingHitl(ctx, genCtx, deps, threadID, open, rawTools, subCtx, input.State, toolRun)
 		if err != nil {
@@ -1021,6 +1128,15 @@ func Execute(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 			ReleaseRunSandbox(ctx, deps, threadID, runID, true)
 			segEnd = &ports.RunFinishedEvent{Status: "parked"}
 			return OutcomeExecuted, nil
+		}
+	}
+
+	// What waits in the inbox goes into the history before the prompt is
+	// built, so the first call sees it. A settled run takes nothing: it is
+	// over, and a new run answers the inbox.
+	if takeFromInbox != nil && !runSettled(ctx, deps, runID) {
+		if _, err := takeFromInbox(ctx); err != nil {
+			return "", err
 		}
 	}
 
@@ -1067,7 +1183,9 @@ func Execute(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 				AgentID: "", RunID: runID, Kind: agent.Kind, Model: model.Instance(),
 				Messages: messages, Tools: tools, MaxSteps: steps,
 				GenCtx: genCtx, Aborted: aborted, Fenced: lease.Lost,
-				CommitParks:     func(c context.Context) error { return CommitParks(c, deps, parks) },
+				CommitParks: func(c context.Context) error { return CommitParks(c, deps, parks) },
+				DropParks:   func() { parks.take() },
+				TakeInbox:   takeFromInbox, Steering: steering,
 				ProviderOptions: providerOptions, TokenBudget: tokenBudget,
 				SystemFn: agent.Args.SystemFn, PrepareStep: agent.Args.PrepareStep, State: input.State,
 				CostBudgetMicros: costBudget, BillingRunID: runID,
@@ -1368,7 +1486,7 @@ func redriveOnLockConflict(ctx context.Context, deps ports.RuntimePorts, agent *
 			log.Info("duplicate delivery dropped: this job is already running")
 			return nil
 		}
-		if (input.Kind == ports.JobResume || input.Kind == ports.JobExpiry) && durable != nil && !isTerminal(durable.State) {
+		if isParkDelivery(input.Kind) && durable != nil && !isTerminal(durable.State) {
 			return dropResumeForHolder(ctx, deps, agent, input, durable.State, log)
 		}
 		switch {
@@ -1417,8 +1535,16 @@ func redriveOnLockConflict(ctx context.Context, deps ports.RuntimePorts, agent *
 	return failRun(ctx, deps, agent, input.ThreadID, input.RunID, "the run lock never cleared")
 }
 
-// dropResumeForHolder handles a park's answer or deadline (a resume or an
-// expiry job) that finds its own run holding the lock (§2.5). It never waits
+// isParkDelivery reports whether a job only brings a park something to look
+// at: an answer (resume), a deadline (expiry), or an inbox item (wake). Such
+// a job never waits for its own run's lock (see dropResumeForHolder).
+func isParkDelivery(kind ports.JobKind) bool {
+	return kind == ports.JobResume || kind == ports.JobExpiry || kind == ports.JobWake
+}
+
+// dropResumeForHolder handles a park's answer, deadline or inbox poke (a
+// resume, an expiry or a wake job) that finds its own run holding the lock
+// (§2.5). It never waits
 // for the lock, so it can never run out of tries and fail a live run:
 //
 //   - The thread is RUNNING (or QUEUED): the park was already resumed by the
@@ -1476,8 +1602,13 @@ func resumeCheckTimes(lease time.Duration) (flag, delay time.Duration) {
 // still ran, and the delayed check, the park's expiry or reclaim picks the
 // park up.
 func lookAfterLock(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgent, input ExecuteInput) {
-	if err := resumeIfReady(context.WithoutCancel(ctx), deps, agent, input); err != nil {
+	ctx = context.WithoutCancel(ctx)
+	if err := resumeIfReady(ctx, deps, agent, input); err != nil {
 		Logger(deps).Warn("look after the lock failed; a later check picks the park up", "thread", input.ThreadID, "run", input.RunID, "err", err)
+	}
+	// Then the inbox: an item that came after the run's last take.
+	if err := inboxLook(ctx, deps, agent, input); err != nil {
+		Logger(deps).Warn("inbox look after the lock failed; a later look or poke picks it up", "thread", input.ThreadID, "run", input.RunID, "err", err)
 	}
 }
 
@@ -1555,6 +1686,11 @@ func ExecuteWithPolicy(ctx context.Context, deps ports.RuntimePorts, agent *Regi
 		if policy.Exec != nil {
 			exec = policy.Exec
 		}
+	}
+	// A detached park's deadline (§2.5) comes with its expiry job, whatever
+	// the run is doing now: the job's result is queued as timed out.
+	if input.Kind == ports.JobExpiry {
+		expireDetachedParks(context.WithoutCancel(ctx), deps, input.ThreadID)
 	}
 	scope := CounterScope(input.ThreadID, input.RunID)
 	outcome, err := exec(ctx, deps, agent, input)

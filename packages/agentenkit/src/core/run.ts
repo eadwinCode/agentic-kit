@@ -1,4 +1,4 @@
-import type { Attachment, RuntimePorts, RunInput, RunResult } from '../ports/runtime.js';
+import type { RuntimePorts, RunInput, RunResult } from '../ports/runtime.js';
 import { QueueFullError, UnsupportedError } from '../ports/queue.js';
 import type { RegisteredAgent } from './agent.js';
 import { reclaimIfOrphaned } from './reclaim.js';
@@ -8,6 +8,18 @@ import { randomUUID } from 'node:crypto';
 import { ACTIVE_STATES, publish, publishEvent, publishNotice, transition } from './publish.js';
 import { mergeProviderOptions, type ExecutionState } from './types.js';
 import { enqueueJob } from './lease.js';
+import { userContent } from './messages.js';
+import { steer } from './steer.js';
+
+export { userContent } from './messages.js';
+
+/** How `run` is called from inside the platform. */
+export interface RunOptions {
+  /** Start a run for what waits in the thread's inbox (steer messages, park
+   *  results) rather than for a new prompt: no user turn is appended at
+   *  dispatch, and the run's first segment takes the inbox. */
+  fromInbox?: boolean;
+}
 
 /** The §5.1 behavior: heal orphans → billing pre-check (§4) → persist the user
  *  message → state QUEUED (hot + durable) → enqueue on the dispatch queue
@@ -18,9 +30,22 @@ export async function run(
   deps: RuntimePorts,
   agent: RegisteredAgent,
   input: RunInput,
+  opts: RunOptions = {},
 ): Promise<RunResult> {
   // Model resolution order (§3.1): run input → spec default → 'gpt-4o'
   const model = input.model ?? agent.spec.model ?? 'gpt-4o';
+  const fromInbox = opts.fromInbox === true;
+  if (fromInbox) {
+    // Its turns are what waits in the inbox: it has none of its own.
+    input = { ...input, prompt: '', attachments: undefined, editMessageId: undefined, ifActive: undefined };
+  }
+
+  if (input.ifActive && input.ifActive !== 'queue' && input.ifActive !== 'interrupt') {
+    return {
+      accepted: false, threadId: input.threadId ?? '', reason: 'bad_input',
+      error: 'IfActive must be "", "queue" or "interrupt"',
+    };
+  }
 
   let threadId = input.threadId;
   if (!threadId) {
@@ -36,6 +61,25 @@ export async function run(
   if (!thread) return { accepted: false, threadId, error: 'Thread not found' };
   const initialState = thread.state;
   if (ACTIVE_STATES.includes(state as ExecutionState) || ACTIVE_STATES.includes(thread.state)) {
+    // The caller asked for the prompt to go to the active run instead. An
+    // edit cannot: it would rewrite turns the run is working from.
+    if (input.ifActive && !input.editMessageId) {
+      const steered = await steer(deps, agent, {
+        threadId, prompt: input.prompt, mode: input.ifActive,
+        ...(input.attachments ? { attachments: input.attachments } : {}),
+        ...(input.clientMessageId ? { clientMessageId: input.clientMessageId } : {}),
+        ...(input.state ? { state: input.state } : {}),
+      });
+      return {
+        accepted: steered.accepted, threadId,
+        ...(steered.runId ? { runId: steered.runId } : {}),
+        state: thread.state,
+        ...(steered.error ? { error: steered.error } : {}),
+        ...(steered.reason ? { reason: steered.reason } : {}),
+        steered: true,
+        ...(steered.messageId ? { messageId: steered.messageId } : {}),
+      };
+    }
     return { accepted: false, threadId, reason: 'active_run', error: 'Thread has an active run' };
   }
 
@@ -156,24 +200,28 @@ export async function run(
       await publish(deps, threadId, 'MESSAGES_DROPPED', { fromMessageId: input.editMessageId });
     }
 
-    const userMessage = await deps.storage.messages.append(threadId, {
-      role: 'user',
-      content: userContent(input.prompt, input.attachments),
-    });
+    // A run started from the inbox has no turn of its own: its segment takes
+    // the inbox, and those are its turns.
+    if (!fromInbox) {
+      const userMessage = await deps.storage.messages.append(threadId, {
+        role: 'user',
+        content: userContent(input.prompt, input.attachments),
+      });
 
-    // The user's turn goes on the bus like everything else (§2.2). Without it a
-    // second client watching the same thread sees the reply stream in with no
-    // question in front of it — the sending tab had only ever added the message
-    // to its own local state.
-    await publish(deps, threadId, 'MESSAGE_APPENDED', {
-      id: userMessage.id,
-      role: userMessage.role,
-      content: userMessage.content,
-      agentId: userMessage.agentId,
-      createdAt: userMessage.createdAt,
-      // The sender's own name for it (see RunInput.clientMessageId).
-      ...(input.clientMessageId ? { clientMessageId: input.clientMessageId } : {}),
-    });
+      // The user's turn goes on the bus like everything else (§2.2). Without it
+      // a second client watching the same thread sees the reply stream in with
+      // no question in front of it — the sending tab had only ever added the
+      // message to its own local state.
+      await publish(deps, threadId, 'MESSAGE_APPENDED', {
+        id: userMessage.id,
+        role: userMessage.role,
+        content: userMessage.content,
+        agentId: userMessage.agentId,
+        createdAt: userMessage.createdAt,
+        // The sender's own name for it (see RunInput.clientMessageId).
+        ...(input.clientMessageId ? { clientMessageId: input.clientMessageId } : {}),
+      });
+    }
 
     // Admission already set durable QUEUED. Never overwrite a stop that
     // arrived while history was being persisted.
@@ -286,17 +334,6 @@ function providerOptionsFor(
     input.providerOptions,
   );
   return merged && Object.keys(merged).length > 0 ? merged : null;
-}
-
-/** A user turn: plain text alone, or text plus the images attached to it
- *  (§5.1), in the shape the model reads natively. */
-export function userContent(text: string, attachments?: Attachment[]): unknown {
-  const images = (attachments ?? []).filter((a) => a.url);
-  if (images.length === 0) return text;
-  return [
-    ...(text ? [{ type: 'text', text }] : []),
-    ...images.map((a) => ({ type: 'image', image: a.url, ...(a.mediaType ? { mimeType: a.mediaType } : {}) })),
-  ];
 }
 
 function capText(text: string, limit: number): string {

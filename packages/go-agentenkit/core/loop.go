@@ -413,6 +413,16 @@ type LoopInput struct {
 	// saved (see ParkBox). Only the main loop sets it: a nested run's parks
 	// wait for the main agent's step. Nil commits nothing.
 	CommitParks func(ctx context.Context) error
+	// DropParks drops the parks a cut step raised: the step is never saved,
+	// so its parks must never be written. Nil drops nothing.
+	DropParks func()
+	// TakeInbox moves what waits in the run's inbox (steer messages, park
+	// results) into the history and returns it as the model will see it.
+	// Main loop only; nil for a nested run, whose loop never takes.
+	TakeInbox func(ctx context.Context) ([]provider.Message, error)
+	// Steering lets an interrupt cut the model call in flight. Main loop
+	// only, beside TakeInbox.
+	Steering *Steering
 	// Fenced reports that the run lock is gone (§3.4): another worker may
 	// own the thread, so this loop must not write another step to it. Nil
 	// means never.
@@ -568,7 +578,78 @@ func RunLoop(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 	// previous step's plus a little, so this is the honest floor to bill.
 	lastInput := 0
 
+	checkTokens := deps.CheckTokenBudgetExhausted
+	if checkTokens == nil {
+		checkTokens = DefaultCheckTokenBudgetExhausted
+	}
+	checkCost := deps.CheckCostBudgetExhausted
+	if checkCost == nil {
+		checkCost = DefaultCheckCostBudgetExhausted
+	}
+	// capHit runs the budget checks BETWEEN steps (§2.1, §4): tokens, then
+	// money, and marks the one that stops the run. The defaults check the
+	// run's own caps; a host can give its own, such as a live balance.
+	capHit := func(marker ports.StepRecord, willContinue bool) bool {
+		check := ports.BudgetCheck{
+			RunID: input.BillingRunID, ThreadID: threadID, AgentID: input.AgentID, State: input.State,
+			Step: marker, WillContinue: willContinue,
+			// A failed publish is logged, never returned: a check that decided
+			// to stop must stop, as in TS.
+			Publish: func(ctx context.Context, eventType string, payload map[string]any) error {
+				if _, err := Publish(ctx, deps, threadID, eventType, payload); err != nil {
+					Logger(deps).Error("budget event not published", "run", input.BillingRunID, "type", eventType, "err", err)
+				}
+				return nil
+			},
+		}
+		if budgetExhausted(ctx, deps, "token budget", input.BillingRunID, func() (bool, error) {
+			return checkTokens(ctx, ports.TokenBudgetCheck{
+				BudgetCheck: check, TokensUsed: ledger.TokensUsed(), TokenBudget: input.TokenBudget,
+				Super: DefaultCheckTokenBudgetExhausted,
+			})
+		}) {
+			out.TokenExhausted = true
+			return true
+		}
+		spent, currency := ledger.Spent()
+		if budgetExhausted(ctx, deps, "cost budget", input.BillingRunID, func() (bool, error) {
+			return checkCost(ctx, ports.CostBudgetCheck{
+				BudgetCheck: check, CostMicros: spent, Currency: currency, CostBudgetMicros: input.CostBudgetMicros,
+				Super: DefaultCheckCostBudgetExhausted,
+			})
+		}) {
+			out.CostExhausted = true
+			return true
+		}
+		return false
+	}
+	// take moves what waits in the run's inbox onto the prompt (main loop
+	// only), and says whether there was anything. A take writes, so a
+	// worker that lost the lock does not take.
+	take := func() (bool, error) {
+		if input.TakeInbox == nil {
+			return false, nil
+		}
+		if input.Fenced != nil && input.Fenced() {
+			return false, ErrRunLockLost
+		}
+		taken, err := input.TakeInbox(ctx)
+		if err != nil {
+			return false, err
+		}
+		messages = append(messages, taken...)
+		promptTokens += EstimateMessages(taken)
+		return len(taken) > 0, nil
+	}
+
 	for stepsLeft > 0 && !aborted() {
+		// An interrupt came while no call was in flight: its message goes
+		// into this step's prompt.
+		if input.Steering != nil && input.Steering.takePending() {
+			if _, err := take(); err != nil {
+				return out, err
+			}
+		}
 		stepsLeft--
 		stepStartedAt := time.Now()
 		var onChunk func(provider.StreamChunk)
@@ -609,13 +690,21 @@ func RunLoop(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 		// any failed step, and the run takes the retry policy (§2.8). A tool
 		// with its own Timeout gets that long while it runs, and a call past
 		// it ends the step the same way.
-		stepCtx, limit := startStepLimit(genCtx, deps.Config.StepTimeout, input.Tools)
+		// An interrupt cuts the call through its own context, under the
+		// step's limit, so the limit still holds.
+		callCtx, endCall := genCtx, func() {}
+		if input.Steering != nil {
+			callCtx, endCall = input.Steering.stepContext(genCtx)
+		}
+		stepCtx, limit := startStepLimit(callCtx, deps.Config.StepTimeout, input.Tools)
 		step, err := ExecuteStep(stepCtx, agent, StepCall{
 			Kind: input.Kind, Model: input.Model, Messages: prompt, Tools: withStepLimit(input.Tools, limit),
 			ProviderOptions: input.ProviderOptions, OnChunk: onChunk,
 			System: system, CacheSystemPrompt: input.CacheSystemPrompt,
 		})
 		expired, ranPast := limit.stop()
+		endCall()
+		cut := input.Steering != nil && input.Steering.wasCut() && !aborted()
 		stepTimedOut := expired && genCtx.Err() == nil
 		if batcher != nil {
 			batcher.flush() // the step's text is out before anything below
@@ -639,7 +728,7 @@ func RunLoop(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 			// already produced, so the call is recorded rather than dropped —
 			// with estimated counters where it never reported real ones (§4).
 			outcome := ports.UsageErrored
-			if aborted() {
+			if aborted() || cut {
 				outcome = ports.UsageAborted
 			}
 			if lastInput == 0 {
@@ -654,6 +743,28 @@ func RunLoop(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 			}
 			if aborted() {
 				break // user stop mid-step
+			}
+			if cut {
+				// A steer cut the call. The step is dropped whole, its tool
+				// calls and parks too: nothing of it is saved, and it does not
+				// count as a step. The run goes on with the new message.
+				if err := PublishNotice(ctx, deps, threadID, "STEP_INTERRUPTED", map[string]any{"runId": input.RunID, "step": out.Steps + 1}); err != nil {
+					Logger(deps).Warn("step interrupted notice not sent", "thread", threadID, "run", input.RunID, "err", err)
+				}
+				if input.DropParks != nil {
+					input.DropParks()
+				}
+				stepsLeft++
+				if capHit(ports.StepRecord{
+					RunID: input.RunID, ThreadID: threadID, AgentID: input.AgentID, Index: out.Steps + 1,
+					DurationMs: time.Since(stepStartedAt).Milliseconds(), Tools: []string{}, At: time.Now(),
+				}, true) {
+					break
+				}
+				if _, err := take(); err != nil {
+					return out, err
+				}
+				continue
 			}
 			if err == nil {
 				out.Interrupted = true
@@ -788,59 +899,26 @@ func RunLoop(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 			break
 		}
 
-		// Budget checks BETWEEN steps (§2.1, §4): tokens, then money. The
-		// defaults check the run's own caps; a host can give its own, such
-		// as a live balance.
-		check := ports.BudgetCheck{
-			RunID: input.BillingRunID, ThreadID: threadID, AgentID: input.AgentID, State: input.State,
-			Step: marker, WillContinue: step.FinishReason == provider.FinishToolCalls,
-			// A failed publish is logged, never returned: a check that decided
-			// to stop must stop, as in TS.
-			Publish: func(ctx context.Context, eventType string, payload map[string]any) error {
-				if _, err := Publish(ctx, deps, threadID, eventType, payload); err != nil {
-					Logger(deps).Error("budget event not published", "run", input.BillingRunID, "type", eventType, "err", err)
-				}
-				return nil
-			},
-		}
-		checkTokens := deps.CheckTokenBudgetExhausted
-		if checkTokens == nil {
-			checkTokens = DefaultCheckTokenBudgetExhausted
-		}
-		checkCost := deps.CheckCostBudgetExhausted
-		if checkCost == nil {
-			checkCost = DefaultCheckCostBudgetExhausted
-		}
-		// capHit runs both checks and marks the one that stops the run.
-		capHit := func() bool {
-			if budgetExhausted(ctx, deps, "token budget", input.BillingRunID, func() (bool, error) {
-				return checkTokens(ctx, ports.TokenBudgetCheck{
-					BudgetCheck: check, TokensUsed: ledger.TokensUsed(), TokenBudget: input.TokenBudget,
-					Super: DefaultCheckTokenBudgetExhausted,
-				})
-			}) {
-				out.TokenExhausted = true
-				return true
-			}
-			spent, currency := ledger.Spent()
-			if budgetExhausted(ctx, deps, "cost budget", input.BillingRunID, func() (bool, error) {
-				return checkCost(ctx, ports.CostBudgetCheck{
-					BudgetCheck: check, CostMicros: spent, Currency: currency, CostBudgetMicros: input.CostBudgetMicros,
-					Super: DefaultCheckCostBudgetExhausted,
-				})
-			}) {
-				out.CostExhausted = true
-				return true
-			}
-			return false
-		}
-		if capHit() {
+		willContinue := step.FinishReason == provider.FinishToolCalls
+		if capHit(marker, willContinue) {
 			break
 		}
 
+		// A message that came while the step ran goes in now, after the
+		// step's tool results. It keeps the run going even past a final
+		// answer: the run answers it too.
+		if stepsLeft > 0 && !aborted() {
+			took, err := take()
+			if err != nil {
+				return out, err
+			}
+			willContinue = willContinue || took
+		}
+
 		// tool-calls → goai executed the step's tools; the loop feeds the
-		// results back. Anything else (stop, length, …) ends the run.
-		if step.FinishReason != provider.FinishToolCalls {
+		// results back. Anything else (stop, length, …) ends the run, unless
+		// a message was just taken.
+		if !willContinue {
 			break
 		}
 
@@ -868,7 +946,7 @@ func RunLoop(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 			lastInput = 0
 			// The summary call was billed to the run: it may have used up
 			// what the caps allowed.
-			if capHit() {
+			if capHit(marker, true) {
 				break
 			}
 			if tokens > c.Line {

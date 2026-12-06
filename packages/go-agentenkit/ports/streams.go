@@ -265,6 +265,9 @@ type InputRequiredEvent struct {
 	Resume    json.RawMessage `json:"resume,omitempty"`
 	Reason    string          `json:"reason"`
 	ExpiresAt string          `json:"expiresAt,omitempty"`
+	// Detachable says the run may let go of this park when the user sends a
+	// message, and get its result later as a notice.
+	Detachable bool `json:"detachable,omitempty"`
 }
 
 type SubagentStartedEvent struct {

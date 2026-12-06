@@ -45,6 +45,9 @@ type ContentPart struct {
 	// Image is an image part's URL (or data: URL), the AI SDK field name.
 	Image    string `json:"image,omitempty"`
 	MimeType string `json:"mimeType,omitempty"`
+	// Status is a park-result part's outcome: "finished", "denied" or
+	// "timed_out" (see parkResultContent).
+	Status string `json:"status,omitempty"`
 	// ProviderOptions is a provider's own data on a text, reasoning or
 	// tool-call part, keyed by provider: the AI SDK field, so both runtimes
 	// read the same rows. It goes back to the provider on the next call.
@@ -368,9 +371,48 @@ func MessageFromDTO(m ports.MessageDTO) provider.Message {
 			if p.Image != "" {
 				out.Content = append(out.Content, provider.Part{Type: provider.PartImage, URL: p.Image, MediaType: p.MimeType})
 			}
+		case "park-result":
+			out.Content = append(out.Content, provider.Part{Type: provider.PartText, Text: parkResultText(p)})
 		}
 	}
 	return out
+}
+
+// Park result statuses: how a detached park's job ended.
+const (
+	parkFinished = "finished"
+	parkDenied   = "denied"
+	parkTimedOut = "timed_out"
+)
+
+// parkResultContent is the user turn that carries a detached park's result
+// back to the model: one park-result part.
+func parkResultContent(toolCallID, toolName, status string, result json.RawMessage) json.RawMessage {
+	return PartsContent([]ContentPart{{
+		Type: "park-result", ToolCallID: toolCallID, ToolName: toolName, Status: status,
+		Result: MarshalPayload(result),
+	}})
+}
+
+// parkResultText is what the model sees for a park-result part: one line
+// that names the job and how it ended, then its result. The TS runtime
+// writes exactly the same text (see parity/park-result-notices.json).
+func parkResultText(p ContentPart) string {
+	// A status this runtime does not know reads as timed out.
+	words := "timed out"
+	switch p.Status {
+	case parkFinished:
+		words = "finished"
+	case parkDenied:
+		words = "was denied"
+	}
+	result := toolOutputString(p.Result)
+	// Compact, so a store that spaces its JSON out reads the same.
+	var compact bytes.Buffer
+	if trimmed := bytes.TrimSpace(p.Result); len(trimmed) > 0 && trimmed[0] != '"' && json.Compact(&compact, trimmed) == nil {
+		result = compact.String()
+	}
+	return "[Background job " + p.ToolCallID + " (" + p.ToolName + ") " + words + "] " + result
 }
 
 // anthropicReasoning is the top-level "signature" / "redactedData" goai's

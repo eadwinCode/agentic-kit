@@ -35,6 +35,8 @@ a requirement.
   tools, and per-run budgets.
 - **[Human in the loop](./human-in-the-loop.md)** — pausing a run for approval
   and resuming it exactly where it stopped.
+- **[Run steering](./steering.md)** — sending a message to a run that is still
+  going, and parks that step aside so the run can go on.
 - **[Subagents](./subagents.md)** — delegation as nested runs.
 - **[Context and tokens](./context-and-tokens.md)** — compaction, prompt
   caching, and how spend is attributed.

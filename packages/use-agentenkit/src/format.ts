@@ -1,9 +1,10 @@
-import type { ActivityLabels, EntryFormat } from './config.js';
+import { defaultFormat, type ActivityLabels, type EntryFormat } from './config.js';
 import type {
   AgentActivity,
   AgentState,
   ChatEntry,
   EntryPart,
+  ParkResultStatus,
   SnapshotMessage,
   UsageTotals,
 } from './types.js';
@@ -30,10 +31,32 @@ export function contentToText(content: unknown, format: EntryFormat): string {
         return format.toolCall(part.toolName ?? 'tool', part.args ?? {});
       }
       if (part?.type === 'tool-result') return format.toolResult(undefined, part.result);
+      if (part?.type === 'park-result') return parkResultLine(part, format);
       return '';
     })
     .filter(Boolean)
     .join('\n');
+}
+
+/** The status of a stored park-result part. An unknown word reads as
+ *  `finished`, the plain case. */
+function parkStatus(status: unknown): ParkResultStatus {
+  return status === 'denied' || status === 'timed_out' ? status : 'finished';
+}
+
+/** The line a background job's result shows as. A format written before
+ *  this hook knew about background jobs has no `parkResult`; the default
+ *  is used then. */
+function parkResultLine(part: any, format: EntryFormat): string {
+  const toolName = typeof part?.toolName === 'string' ? part.toolName : 'tool';
+  const line = format.parkResult ?? defaultFormat.parkResult;
+  return line(toolName, parkStatus(part?.status), part?.result);
+}
+
+/** Whether stored content holds a background job's result. Such a turn is
+ *  stored as a user message, but the user did not type it. */
+export function isParkResultContent(content: unknown): boolean {
+  return Array.isArray(content) && content.some((part: any) => part?.type === 'park-result');
 }
 
 /** A tool result as a value: a result a tool returned as JSON text is
@@ -129,6 +152,15 @@ export function contentToParts(
           result: part.result,
         });
         break;
+      case 'park-result':
+        out.push({
+          type: 'park-result',
+          toolCallId: part.toolCallId,
+          toolName: typeof part.toolName === 'string' ? part.toolName : 'tool',
+          status: parkStatus(part.status),
+          result: part.result,
+        });
+        break;
     }
   }
   return out;
@@ -136,7 +168,8 @@ export function contentToParts(
 
 /** One durable message → one entry, or null when it carries nothing to show.
  *  A message that is only tool activity is marked `kind: 'tool'` so a UI can
- *  style it apart from conversation. */
+ *  style it apart from conversation. A background job's result is stored as
+ *  a user turn, but it is a notice: it shows as a `system` line. */
 export function messageToEntry(
   message: SnapshotMessage,
   format: EntryFormat,
@@ -151,15 +184,16 @@ export function messageToEntry(
   const containsToolActivity = parts.some(
     (part: any) => part?.type === 'tool-call' || part?.type === 'tool-result',
   );
+  const role = isParkResultContent(message.content) ? 'system' : message.role;
   return {
     id: message.id,
     kind:
-      message.role === 'tool' ||
-      message.role === 'system' ||
+      role === 'tool' ||
+      role === 'system' ||
       (containsToolActivity && !containsText)
         ? 'tool'
         : 'text',
-    role: message.role,
+    role,
     text,
     agentId: message.agentId ?? null,
     parts: structured,

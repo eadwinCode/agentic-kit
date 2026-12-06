@@ -133,6 +133,55 @@ export function summaryUserTurn(m: { content: unknown }): unknown {
 const SUMMARY_TURN_PREFIX = 'Summary of the conversation so far (earlier turns were compacted into it):\n\n';
 const USER_TURN_HEADING = "\n\nThe user's latest request, word for word:\n\n";
 
+/** A user turn: plain text alone, or text plus the images attached to it
+ *  (§5.1), in the shape the model reads natively. */
+export function userContent(text: string, attachments?: Array<{ url: string; mediaType?: string }>): unknown {
+  const images = (attachments ?? []).filter((a) => a.url);
+  if (images.length === 0) return text;
+  return [
+    ...(text ? [{ type: 'text', text }] : []),
+    ...images.map((a) => ({ type: 'image', image: a.url, ...(a.mediaType ? { mimeType: a.mediaType } : {}) })),
+  ];
+}
+
+/** A detached park's result as it is stored: a part on a user turn, so the
+ *  run can carry on while the job works and hear back from it later. */
+export interface ParkResultPart {
+  type: 'park-result';
+  toolCallId: string;
+  toolName: string;
+  /** "finished", "denied" or "timed_out". */
+  status: string;
+  result: unknown;
+}
+
+const PARK_RESULT_WORDS: Record<string, string> = {
+  finished: 'finished',
+  denied: 'was denied',
+  timed_out: 'timed out',
+};
+
+/** A park result's status as the runtime reads it: "finished", "denied",
+ *  and anything else (unknown or unset) is "timed_out". */
+export function parkStatus(status: unknown): 'finished' | 'denied' | 'timed_out' {
+  return status === 'finished' || status === 'denied' ? status : 'timed_out';
+}
+
+/** What the model reads for a park-result part: one line of text. The Go
+ *  runtime writes exactly the same text. */
+export function parkResultText(p: { toolCallId?: unknown; toolName?: unknown; status?: unknown; result?: unknown }): string {
+  const words = PARK_RESULT_WORDS[parkStatus(p.status)];
+  return `[Background job ${String(p.toolCallId ?? '')} (${String(p.toolName ?? '')}) ${words}] ${toolOutputString(p.result)}`;
+}
+
+/** A tool result as one string: a string as it is, anything else as compact
+ *  JSON. */
+function toolOutputString(result: unknown): string {
+  if (result === undefined) return '';
+  if (typeof result === 'string') return result;
+  return JSON.stringify(result);
+}
+
 export const DANGLING_CALL_RESULT = {
   cancelled: true,
   reason: 'no result was recorded for this call',

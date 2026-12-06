@@ -36,6 +36,9 @@ var RecordEventTypes = map[string]bool{
 	"RUN_REFUSED": true, "TOKEN_BUDGET_EXHAUSTED": true, "COST_BUDGET_EXHAUSTED": true,
 	"CONTEXT_COMPACTED": true, "MESSAGES_DROPPED": true,
 	"RUN_STARTED": true, "RUN_ENDED": true,
+	// Run steering: the inbox and detached parks.
+	"MESSAGE_QUEUED": true, "MESSAGE_STEERED": true, "MESSAGE_UNQUEUED": true,
+	"PARK_DETACHED": true, "PARK_RESULT_QUEUED": true, "PARK_RESULT_DELIVERED": true,
 }
 
 // runOf is the run an entry belongs to: the one its payload names, as
@@ -148,6 +151,9 @@ var ReservedEventTypes = map[string]bool{
 	"TEXT_RESULT": true, "THREAD_DELETED": true, "HEARTBEAT": true,
 	"RUN_REFUSED": true, "TOKEN_BUDGET_EXHAUSTED": true, "COST_BUDGET_EXHAUSTED": true,
 	"RUN_STARTED": true, "RUN_ENDED": true, "RECORD_CHANGED": true, "SNAPSHOT": true,
+	"MESSAGE_QUEUED": true, "MESSAGE_STEERED": true, "MESSAGE_UNQUEUED": true,
+	"PARK_DETACHED": true, "PARK_RESULT_QUEUED": true, "PARK_RESULT_DELIVERED": true,
+	"STEP_INTERRUPTED": true,
 }
 
 // PublishOptions tunes PublishEvent.
