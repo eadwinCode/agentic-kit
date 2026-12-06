@@ -1441,22 +1441,44 @@ func dropResumeForHolder(ctx context.Context, deps ports.RuntimePorts, agent *Re
 	if state != ports.StateWaitingForInput {
 		return nil
 	}
-	lease := deps.Config.RunLockLease
-	// The flag lasts most of the check's delay, so a burst arms one check,
-	// and is gone by the time the check runs, so the check can arm the next.
-	armed, err := deps.Kv.Set(ctx, ResumeCheckKey(input.RunID), "1", ports.SetOptions{Expiry: max(lease*3/4, time.Second), OnlyIfNotExists: true})
-	if err != nil || !armed {
-		return err
+	// The flag lasts most of a lease, so a burst arms one check. The check
+	// comes at least a second after the flag is gone, so it can always arm
+	// the next one, however short the lease. Whole seconds, as in TS.
+	flag, delay := resumeCheckTimes(deps.Config.RunLockLease)
+	armed, err := deps.Kv.Set(ctx, ResumeCheckKey(input.RunID), "1", ports.SetOptions{Expiry: flag, OnlyIfNotExists: true})
+	if err == nil && armed {
+		check := input.job(agent.Name, ports.JobResume)
+		// Housekeeping, like a park's expiry: its delay is not time spent
+		// waiting in line, so it must not count against MaxQueueWait.
+		check.EnqueuedAt = 0
+		if err = EnqueueJob(ctx, deps, check, &ports.EnqueueOptions{Delay: delay, Priority: ports.PriorityLow}); err != nil {
+			_ = deps.Kv.Del(ctx, ResumeCheckKey(input.RunID))
+		}
 	}
-	check := input.job(agent.Name, ports.JobResume)
-	// Housekeeping, like a park's expiry: its delay is not time spent
-	// waiting in line, so it must not count against MaxQueueWait.
-	check.EnqueuedAt = 0
-	if err := EnqueueJob(ctx, deps, check, &ports.EnqueueOptions{Delay: lease, Priority: ports.PriorityLow}); err != nil {
-		_ = deps.Kv.Del(ctx, ResumeCheckKey(input.RunID))
-		return err
+	// The check is a backup: failing to arm it must not fail or redeliver
+	// this job. The holder's look, the park's expiry and reclaim remain.
+	if err != nil {
+		log.Warn("delayed resume check not armed", "err", err)
 	}
 	return nil
+}
+
+// resumeCheckTimes is how long the resume-check flag lives, and how long the
+// check waits: the flag lasts three quarters of a lease, the check comes a
+// lease later, and always at least a second after the flag is gone.
+func resumeCheckTimes(lease time.Duration) (flag, delay time.Duration) {
+	flag = max((lease * 3 / 4).Truncate(time.Second), time.Second)
+	return flag, max(lease, flag+time.Second)
+}
+
+// lookAfterLock runs resumeIfReady once a segment no longer holds the lock.
+// A shutdown must not skip it. It is best-effort: if it fails, the segment
+// still ran, and the delayed check, the park's expiry or reclaim picks the
+// park up.
+func lookAfterLock(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgent, input ExecuteInput) {
+	if err := resumeIfReady(context.WithoutCancel(ctx), deps, agent, input); err != nil {
+		Logger(deps).Warn("look after the lock failed; a later check picks the park up", "thread", input.ThreadID, "run", input.RunID, "err", err)
+	}
 }
 
 // resumeIfReady is the look a segment takes after it has let go of the run
@@ -1540,23 +1562,19 @@ func ExecuteWithPolicy(ctx context.Context, deps ports.RuntimePorts, agent *Regi
 		switch outcome {
 		case OutcomeExecuted:
 			// Only a run THIS worker executed may reset the retry budget (§2.8)
-			if err := deps.Kv.Del(ctx, AttemptsKey(scope)); err != nil {
-				return err
-			}
-			if err := deps.Kv.Del(ctx, RedriveKey(scope)); err != nil {
-				return err
-			}
+			delErr := errors.Join(deps.Kv.Del(ctx, AttemptsKey(scope)), deps.Kv.Del(ctx, RedriveKey(scope)))
 			// The lock is free now: pick up any answer that landed while
-			// this segment held it. A shutdown must not skip the look. It is
-			// best-effort: if it fails, the segment still ran, and the
-			// delayed check, the park's expiry or reclaim picks the park up.
-			if err := resumeIfReady(context.WithoutCancel(ctx), deps, agent, input); err != nil {
-				Logger(deps).Warn("look after the lock failed; a later check picks the park up", "thread", input.ThreadID, "run", input.RunID, "err", err)
-			}
-			return nil
+			// this segment held it, even if the counters were not cleared.
+			lookAfterLock(ctx, deps, agent, input)
+			return delErr
 		case OutcomeStale:
 			return nil // a newer run owns the thread: this job is a genuine no-op
 		default:
+			if outcome == OutcomeLockLost {
+				// This segment is done with the lock too, so it looks the
+				// same way: it may have parked before the lock slipped.
+				lookAfterLock(ctx, deps, agent, input)
+			}
 			return redriveOnLockConflict(ctx, deps, agent, input, maxAttempts)
 		}
 	}

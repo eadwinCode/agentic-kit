@@ -331,7 +331,7 @@ describe('two resumes for one run, at the same moment', () => {
     // dies before it looks again.
     expect(t.queue.items).toHaveLength(before + 1);
     expect(t.queue.items.at(-1)!.kind).toBe('resume');
-    expect(t.queue.delays.at(-1)).toBe(1);
+    expect(t.queue.delays.at(-1)).toBe(2); // a second after the flag lapses
     t.letSettle.open();
     await t.building.opened;
     await sleep(1_200); // past the lease: only a renewal keeps the lock

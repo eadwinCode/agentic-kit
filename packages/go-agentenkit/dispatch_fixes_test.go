@@ -359,7 +359,7 @@ func TestDispatch_ATwinResumeNeverFailsTheRunItsTwinResumed(t *testing.T) {
 	// lease later, in case the holder dies before it looks again.
 	mustEqual(t, h.queue.Len(), 1, "one delayed check")
 	mustEqual(t, h.queue.Items()[0].Kind, agentenkit.JobResume, "the check is a resume")
-	mustEqual(t, h.queue.Delays()[0], time.Second, "a lease later")
+	mustEqual(t, h.queue.Delays()[0], 2*time.Second, "a second after the flag lapses")
 	close(tw.letSet)
 	waitChan(t, tw.building, "the resumed run works on")
 	// Past one whole lease in real time: the lock is still there only

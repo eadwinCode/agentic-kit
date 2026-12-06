@@ -1272,22 +1272,50 @@ async function dropResumeForHolder(
     { threadId: input.threadId, runId: input.runId, kind: input.kind, state },
   );
   if (state !== 'WAITING_FOR_INPUT') return;
-  const lease = deps.config.runLockLeaseSeconds;
-  // The flag lasts most of the check's delay, so a burst arms one check, and
-  // is gone by the time the check runs, so the check can arm the next.
-  const armed = await deps.kv.set(resumeCheckKey(input.runId!), '1', {
-    exSeconds: Math.max(1, Math.floor((lease * 3) / 4)), onlyIfNotExists: true,
-  });
-  if (!armed) return;
-  // Housekeeping, like a park's expiry: its delay is not time spent waiting
-  // in line, so it must not count against maxQueueWaitMs.
-  const { enqueuedAt: _, ...check } = jobOf(agent, input, 'resume');
+  // The flag lasts most of a lease, so a burst arms one check. The check comes
+  // at least a second after the flag is gone, so it can always arm the next
+  // one, however short the lease.
+  const { flagSeconds, delaySeconds } = resumeCheckTimes(deps.config.runLockLeaseSeconds);
   try {
-    await enqueueJob(deps, check, { delaySeconds: lease, priority: PRIORITY_LOW });
+    const armed = await deps.kv.set(resumeCheckKey(input.runId!), '1', { exSeconds: flagSeconds, onlyIfNotExists: true });
+    if (!armed) return;
+    // Housekeeping, like a park's expiry: its delay is not time spent waiting
+    // in line, so it must not count against maxQueueWaitMs.
+    const { enqueuedAt: _, ...check } = jobOf(agent, input, 'resume');
+    try {
+      await enqueueJob(deps, check, { delaySeconds, priority: PRIORITY_LOW });
+    } catch (err) {
+      await deps.kv.del(resumeCheckKey(input.runId!)).catch(() => undefined);
+      throw err;
+    }
   } catch (err) {
-    await deps.kv.del(resumeCheckKey(input.runId!));
-    throw err;
+    // The check is a backup: failing to arm it must not fail or retry this
+    // job. The holder's look, the park's expiry and reclaim remain.
+    ((log as { warn?: (m: string, ...r: unknown[]) => void }).warn ?? log.error).call(log, 'delayed resume check not armed', {
+      threadId: input.threadId, runId: input.runId, err: String(err),
+    });
   }
+}
+
+/** How long the resume-check flag lives, and how long the check waits: the
+ *  flag lasts three quarters of a lease, the check comes a lease later, and
+ *  always at least a second after the flag is gone. */
+function resumeCheckTimes(leaseSeconds: number) {
+  const flagSeconds = Math.max(1, Math.floor((leaseSeconds * 3) / 4));
+  return { flagSeconds, delaySeconds: Math.max(leaseSeconds, flagSeconds + 1) };
+}
+
+/** Runs `resumeIfReady` once a segment no longer holds the lock. It is
+ *  best-effort: if it fails, the segment still ran, and the delayed check,
+ *  the park's expiry or reclaim picks the park up. It never throws, so it
+ *  can never reach the retry path. */
+async function lookAfterLock(deps: RuntimePorts, agent: RegisteredAgent, input: ExecuteInput): Promise<void> {
+  await resumeIfReady(deps, agent, input).catch((err) => {
+    const log = deps.log ?? console;
+    ((log as { warn?: (m: string, ...r: unknown[]) => void }).warn ?? log.error).call(log, 'look after the lock failed; a later check picks the park up', {
+      threadId: input.threadId, runId: input.runId, err: String(err),
+    });
+  });
 }
 
 /** The look a segment takes after it has let go of the run lock (§2.5). A
@@ -1347,23 +1375,23 @@ export async function executeWithPolicy(
     // Only a run THIS worker executed may reset the retry budget — a
     // lock-conflict no-op must never clear it while the owning worker runs (§2.8)
     if (outcome === 'executed') {
-      await deps.kv.del(attemptsKey(scope));
-      await deps.kv.del(redriveKey(scope));
-      // The lock is free now: pick up any answer that landed while this
-      // segment held it. It is best-effort: if it fails, the segment still
-      // ran, and the delayed check, the park's expiry or reclaim picks the
-      // park up. It must not reach the retry path below.
-      await resumeIfReady(deps, agent, input).catch((err) => {
-        const log = deps.log ?? console;
-        ((log as { warn?: (m: string, ...r: unknown[]) => void }).warn ?? log.error).call(log, 'look after the lock failed; a later check picks the park up', {
-          threadId: input.threadId, runId: input.runId, err: String(err),
-        });
-      });
+      try {
+        await deps.kv.del(attemptsKey(scope));
+        await deps.kv.del(redriveKey(scope));
+      } finally {
+        // The lock is free now: pick up any answer that landed while this
+        // segment held it, even if the counters were not cleared.
+        await lookAfterLock(deps, agent, input);
+      }
       return;
     }
 
     // A newer run owns the thread: this job is a genuine no-op.
     if (outcome === 'stale') return;
+
+    // This segment is done with the lock too, so it looks the same way: it
+    // may have parked before the lock slipped.
+    if (outcome === 'lock-lost') await lookAfterLock(deps, agent, input);
 
     await redriveOnLockConflict(deps, agent, input, maxAttempts);
   } catch (err) {
