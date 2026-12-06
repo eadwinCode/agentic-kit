@@ -1375,14 +1375,13 @@ export async function executeWithPolicy(
     // Only a run THIS worker executed may reset the retry budget — a
     // lock-conflict no-op must never clear it while the owning worker runs (§2.8)
     if (outcome === 'executed') {
-      try {
-        await deps.kv.del(attemptsKey(scope));
-        await deps.kv.del(redriveKey(scope));
-      } finally {
-        // The lock is free now: pick up any answer that landed while this
-        // segment held it, even if the counters were not cleared.
-        await lookAfterLock(deps, agent, input);
-      }
+      // Both counters are cleared even if one fails, as in Go (errors.Join).
+      const cleared = await Promise.allSettled([deps.kv.del(attemptsKey(scope)), deps.kv.del(redriveKey(scope))]);
+      // The lock is free now: pick up any answer that landed while this
+      // segment held it, even if the counters were not cleared.
+      await lookAfterLock(deps, agent, input);
+      const failed = cleared.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+      if (failed) throw failed.reason;
       return;
     }
 

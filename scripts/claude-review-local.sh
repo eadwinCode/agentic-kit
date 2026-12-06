@@ -166,7 +166,9 @@ if [ -n "$pr" ] && [ -z "$ref" ]; then
   git -C "$root" fetch --quiet origin "pull/$pr/head"
 fi
 
-dir="$(mktemp -d "${TMPDIR:-/tmp}/claude-review.XXXXXX")"
+# Named for what is reviewed and this script's process id, so a folder left
+# behind (or seen while a review runs) says whose run it is.
+dir="$(mktemp -d "${TMPDIR:-/tmp}/claude-review-${pr:-local}-$$.XXXXXX")"
 cleanup() {
   cd "$root" || true
   # A test run the review started can still be writing here for a moment
