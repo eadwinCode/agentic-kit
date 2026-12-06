@@ -13,9 +13,11 @@ import (
 // expiry (§2.5). Either can land while the parking segment is still winding
 // down and holding the run lock. That used to look like a duplicate delivery
 // of the running segment and was dropped, which left the thread waiting
-// forever: nobody re-sends an expiry. It is now redriven, because the
-// thread's durable state already says WAITING_FOR_INPUT when that happens.
-func TestHitl_AnExpiryThatMeetsTheParkingSegmentsLockIsRedrivenNotDropped(t *testing.T) {
+// forever: nobody re-sends an expiry. Now it leaves the park to the holder,
+// which looks again once it lets go, and one delayed check stands in for it
+// in case the holder dies first. Here the "holder" is a lock set by hand, so
+// it is the check that resolves the park.
+func TestHitl_AnExpiryThatMeetsTheParkingSegmentsLockIsNotLost(t *testing.T) {
 	model := scripted(step{calls: []call{{"c1", "danger", `{}`}}}, step{text: "all done"})
 	h := makeRuntime(t, model, func(c *agentenkit.AgentConfig) {
 		c.HITLTTL = 20 * time.Millisecond
@@ -44,10 +46,10 @@ func TestHitl_AnExpiryThatMeetsTheParkingSegmentsLockIsRedrivenNotDropped(t *tes
 	}
 	time.Sleep(25 * time.Millisecond) // past the TTL, so the expiry is due
 	h.handleNext(t)
-	mustEqual(t, h.queue.Len(), 1, "the expiry is redriven, not dropped as a duplicate")
+	mustEqual(t, h.queue.Len(), 1, "a delayed check stands in for the expiry")
 	mustEqual(t, h.thread(t, res.ThreadID).State, agentenkit.StateWaitingForInput, "still parked while the lock is held")
 
-	// The segment lets go; the redriven expiry now resolves the park and
+	// The segment lets go; the check now resolves the park and
 	// the run finishes on the timeout denial.
 	if err := h.kv.Del(h.ctx, agentenkit.RunLockKey(res.ThreadID)); err != nil {
 		t.Fatal(err)

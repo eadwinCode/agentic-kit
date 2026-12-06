@@ -65,6 +65,11 @@ func RunIDKey(threadID string) string { return "agent:run:" + threadID }
 // AttemptsKey.
 func RedriveKey(runID string) string { return "agent:redrive:" + runID }
 
+// ResumeCheckKey is set while a resume that met its own run's lock has a
+// delayed check queued behind it (§2.5), so a burst of such resumes queues
+// one check, not one each. It lapses on its own.
+func ResumeCheckKey(runID string) string { return "agent:resume-check:" + runID }
+
 // CurrentRunID is the run that owns the thread right now, or "" on a thread
 // that predates run ids. Resuming a parked run (§2.5) REUSES this: a resume
 // is the same run continuing, so it must never bump the id.

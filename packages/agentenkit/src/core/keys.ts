@@ -23,6 +23,11 @@ export const attemptsKey = (scope: string) => `agent:attempts:${scope}`;
  *  has not started yet. Keyed by the run, like `attemptsKey`. */
 export const redriveKey = (scope: string) => `agent:redrive:${scope}`;
 
+/** Set while a resume that met its own run's lock has a delayed check queued
+ *  behind it (§2.5), so a burst of such resumes queues one check, not one
+ *  each. It lapses on its own. */
+export const resumeCheckKey = (runId: string) => `agent:resume-check:${runId}`;
+
 /** What the retry counters are keyed by: the run id, or the thread id for a
  *  legacy dispatch that has none. */
 export const counterScope = (threadId: string, runId?: string) => runId || threadId;
