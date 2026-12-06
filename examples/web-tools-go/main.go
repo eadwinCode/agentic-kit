@@ -1,15 +1,19 @@
 // web_search and web_fetch, and nothing else: the smallest app that shows
 // the built-in web tools. Nothing to stand up: SQLite on disk, a queue in
-// this process, and the shared page from ../tools-ui.
+// this process, and the shared page from ../tools-ui. One more tool,
+// render_report, is a fake slow job, to try run steering.
 //
 // The same app in TypeScript is ../web-tools-ts.
 package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"os/signal"
@@ -142,8 +146,12 @@ func main() {
 		Model: model,
 		System: "You answer questions from the web. Search with web_search, then open the most useful results with " +
 			"web_fetch, passing the result id and a prompt that says what you need from the page. Cite the pages " +
-			"you used. For a question with several parts, hand each part to a subagent with spawnSubagent.",
-		Tools: web,
+			"you used. For a question with several parts, hand each part to a subagent with spawnSubagent. " +
+			"render_report starts a slow report job. Start it once; while it runs, keep helping the user. Its " +
+			"result comes back later as a message.",
+		// render_report is for the main agent only: a subagent's park
+		// cannot step aside.
+		Tools: append(append([]agentenkit.Tool{}, web...), renderReport(ctx, rt)),
 		// Subagents get the web tools too, and are billed to the same run.
 		// Without Model they would run on the library default, gpt-4o.
 		Subagents: &agentenkit.SubagentsConfig{Model: model, Tools: web},
@@ -157,13 +165,17 @@ func main() {
 		"title":    "Web tools",
 		"subtitle": "web_search and web_fetch: search the web and read pages, on any model.",
 		"runtime":  "go",
-		"tools":    names,
+		"tools":    append(append([]string{}, names...), "render_report"),
 		"prompts": []string{
 			"What is the latest version of the MCP spec? Cite the page.",
 			"Summarise https://en.wikipedia.org/wiki/Ada_Lovelace in three sentences.",
 			"Compare the three biggest vector databases, one subagent each.",
+			"Render a report on solar power, then tell me a joke while it runs.",
 		},
-		"notes": []string{searchNote, "reader: " + tools.Fetcher.Name(), "model: " + model},
+		"notes": []string{
+			searchNote, "reader: " + tools.Fetcher.Name(), "model: " + model,
+			"render_report takes 20 seconds: send a message while it runs",
+		},
 	}}
 
 	ui := envOr("UI_DIR", "../tools-ui/dist")
@@ -188,6 +200,72 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// renderReport is a fake slow job, to try run steering. The first call
+// starts a timer in this process and parks the run on it; the worker is free
+// at once. When the timer fires, we answer the park with the report, and the
+// same tool call runs again with it on tc.Approval. The park is detachable:
+// if the user sends a message while it waits, the run goes on, and the
+// report comes back later as a notice. The same tool is in ../web-tools-ts.
+func renderReport(serverCtx context.Context, rt *agentenkit.AgentCore) agentenkit.Tool {
+	return agentenkit.AgentTool("render_report",
+		"Render a report on a topic. It is a slow job that runs in the background (20 seconds unless you "+
+			"say otherwise). Start it once; its result comes back later.",
+		func(_ context.Context, in struct {
+			Topic   string   `json:"topic" jsonschema:"description=What the report is about"`
+			Seconds *float64 `json:"seconds,omitempty" jsonschema:"description=How long the job takes, 5 to 120 (default 20)"`
+		}, tc agentenkit.ToolContext) (string, error) {
+			// Second call: the job is done, and its result is the tool's result.
+			if tc.Approval != nil {
+				return string(tc.Approval.Payload), nil
+			}
+			// First call: start the job, then park on it.
+			secs := 20
+			if in.Seconds != nil {
+				secs = min(120, max(5, int(math.Round(*in.Seconds))))
+			}
+			jobID := newJobID()
+			threadID, toolCallID := tc.ThreadID, tc.ToolCallID
+			// Fields in this order so the JSON matches the TS app's.
+			type report struct {
+				Status string `json:"status"`
+				Report string `json:"report"`
+				JobID  string `json:"jobId"`
+			}
+			time.AfterFunc(time.Duration(secs)*time.Second, func() {
+				res, err := rt.HITL.Respond(serverCtx, agentenkit.RespondInput{
+					ThreadID: threadID, ToolCallID: toolCallID, Approved: true,
+					Payload: report{Status: "done", Report: "The report on " + in.Topic + " is done: " + in.Topic + " is covered in 3 pages.", JobID: jobID},
+				})
+				switch {
+				case err != nil:
+					log.Printf("render_report %s: respond failed: %v", jobID, err)
+				case res.Error != "":
+					log.Printf("render_report %s finished: delivered=%v (%s)", jobID, res.Delivered, res.Error)
+				default:
+					log.Printf("render_report %s finished: delivered=%v", jobID, res.Delivered)
+				}
+			})
+			type started struct {
+				JobID   string `json:"jobId"`
+				Topic   string `json:"topic"`
+				Seconds int    `json:"seconds"`
+			}
+			return "", agentenkit.ParkForInput(agentenkit.ParkRequest{
+				Reason:     "job",
+				Payload:    started{JobID: jobID, Topic: in.Topic, Seconds: secs},
+				TTL:        time.Duration(secs+60) * time.Second,
+				Detachable: true,
+			})
+		})
+}
+
+// newJobID is job_ and 8 random hex digits.
+func newJobID() string {
+	b := make([]byte, 4)
+	_, _ = rand.Read(b)
+	return "job_" + hex.EncodeToString(b)
 }
 
 // modelPrices are the models this app prices, per million tokens.

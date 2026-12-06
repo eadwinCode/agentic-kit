@@ -100,7 +100,7 @@ func record(ctx context.Context, deps ports.RuntimePorts, threadID, runID, typ s
 // them too would show them twice.
 var streamContent = map[string]bool{
 	"CHUNK": true, "SUBAGENT_CHUNK": true, "TEXT_RESULT": true, "STEP_COMMITTED": true,
-	"SUBAGENT_STARTED": true, "SUBAGENT_COMPLETED": true, "SUBAGENT_FAILED": true,
+	"STEP_INTERRUPTED": true, "SUBAGENT_STARTED": true, "SUBAGENT_COMPLETED": true, "SUBAGENT_FAILED": true,
 }
 
 // toSegment hands an event to the run stream this process has open on the

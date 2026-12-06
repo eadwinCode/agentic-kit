@@ -142,8 +142,11 @@ are camelCase in both runtimes.
 | `PARK_RESULT_DELIVERED` | `{ toolCallId, toolName, runId, historyMessageId, status }` | A run took the result. `runId` is the run that took it. |
 | `STEP_INTERRUPTED` | `{ runId, step }` | A step was cut. Live notice only. |
 
-The run stream does not carry these. On `STEP_INTERRUPTED` the run stream
-only closes the open text and thinking blocks of the cut step.
+The run stream does not carry these, except `STEP_INTERRUPTED`. While a run
+stream is open, `STEP_INTERRUPTED` goes on the stream only, as `{ step }`,
+after the cut step's text and the end of its text and thinking blocks. So a
+client that drops the cut text on it drops every piece. With no run stream,
+it goes on the bus.
 
 `INPUT_REQUIRED` gets a `detachable: true` field when the park can step aside.
 

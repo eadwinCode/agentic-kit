@@ -7,7 +7,8 @@ import type { LanguageModelV1StreamPart } from './v1-mock.js';
 import { MockLanguageModelV1 } from './v1-mock.js';
 import { setupAgentCore } from '../src/runtime.js';
 import { MemoryAdminStore } from '../src/admin/memory.js';
-import { MemoryBus, MemoryKv, MemoryQueue, MemoryStorage } from '../src/adapters/memory.js';
+import { MemoryBus, MemoryKv, MemoryQueue, MemoryRunStreams, MemoryStorage } from '../src/adapters/memory.js';
+import { streamIdOf } from '../src/core/stream-events.js';
 import { markRequiresConfirmation } from '../src/core/engine.js';
 import { parkForInput, STEER_DETACH_MARKER, STEER_SKIP_MARKER, type PendingHitl } from '../src/core/hitl.js';
 import { steerDecision, type InboxItem } from '../src/core/inbox.js';
@@ -113,8 +114,9 @@ async function setup(steps: Step[], config: Partial<AgentConfig> = {}, extraTool
   const queue = new MemoryQueue();
   const kv = new MemoryKv();
   const admin = new MemoryAdminStore();
+  const streams = new MemoryRunStreams();
   const runtime = await setupAgentCore({
-    storage, bus, queue, kv, admin,
+    storage, bus, queue, kv, admin, streams,
     resolveModel: () => ({ instance: () => s.model, contextWindow: 128_000 }),
     config: resolveConfig({ stopPollMs: 10, runRetryBackoffMs: 1, ...config }),
   });
@@ -171,8 +173,18 @@ async function setup(steps: Step[], config: Partial<AgentConfig> = {}, extraTool
   const notices = (threadId: string, type: string) =>
     bus.published.filter((e) => e.threadId === threadId && e.type === type).map((e) => e.payload as any);
   const rows = (threadId: string) => storage.messages.store.get(threadId)!.filter((m) => m.agentId === null);
+  /** The item types of one segment's run stream, in order. */
+  const streamTypes = async (runId: string, segment: number) =>
+    ((await streams.snapshot(streamIdOf(runId, segment)))?.items ?? []).map((i) => i.type);
+  /** How many steps of a run were cut, from its first few segments' streams. */
+  const cuts = async (runId: string) => {
+    let n = 0;
+    for (let seg = 1; seg <= 4; seg++) n += (await streamTypes(runId, seg)).filter((t) => t === 'STEP_INTERRUPTED').length;
+    return n;
+  };
   return {
     ...s, runtime, chat, storage, bus, queue, kv, admin, sent, resumed, hooks, next, drain, state, record, notices, rows,
+    streamTypes, cuts,
   };
 }
 
@@ -375,7 +387,15 @@ describe('steering, interrupt mode', () => {
     expect(lines(r.prompts[1]!)).toEqual(['user: go', 'user: stop, do this']);
     expect(r.rows(ran.threadId).map((m) => m.role)).toEqual(['user', 'user', 'assistant']);
     expect(JSON.stringify(r.rows(ran.threadId))).not.toContain('half an answ');
-    expect(r.notices(ran.threadId, 'STEP_INTERRUPTED')).toEqual([{ runId: ran.runId, step: 1 }]);
+    // The cut goes on the run stream, after the text it cuts, so a client
+    // drops all of that text. Not on the bus: there it could land first.
+    const types = await r.streamTypes(ran.runId!, 1);
+    const cut = types.indexOf('STEP_INTERRUPTED');
+    expect(cut).toBeGreaterThan(types.indexOf('TEXT_MESSAGE_END'));
+    expect(types.indexOf('TEXT_MESSAGE_END')).toBeGreaterThan(types.indexOf('TEXT_MESSAGE_CONTENT'));
+    expect(types.lastIndexOf('TEXT_MESSAGE_CONTENT')).toBeGreaterThan(cut); // the new answer
+    expect(r.notices(ran.threadId, 'STEP_INTERRUPTED')).toEqual([]);
+    expect(await r.cuts(ran.runId!)).toBe(1);
     expect(await r.state(ran.threadId)).toBe('COMPLETED');
     expect(await r.admin.runs.listByThread(ran.threadId)).toHaveLength(1);
     expect(await r.kv.get(`agent:interrupt:${ran.threadId}`)).toBeNull();
@@ -908,7 +928,7 @@ describe('review fixes, round 2', () => {
     g.open();
     await working;
     expect(read.filter((k) => k.startsWith('agent:interrupt:'))).toEqual([]);
-    expect(r.notices(ran.threadId, 'STEP_INTERRUPTED')).toEqual([]);
+    expect(await r.cuts(ran.runId!)).toBe(0);
   });
 });
 
@@ -951,7 +971,7 @@ describe('review fixes, round 3', () => {
     await r.drain();
 
     expect(runs).toBe(1);
-    expect(r.notices(ran.threadId, 'STEP_INTERRUPTED')).toEqual([]);
+    expect(await r.cuts(ran.runId!)).toBe(0);
     expect(lines(r.prompts[1]!)).toEqual(['user: go', 'call: c1', 'tool: c1', 'user: stop, do this']);
     expect(await r.state(ran.threadId)).toBe('COMPLETED');
     expect(await r.kv.get(`agent:interrupt:${ran.threadId}`)).toBeNull();

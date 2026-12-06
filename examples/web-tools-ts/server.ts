@@ -1,7 +1,8 @@
 /**
  * web_search and web_fetch, and nothing else: the smallest app that shows
  * the built-in web tools. One file, nothing to stand up. SQLite on disk, a
- * queue in this process, and the shared page from ../tools-ui.
+ * queue in this process, and the shared page from ../tools-ui. One more
+ * tool, render_report, is a fake slow job, to try run steering.
  *
  * The same app in Go is ../web-tools-go.
  */
@@ -9,7 +10,11 @@ import { Database } from 'bun:sqlite';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createOpenAI } from '@ai-sdk/openai';
-import { BraveWebSearch, JinaReader, JinaWebSearch, PageReader, pricing, setupAgentCore, type Search } from 'agentenkit';
+import { jsonSchema, tool } from 'ai';
+import {
+  BraveWebSearch, JinaReader, JinaWebSearch, PageReader, parkForInput, pricing, setupAgentCore,
+  type Search, type ToolContext,
+} from 'agentenkit';
 import { InlineQueue } from 'agentenkit/adapters/inline';
 import { MemoryBus } from 'agentenkit/adapters/memory';
 import { SqliteKv, SqliteRunStreams, SqliteStorage } from 'agentenkit/adapters/sqlite';
@@ -89,14 +94,64 @@ const webTools = runtime.builtinTools(search ? ['web_search', 'web_fetch'] : ['w
   webFetch: { maxUses: 20 },
 });
 
+// render_report: a fake slow job, to try run steering. The first call starts
+// a timer in this process and parks the run on it; the worker is free at
+// once. When the timer fires, we answer the park with the report, and the
+// same tool call runs again with it on `approval`. The park is detachable:
+// if the user sends a message while it waits, the run goes on, and the
+// report comes back later as a notice. The same tool is in ../web-tools-go.
+const renderReport = tool({
+  description:
+    'Render a report on a topic. It is a slow job that runs in the background (20 seconds unless you ' +
+    'say otherwise). Start it once; its result comes back later.',
+  inputSchema: jsonSchema<{ topic: string; seconds?: number }>({
+    type: 'object',
+    properties: {
+      topic: { type: 'string', description: 'What the report is about' },
+      seconds: { type: 'number', description: 'How long the job takes, 5 to 120 (default 20)' },
+    },
+    required: ['topic'],
+    additionalProperties: false,
+  }),
+  execute: async ({ topic, seconds }, options) => {
+    const { approval, threadId, toolCallId } = options as ToolContext;
+    // Second call: the job is done, and its result is the tool's result.
+    if (approval) return approval.payload;
+    // First call: start the job, then park on it.
+    const secs = Math.min(120, Math.max(5, Math.round(Number.isFinite(seconds) ? seconds! : 20)));
+    const jobId = `job_${crypto.randomUUID().replaceAll('-', '').slice(0, 8)}`;
+    setTimeout(async () => {
+      try {
+        const res = await runtime.hitl.respond({
+          threadId, toolCallId, approved: true,
+          payload: { status: 'done', report: `The report on ${topic} is done: ${topic} is covered in 3 pages.`, jobId },
+        });
+        console.log(`render_report ${jobId} finished: delivered=${res.delivered}${res.error ? ` (${res.error})` : ''}`);
+      } catch (err) {
+        console.error(`render_report ${jobId}: respond failed`, err);
+      }
+    }, secs * 1000);
+    throw parkForInput({
+      reason: 'job',
+      payload: { jobId, topic, seconds: secs },
+      ttlMs: (secs + 60) * 1000,
+      detachable: true,
+    });
+  },
+});
+
 const chat = runtime.createStreamTextAgent({
   name: 'researcher',
   model,
   system:
     'You answer questions from the web. Search with web_search, then open the most useful results with ' +
     'web_fetch, passing the result id and a prompt that says what you need from the page. Cite the pages ' +
-    'you used. For a question with several parts, hand each part to a subagent with spawnSubagent.',
-  tools: webTools,
+    'you used. For a question with several parts, hand each part to a subagent with spawnSubagent. ' +
+    'render_report starts a slow report job. Start it once; while it runs, keep helping the user. Its ' +
+    'result comes back later as a message.',
+  // render_report is for the main agent only: a subagent's park cannot
+  // step aside.
+  tools: { ...webTools, render_report: renderReport },
   // Subagents get the web tools too, and are billed to the same run.
   // Without `model` they would run on the library's default, gpt-4o.
   subagents: { model, tools: webTools },
@@ -107,16 +162,18 @@ const info = {
   title: 'Web tools',
   subtitle: 'web_search and web_fetch: search the web and read pages, on any model.',
   runtime: 'ts',
-  tools: search ? ['web_search', 'web_fetch'] : ['web_fetch'],
+  tools: [...(search ? ['web_search', 'web_fetch'] : ['web_fetch']), 'render_report'],
   prompts: [
     'What is the latest version of the MCP spec? Cite the page.',
     'Summarise https://en.wikipedia.org/wiki/Ada_Lovelace in three sentences.',
     'Compare the three biggest vector databases, one subagent each.',
+    'Render a report on solar power, then tell me a joke while it runs.',
   ],
   notes: [
     search ? `search: ${search.name}` : 'No BRAVE_API_KEY or JINA_API_KEY: web_fetch only, no search',
     `reader: ${fetcher.name}`,
     `model: ${model}`,
+    'render_report takes 20 seconds: send a message while it runs',
   ],
 };
 

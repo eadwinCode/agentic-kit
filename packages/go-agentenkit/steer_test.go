@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"github.com/zendev-sh/goai/provider"
 
 	agentenkit "github.com/eadwinCode/agentic-kit/packages/go-agentenkit"
+	"github.com/eadwinCode/agentic-kit/packages/go-agentenkit/ports"
 )
 
 // Run steering: a user sends a message to a run that is already working.
@@ -412,8 +414,8 @@ func TestSteer_ABillingRefusalAtTheSteerStage(t *testing.T) {
 // Phase 2: interrupt mode.
 
 func TestSteer_AnInterruptCutsTheCallInFlightAndTheRunGoesOn(t *testing.T) {
-	model := scripted(step{text: "a long answer", delay: 10 * time.Second}, step{text: "about the new thing"})
-	h := makeRuntime(t, model)
+	model := scripted(step{text: "half an answ", hang: 10 * time.Second}, step{text: "about the new thing"})
+	h := makeRuntime(t, model, func(c *agentenkit.AgentConfig) { c.StreamFlush = 0 })
 	chat := h.rt.CreateStreamTextAgent(agentenkit.StreamTextAgentSpec{Name: "chat", Model: "gpt-4o"})
 	ran := h.run(t, chat, agentenkit.RunInput{Prompt: "tell me everything"})
 	job, _ := h.queue.Shift()
@@ -423,6 +425,7 @@ func TestSteer_AnInterruptCutsTheCallInFlightAndTheRunGoesOn(t *testing.T) {
 		done <- err
 	}()
 	waitFor(t, func() bool { return model.Calls() == 1 })
+	time.Sleep(30 * time.Millisecond) // the partial text is out
 	h.steer(t, chat, agentenkit.SteerInput{ThreadID: ran.ThreadID, Prompt: "stop, look at this instead", Mode: agentenkit.SteerModeInterrupt})
 	select {
 	case err := <-done:
@@ -438,10 +441,16 @@ func TestSteer_AnInterruptCutsTheCallInFlightAndTheRunGoesOn(t *testing.T) {
 	mustStrings(t, h.promptRoles(1), []string{"user", "user"}, "nothing of the cut step was saved")
 	mustEqual(t, textOf(h.lastPrompt(1)), "stop, look at this instead", "the next call sees the message")
 	mustStrings(t, h.roles(ran.ThreadID), []string{"user", "user", "assistant"}, "stored turns")
-	cut := h.events(ran.ThreadID, "STEP_INTERRUPTED")
-	mustEqual(t, len(cut), 1, "STEP_INTERRUPTED is sent")
-	mustEqual(t, payload(cut[0])["step"], float64(1), "for step 1")
-	mustEqual(t, payload(cut[0])["runId"], ran.RunID, "of this run")
+	// The cut goes on the run stream, after the text it cuts, so a client
+	// drops all of that text. Not on the bus: there it could land first.
+	mustEqual(t, len(h.events(ran.ThreadID, "STEP_INTERRUPTED")), 0, "not on the bus")
+	mustEqual(t, h.cuts(t, ran.RunID), 1, "STEP_INTERRUPTED is on the stream")
+	items := streamItems(t, h.streams, ports.StreamIDOf(ran.RunID, 1))
+	types := itemTypes(items)
+	cut := slices.Index(types, ports.EventStepInterrupted)
+	mustEqual(t, cut > slices.Index(types, ports.EventTextMessageEnd), true, "after the cut text ends")
+	mustEqual(t, slices.Index(types, ports.EventTextMessageEnd) > slices.Index(types, ports.EventTextMessageContent), true, "the cut text came first")
+	mustEqual(t, items[cut].Event.(*ports.StepInterruptedEvent).Step, 1, "for step 1")
 	mustEqual(t, h.thread(t, ran.ThreadID).State, agentenkit.StateCompleted, "completed")
 	mustStrings(t, h.runIDs(ran.ThreadID), []string{ran.RunID}, "one run")
 	mustEqual(t, h.kvGet(agentenkit.InterruptKey(ran.ThreadID)), "", "the interrupt is cleared")

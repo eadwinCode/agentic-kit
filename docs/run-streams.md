@@ -71,6 +71,7 @@ Each item also has the `offset` the store gave it.
 | `TOOL_CALL_RESULT` | `toolCallId`, `toolName`, `result` |
 | `SOURCE` | `source` — a page or document the model cited |
 | `STEP_FINISHED` | `step`, `agentId`, `finishReason`, `usage` — the step's messages are saved |
+| `STEP_INTERRUPTED` | `step` — the main agent's step was cut for a [steer message](./steering.md); nothing of it is saved, so drop what it streamed |
 | `MESSAGE_APPENDED` | `message`, `clientMessageId?` |
 | `INPUT_REQUIRED` | the park: `toolCallId`, `toolName`, `arguments`, `reason`, `expiresAt?`, … |
 | `SUBAGENT_STARTED` | `subagentId`, `name`, `depth` |

@@ -466,7 +466,7 @@ func TestSteer_AnInterruptWhileAToolRunsLetsItFinish(t *testing.T) {
 			h.drain(t)
 
 			mustEqual(t, runs, 1, "the tool ran once")
-			mustEqual(t, len(h.events(ran.ThreadID, "STEP_INTERRUPTED")), 0, "nothing was cut")
+			mustEqual(t, h.cuts(t, ran.RunID), 0, "nothing was cut")
 			mustStrings(t, h.promptRoles(1), []string{"user", "assistant", "tool", "user"}, "the step was saved, then the message")
 			mustEqual(t, h.model.Params()[1].Messages[2].Content[0].ToolOutput, "found A", "the tool's own result")
 			mustEqual(t, textOf(h.lastPrompt(1)), "look at this instead", "the message")

@@ -148,6 +148,7 @@ const (
 	EventToolCallResult     = "TOOL_CALL_RESULT"
 	EventSource             = "SOURCE"
 	EventStepFinished       = "STEP_FINISHED"
+	EventStepInterrupted    = "STEP_INTERRUPTED"
 	EventMessageAppended    = "MESSAGE_APPENDED"
 	EventInputRequired      = "INPUT_REQUIRED"
 	EventSubagentStarted    = "SUBAGENT_STARTED"
@@ -233,6 +234,15 @@ type StepFinishedEvent struct {
 	AgentID      *string     `json:"agentId"`
 	FinishReason string      `json:"finishReason"`
 	Usage        StreamUsage `json:"usage"`
+}
+
+// StepInterruptedEvent says the main agent's model call was cut to read a
+// steer message. Nothing of the step is saved, so a client drops what the
+// step streamed. It comes in order with that text, so no piece of the cut
+// step lands after it.
+type StepInterruptedEvent struct {
+	// Step is 1-based: the step that was cut.
+	Step int `json:"step"`
 }
 
 // StreamMessage is a saved message as MESSAGE_APPENDED carries it.
@@ -330,6 +340,7 @@ func (*ToolCallEndEvent) StreamEventType() string        { return EventToolCallE
 func (*ToolCallResultEvent) StreamEventType() string     { return EventToolCallResult }
 func (*SourceEvent) StreamEventType() string             { return EventSource }
 func (*StepFinishedEvent) StreamEventType() string       { return EventStepFinished }
+func (*StepInterruptedEvent) StreamEventType() string    { return EventStepInterrupted }
 func (*MessageAppendedEvent) StreamEventType() string    { return EventMessageAppended }
 func (*InputRequiredEvent) StreamEventType() string      { return EventInputRequired }
 func (*SubagentStartedEvent) StreamEventType() string    { return EventSubagentStarted }
@@ -371,6 +382,8 @@ func newStreamEvent(typ string) (StreamEvent, bool) {
 		return &SourceEvent{}, true
 	case EventStepFinished:
 		return &StepFinishedEvent{}, true
+	case EventStepInterrupted:
+		return &StepInterruptedEvent{}, true
 	case EventMessageAppended:
 		return &MessageAppendedEvent{}, true
 	case EventInputRequired:

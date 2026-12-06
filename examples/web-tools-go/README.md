@@ -1,6 +1,6 @@
 # Web tools, in Go
 
-The built-in `web_search` and `web_fetch` tools, and nothing else. The agent searches the web, opens results by their id, and has a small model read a page and answer a question about it, so a long page never fills the main context. Subagents search on their own, billed to the same run.
+The built-in `web_search` and `web_fetch` tools, plus one fake slow job, `render_report`, to try run steering. The agent searches the web, opens results by their id, and has a small model read a page and answer a question about it, so a long page never fills the main context. Subagents search on their own, billed to the same run.
 
 It is one small app with nothing else to stand up: SQLite on disk, a queue in
 the same process, and the shared page from [`tools-ui`](../tools-ui). The
@@ -36,6 +36,30 @@ on searches and model calls.
 | *What is the latest version of the MCP spec? Cite the page.* | `web_search`, then `web_fetch` on a result id with a prompt |
 | *Summarise https://en.wikipedia.org/wiki/Ada_Lovelace in three sentences.* | `web_fetch` on a URL |
 | *Compare the three biggest vector databases, one subagent each.* | subagents that search and read on their own |
+| *Render a report on solar power, then tell me a joke while it runs.* | a slow job that steps aside when you send a message (see below) |
 
 Open a tool call to see what it was sent and what came back. The header shows
 what the thread has cost. See [Web tools](../../docs/web-tools.md).
+
+## Try steering
+
+`render_report` is a fake slow job. It starts a timer in the server (20
+seconds unless you ask for another time, 5 to 120) and parks the run on it.
+The worker is free while it waits. When the timer fires, the server answers
+the park with `{"status": "done", "report": "The report on <topic> is done: ...", "jobId": "..."}`, and
+that is the tool's result.
+
+The park is *detachable*. If you send a message while it waits, the run does
+not wait with it:
+
+1. Ask: *Render a report on solar power, then tell me a joke while it runs.*
+2. While the job runs, send another message, for example *What is 2 + 2?*
+3. The run answers you at once. The report call shows as still running.
+4. When the timer fires, the report arrives as a notice, and the model reads it.
+
+If you send nothing, the run just waits and goes on once the report is ready.
+The timer lives in the server, so a restart loses it: the job then times out
+a minute after it should have finished.
+
+You need `OPENAI_API_KEY` for this too: the app has no fake model, so with no
+key it does not start. See [Run steering](../../docs/steering.md#detached-parks).

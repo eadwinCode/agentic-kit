@@ -29,7 +29,7 @@ export function activeSegment(deps: RuntimePorts, threadId: string): SegmentStre
 
 /** Events that go out at once rather than wait for the window. */
 const IMMEDIATE = new Set([
-  'RUN_STARTED', 'TOOL_CALL_RESULT', 'STEP_FINISHED', 'INPUT_REQUIRED', 'SUBAGENT_FINISHED',
+  'RUN_STARTED', 'TOOL_CALL_RESULT', 'STEP_FINISHED', 'STEP_INTERRUPTED', 'INPUT_REQUIRED', 'SUBAGENT_FINISHED',
 ]);
 
 const immediate = (e: StreamEvent): boolean =>
@@ -205,9 +205,11 @@ export class SegmentStream {
         ]);
       }
       // The step in flight was cut for a steer message: nothing of it is
-      // saved, so the main agent's open text and reasoning just end here.
+      // saved, so the main agent's open text and reasoning end here, and the
+      // stream says so after them. On the stream, not the bus: a client then
+      // drops the step's text with no piece of it still to come.
       case 'STEP_INTERRUPTED':
-        return this.push(this.endBlocks(''));
+        return this.push([...this.endBlocks(''), { type: 'STEP_INTERRUPTED', step: Number(p.step ?? 0) }]);
       case 'INPUT_REQUIRED':
       {
         // Through JSON, so a Date goes out as the string every store holds.

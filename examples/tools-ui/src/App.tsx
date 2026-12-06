@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
-import { formatCost, useAgentThread, type EntryPart, type PendingInput } from 'use-agentenkit';
+import {
+  formatCost, useAgentThread,
+  type BackgroundJob, type EntryPart, type PendingInput, type QueuedMessage, type ReturnedMessage,
+} from 'use-agentenkit';
 
 /** What the server says about itself at /api/info: the one thing that
  *  differs between the four tool examples. */
@@ -34,10 +37,14 @@ export function App() {
     if (!toolCallId || !text) return;
     setLiveOutput((prev) => ({ ...prev, [toolCallId]: ((prev[toolCallId] ?? '') + text).slice(-4_000) }));
   }, []);
+  // What a send does while a run works: wait for the end of the step
+  // (queue) or cut the step (interrupt). Either way the run gets it.
+  const [whenBusy, setWhenBusy] = useState<'queue' | 'interrupt'>('queue');
   const {
     threadId, entries, agentState, activity, historyLoading, pendingInputs, threads, usage, error,
-    selectThread, deleteThread, newThread, run, stop, respondToInput,
-  } = useAgentThread({ onCustom });
+    queuedMessages, returnedMessages, backgroundJobs,
+    selectThread, deleteThread, newThread, run, stop, respondToInput, cancelQueued, dismissReturned,
+  } = useAgentThread({ onCustom, whenBusy });
   const [prompt, setPrompt] = useState('');
 
   useEffect(() => {
@@ -48,8 +55,9 @@ export function App() {
   }, [info]);
 
   const running = agentState === 'QUEUED' || agentState === 'RUNNING' || agentState === 'WAITING_FOR_INPUT';
+  // While a run works, run() sends the text to that run (see whenBusy).
   const send = (text: string) => {
-    if (!text.trim() || running) return;
+    if (!text.trim()) return;
     void run(text.trim());
     setPrompt('');
   };
@@ -100,7 +108,10 @@ export function App() {
             </div>
           )}
           {entries.map((e) =>
-            e.kind === 'tool' ? (
+            e.role === 'system' ? (
+              // A notice, such as a background job's result. Not typed by you.
+              <p key={e.id} className="notice">{e.text}</p>
+            ) : e.kind === 'tool' ? (
               <div key={e.id} className="tool-entry">
                 {e.parts.filter((p): p is ToolCall => p.type === 'tool-call').map((call) => (
                   <ToolCallView key={call.toolCallId} call={call} live={liveOutput[call.toolCallId]} />
@@ -120,10 +131,35 @@ export function App() {
           {error && <p className="error">✕ {error}</p>}
         </section>
 
+        <div className="tray">
+          {backgroundJobs.length > 0 && <BackgroundJobs jobs={backgroundJobs} />}
+          {returnedMessages.length > 0 && (
+            <Returned
+              messages={returnedMessages}
+              onPutBack={(m) => { setPrompt(m.text); dismissReturned(m.messageId); }}
+              onDismiss={(m) => dismissReturned(m.messageId)}
+            />
+          )}
+          {queuedMessages.length > 0 && (
+            <Waiting messages={queuedMessages} onCancel={(m) => void cancelQueued(m.messageId)} />
+          )}
+        </div>
+
         <form className="composer" onSubmit={(ev) => { ev.preventDefault(); send(prompt); }}>
+          <fieldset className="busy-mode">
+            <legend>While busy:</legend>
+            {(['queue', 'interrupt'] as const).map((mode) => (
+              <label key={mode}>
+                <input type="radio" name="when-busy" checked={whenBusy === mode} onChange={() => setWhenBusy(mode)} />
+                {mode === 'queue' ? 'Queue' : 'Interrupt'}
+              </label>
+            ))}
+          </fieldset>
           <textarea
             value={prompt}
-            placeholder="Ask the agent…"
+            placeholder={!running ? 'Ask the agent…'
+              : whenBusy === 'queue' ? 'Add a message; the run reads it after this step…'
+              : 'Add a message; it cuts the step that is running…'}
             rows={2}
             onChange={(ev) => setPrompt(ev.target.value)}
             onKeyDown={(ev) => {
@@ -133,11 +169,8 @@ export function App() {
               }
             }}
           />
-          {running ? (
-            <button type="button" className="stop" onClick={() => void stop()}>Stop</button>
-          ) : (
-            <button type="submit" disabled={!prompt.trim()}>Send</button>
-          )}
+          <button type="submit" disabled={!prompt.trim()}>Send</button>
+          {running && <button type="button" className="stop" onClick={() => void stop()}>Stop</button>}
         </form>
       </main>
     </div>
@@ -171,6 +204,16 @@ function Approval({ req, onRespond }: {
   req: PendingInput;
   onRespond: (toolCallId: string, approved: boolean) => Promise<boolean>;
 }) {
+  // A tool that parked on work it started (a job) is not a question for the
+  // user: whoever finishes the work answers it. Show it as a status.
+  if (req.reason !== 'approval') {
+    return (
+      <div className="notice">
+        ⏳ <code>{req.toolName}</code> is running
+        {req.detachable ? ': send a message and the run goes on without it' : null}
+      </div>
+    );
+  }
   return (
     <div className="approval">
       <p>
@@ -184,6 +227,93 @@ function Approval({ req, onRespond }: {
       </div>
     </div>
   );
+}
+
+/** Messages sent while the run works, that it has not read yet. */
+function Waiting({ messages, onCancel }: {
+  messages: QueuedMessage[];
+  onCancel: (m: QueuedMessage) => void;
+}) {
+  return (
+    <div className="panel">
+      <h4>Waiting</h4>
+      <ul>
+        {messages.map((m) => (
+          <li key={m.messageId}>
+            <span className="text">{m.text}</span>
+            <span className="tag">{m.status === 'sending' ? 'sending…' : 'waiting'}{m.mode === 'interrupt' ? ' · interrupt' : ''}</span>
+            {/* A message still on its way has no server id yet, so it cannot be cancelled. */}
+            <button type="button" onClick={() => onCancel(m)} disabled={m.status === 'sending'}>Cancel</button>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+/** Messages a run never read, because it stopped or failed. */
+function Returned({ messages, onPutBack, onDismiss }: {
+  messages: ReturnedMessage[];
+  onPutBack: (m: ReturnedMessage) => void;
+  onDismiss: (m: ReturnedMessage) => void;
+}) {
+  return (
+    <div className="panel returned">
+      <h4>Returned</h4>
+      <ul>
+        {messages.map((m) => (
+          <li key={m.messageId}>
+            <span className="text">{m.text}</span>
+            <span className="tag">{m.reason}</span>
+            <button type="button" onClick={() => onPutBack(m)}>Put back</button>
+            <button type="button" onClick={() => onDismiss(m)}>Dismiss</button>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+const jobStatus: Record<BackgroundJob['status'], string> = {
+  running: 'running', finished: 'finished', denied: 'denied', timed_out: 'timed out',
+};
+
+/** Tools that stepped aside so the run could go on. Their results come
+ *  later as notices in the thread. */
+function BackgroundJobs({ jobs }: { jobs: BackgroundJob[] }) {
+  // Tick once a second while a job runs, so "time left" counts down.
+  const [now, setNow] = useState(Date.now());
+  const anyRunning = jobs.some((j) => j.status === 'running' && j.expiresAt);
+  useEffect(() => {
+    if (!anyRunning) return;
+    const timer = setInterval(() => setNow(Date.now()), 1_000);
+    return () => clearInterval(timer);
+  }, [anyRunning]);
+  return (
+    <div className="panel">
+      <h4>Background jobs</h4>
+      <ul>
+        {jobs.map((j) => (
+          <li key={j.toolCallId}>
+            <code>{j.toolName}</code>
+            <span className={`tag ${j.status}`}>{jobStatus[j.status] ?? j.status}</span>
+            {j.status === 'running' && j.expiresAt && <span className="tag">{timeLeft(j.expiresAt, now)}</span>}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+/** "4m 12s left", or "expired" once the time has passed. */
+function timeLeft(expiresAt: string, now: number): string {
+  const ms = Date.parse(expiresAt) - now;
+  if (Number.isNaN(ms)) return '';
+  if (ms <= 0) return 'expired';
+  const s = Math.ceil(ms / 1_000);
+  const h = Math.floor(s / 3_600);
+  const m = Math.floor((s % 3_600) / 60);
+  return `${h ? `${h}h ` : ''}${h || m ? `${m}m ` : ''}${s % 60}s left`;
 }
 
 /** The one input a reader wants to see in the collapsed line. */

@@ -321,4 +321,21 @@ describe('a step cut short', () => {
     expect(texts.some((t) => t.includes('Half an ans'))).toBe(false);
     expect(texts.at(-1)).toBe('A new answer.');
   });
+
+  it('on the run stream, drops every piece of the cut step, the last one too', async () => {
+    const { view, emit } = await mount();
+    await act(async () => {
+      emit(text('1', 'Saved answer.'));
+      emit({ kind: 'stream', streamId: 'r1:1', item: { type: 'STEP_FINISHED', step: 1, offset: '2' } });
+      emit(text('3', 'Half an ans'));
+      emit(text('4', 'wer, and'));
+      emit({ kind: 'stream', streamId: 'r1:1', item: { type: 'TEXT_MESSAGE_END', messageId: 'x', offset: '5' } });
+      emit({ kind: 'stream', streamId: 'r1:1', item: { type: 'STEP_INTERRUPTED', step: 2, offset: '6' } });
+      emit(text('7', 'A new answer.'));
+    });
+    const texts = view.result.current.entries.map((e) => e.text);
+    expect(texts).toContain('Saved answer.');
+    expect(texts.some((t) => t.includes('Half an ans') || t.includes('wer, and'))).toBe(false);
+    expect(texts.at(-1)).toBe('A new answer.');
+  });
 });

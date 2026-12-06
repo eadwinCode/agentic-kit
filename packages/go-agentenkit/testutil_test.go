@@ -14,6 +14,7 @@ import (
 	agentenkit "github.com/eadwinCode/agentic-kit/packages/go-agentenkit"
 	"github.com/eadwinCode/agentic-kit/packages/go-agentenkit/adapters/memory"
 	memoryadmin "github.com/eadwinCode/agentic-kit/packages/go-agentenkit/admin/memory"
+	"github.com/eadwinCode/agentic-kit/packages/go-agentenkit/ports"
 )
 
 // call is one tool call a scripted step asks for.
@@ -44,6 +45,9 @@ type step struct {
 	// callMeta is put on every tool call of the step, the way goai's Google
 	// adapter puts a thought signature on one.
 	callMeta map[string]any
+	// hang, streamed only, sends the text and then waits this long before it
+	// goes on: a call that is cut part way through its answer.
+	hang time.Duration
 }
 
 // scriptedModel plays back one scripted step per round-trip. The platform
@@ -146,6 +150,10 @@ func (m *scriptedModel) DoStream(ctx context.Context, p provider.GenerateParams)
 		} else if s.text != "" {
 			ch <- provider.StreamChunk{Type: provider.ChunkText, Text: s.text}
 		}
+		if err := wait(ctx, s.hang); err != nil {
+			ch <- provider.StreamChunk{Type: provider.ChunkError, Error: err}
+			return
+		}
 		for _, c := range s.calls {
 			ch <- provider.StreamChunk{Type: provider.ChunkToolCall, ToolCallID: c.id, ToolName: c.name, ToolInput: c.args, Metadata: s.callMeta}
 		}
@@ -172,6 +180,7 @@ type harness struct {
 	queue   *memory.Queue
 	kv      *memory.Kv
 	admin   *memoryadmin.Store
+	streams *memory.RunStreams
 	model   *scriptedModel
 	ctx     context.Context
 }
@@ -192,10 +201,10 @@ func makeRuntimeOpts(t *testing.T, model *scriptedModel, opt func(*agentenkit.Ru
 	}
 	h := &harness{
 		storage: memory.NewStorage(), bus: memory.NewBus(), queue: memory.NewQueue(), kv: memory.NewKv(),
-		admin: memoryadmin.New(), model: model, ctx: context.Background(),
+		admin: memoryadmin.New(), streams: memory.NewRunStreams(), model: model, ctx: context.Background(),
 	}
 	opts := agentenkit.RuntimeOptions{
-		Storage: h.storage, Admin: h.admin, Bus: h.bus, Queue: h.queue, Kv: h.kv,
+		Storage: h.storage, Admin: h.admin, Bus: h.bus, Queue: h.queue, Kv: h.kv, Streams: h.streams,
 		ResolveModel: func(name string) (agentenkit.ResolvedModel, error) {
 			if len(name) >= 8 && name[:8] == "unknown-" {
 				return agentenkit.ResolvedModel{}, fmt.Errorf("unknown model %q", name)
@@ -212,12 +221,30 @@ func makeRuntimeOpts(t *testing.T, model *scriptedModel, opt func(*agentenkit.Ru
 	if opt != nil {
 		opt(&opts)
 	}
+	if s, ok := opts.Streams.(*memory.RunStreams); ok {
+		h.streams = s
+	}
 	rt, err := agentenkit.SetupAgentCore(h.ctx, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
 	h.rt = rt
 	return h
+}
+
+// cuts counts the steps of a run an interrupt cut, from the run streams of
+// its first few segments.
+func (h *harness) cuts(t *testing.T, runID string) int {
+	t.Helper()
+	n := 0
+	for seg := 1; seg <= 4; seg++ {
+		for _, typ := range itemTypes(streamItems(t, h.streams, ports.StreamIDOf(runID, seg))) {
+			if typ == ports.EventStepInterrupted {
+				n++
+			}
+		}
+	}
+	return n
 }
 
 // handleNext hands exactly one queued job to the worker.

@@ -121,6 +121,7 @@ Common stream events (the shapes follow [AG-UI](https://docs.ag-ui.com)):
 | `REASONING_START` / `_CONTENT` / `_END` | Model reasoning, as deltas |
 | `TOOL_CALL_START` / `_ARGS` / `_END`, `TOOL_CALL_RESULT` | Tool activity |
 | `STEP_FINISHED` | A step's messages are saved |
+| `STEP_INTERRUPTED` | A step was cut for a steer message; drop what it streamed |
 | `MESSAGE_APPENDED` | A message was saved |
 | `INPUT_REQUIRED` | A tool is waiting for a human |
 | `SUBAGENT_STARTED` / `SUBAGENT_EVENT` / `SUBAGENT_FINISHED` | Nested run activity |

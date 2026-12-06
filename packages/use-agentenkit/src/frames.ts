@@ -42,6 +42,10 @@ export function streamItemEvents(item: WireStreamItem): StreamEvent[] {
       const { type: _type, offset: _offset, ...request } = item;
       return [live('INPUT_REQUIRED', request)];
     }
+    // The main agent's step was cut for a steer message. In order with the
+    // step's text, so the reducer drops all of it.
+    case 'STEP_INTERRUPTED':
+      return [live('STEP_INTERRUPTED', { step: item.step })];
     case 'CUSTOM':
       return [live(item.name, item.value)];
     case 'RUN_FINISHED':
