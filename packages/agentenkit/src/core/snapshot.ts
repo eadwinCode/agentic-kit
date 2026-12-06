@@ -101,12 +101,34 @@ export async function threadSnapshot(
   // and the run's live events come from its stream, not from here.
   const events = await deps.storage.events.listSince(threadId, -1);
   const lastEventSeq = events.at(-1)?.seq ?? -1;
-  // The unfinished run's record entries: its open park, a refusal.
-  let activeEvents: AgentEvent[] = [];
-  if (ACTIVE_STATES.includes(thread.state)) {
-    const runId = await currentRunId(deps, threadId);
-    activeEvents = runId ? events.filter((e) => e.runId === runId) : [];
-  }
+  // The unfinished run's record entries (its open park, a refusal), and the
+  // entries of background jobs whose result no run has taken yet, from any
+  // run: a job outlives the run that let it go.
+  const runId = ACTIVE_STATES.includes(thread.state) ? await currentRunId(deps, threadId) : undefined;
+  const jobs = openJobs(events);
+  const activeEvents = events.filter(
+    (e) => (!!runId && e.runId === runId) || (JOB_ENTRIES.has(e.type) && jobs.has(toolCallIdOf(e))),
+  );
   const stream = await snapshotStream(deps, threadId);
   return { thread, messages, runs, lastEventSeq, activeEvents, stream };
+}
+
+/** A background job's own record entries, before a run takes its result. */
+const JOB_ENTRIES: ReadonlySet<string> = new Set(['PARK_DETACHED', 'PARK_RESULT_QUEUED']);
+
+function toolCallIdOf(e: AgentEvent): string {
+  return String((e.payload as { toolCallId?: unknown } | null)?.toolCallId ?? '');
+}
+
+/** The jobs let go of (or with a result queued) whose result no run has
+ *  taken yet. */
+function openJobs(events: AgentEvent[]): Set<string> {
+  const open = new Set<string>();
+  for (const e of events) {
+    const id = toolCallIdOf(e);
+    if (!id) continue;
+    if (JOB_ENTRIES.has(e.type)) open.add(id);
+    else if (e.type === 'PARK_RESULT_DELIVERED') open.delete(id);
+  }
+  return open;
 }

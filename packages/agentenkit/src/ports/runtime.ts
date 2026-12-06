@@ -462,7 +462,9 @@ export interface ThreadSnapshot {
   runs: RunRecord[];
   /** The thread record's last seq. */
   lastEventSeq: number;
-  /** The unfinished run's record entries: its open park, a refusal. */
+  /** The unfinished run's record entries (its open park, a refusal), and the
+   *  PARK_DETACHED and PARK_RESULT_QUEUED entries of every background job
+   *  whose result no run has taken yet, from any run. */
   activeEvents: AgentEvent[];
   /** The run stream in flight, or one that just ended: what the messages
    *  do not have yet, and where a live read picks up. */

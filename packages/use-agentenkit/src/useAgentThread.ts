@@ -1085,8 +1085,8 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
       for (const view of byAgent.values()) if (view.text) view.text += '\n';
       setSubagents([...byAgent.values()]);
       setPendingInputs([]);
-      // The queue and the jobs are rebuilt from the run's record entries
-      // below. A message this client is still sending is kept: the server
+      // The queue and the jobs are rebuilt from the record entries below:
+      // the active run's, and those of jobs whose result is not taken yet. A message this client is still sending is kept: the server
       // has not answered for it yet. Returned messages stay until the app
       // dismisses them.
       updateQueued((prev) => prev.filter((m) => m.status === 'sending'));

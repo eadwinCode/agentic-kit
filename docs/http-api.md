@@ -113,7 +113,7 @@ The snapshot carries `thread`, `messages`, `runs`, `lastEventSeq`,
 | `messages` | Every saved message. A finished step's text is here. |
 | `runs` | Nested runs, each with its `startedAt` and, once it ended, its `endedAt`. |
 | `lastEventSeq` | The thread record's last `seq`. |
-| `activeEvents` | The unfinished run's record entries: its open park, a refusal. |
+| `activeEvents` | The unfinished run's record entries (its open park, a refusal), and the `PARK_DETACHED` and `PARK_RESULT_QUEUED` entries of every background job whose result no run has taken yet, from any run. |
 | `stream` | `{ streamId, runId, items, end, offset }` for the latest segment's run stream, while it is open or ended less than a minute ago. `null` otherwise. |
 
 A client renders the messages, applies `activeEvents`, shows `stream.items`

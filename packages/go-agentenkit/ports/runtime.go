@@ -385,8 +385,9 @@ type ThreadSnapshot struct {
 	Runs []RunRecord `json:"runs"`
 	// LastEventSeq is the thread record's last seq.
 	LastEventSeq int64 `json:"lastEventSeq"`
-	// ActiveEvents are the unfinished run's record entries: its open park,
-	// a refusal.
+	// ActiveEvents are the unfinished run's record entries (its open park, a
+	// refusal), and the PARK_DETACHED and PARK_RESULT_QUEUED entries of every
+	// background job whose result no run has taken yet, from any run.
 	ActiveEvents []AgentEvent `json:"activeEvents"`
 	// Stream is the run stream in flight, or one that just ended: what the
 	// messages do not have yet, and where a live read picks up.

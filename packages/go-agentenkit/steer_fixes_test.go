@@ -744,3 +744,42 @@ func TestSteer_AJobResultReadWithoutItsToolGoesInAsAnswered(t *testing.T) {
 	}
 	mustEqual(t, found, true, "the result was delivered")
 }
+
+// Round 4: the snapshot carries a job a past run let go of, until a run
+// takes its result, so a client that reloads still shows it.
+func TestSteer_TheSnapshotCarriesAJobAPastRunLetGoOf(t *testing.T) {
+	model := scripted(step{calls: []call{{"c1", "render", `{"scene":"a"}`}}}, step{text: "running"}, step{text: "here it is"})
+	h := makeRuntime(t, model, func(c *agentenkit.AgentConfig) { c.HITLTTL = time.Hour })
+	var started, resumed []string
+	chat := renderAgent(h, 0, &started, &resumed, nil)
+	ran := h.run(t, chat, agentenkit.RunInput{Prompt: "render a"})
+	h.handleNext(t)
+	h.dropKind(agentenkit.JobExpiry)
+	h.steer(t, chat, agentenkit.SteerInput{ThreadID: ran.ThreadID, Prompt: "meanwhile"})
+	h.drain(t)
+	mustEqual(t, h.thread(t, ran.ThreadID).State, agentenkit.StateCompleted, "the run ended")
+	types := func() []string {
+		snap, err := h.rt.GetThreadSnapshot(h.ctx, ran.ThreadID, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := []string{}
+		for _, e := range snap.ActiveEvents {
+			out = append(out, e.Type)
+		}
+		return out
+	}
+	mustStrings(t, types(), []string{"PARK_DETACHED"}, "the job, after its run ended")
+
+	res, err := h.rt.HITL.Respond(h.ctx, agentenkit.RespondInput{ThreadID: ran.ThreadID, ToolCallID: "c1", Approved: true, Payload: map[string]any{"url": "https://cdn/a"}})
+	if err != nil || !res.Delivered {
+		t.Fatalf("the answer is queued: %v %+v", err, res)
+	}
+	h.drain(t)
+	mustStrings(t, types(), []string{"PARK_DETACHED", "PARK_RESULT_QUEUED"}, "with its result waiting")
+
+	h.run(t, chat, agentenkit.RunInput{ThreadID: ran.ThreadID, Prompt: "is it done?"})
+	h.drain(t)
+	mustEqual(t, len(h.events(ran.ThreadID, "PARK_RESULT_DELIVERED")), 1, "the result was taken")
+	mustStrings(t, types(), []string{}, "gone once taken")
+}

@@ -334,7 +334,8 @@ the run is idle or parked, the platform queues a small `wake` job so it looks.
 - **A run started by a wake has no partition key.** When a late message or a
   job's result starts a new run on its own, that run does not know the
   `PartitionKey` the first run was sent with.
-- **The hook after a reload.** The snapshot carries only the active run's
-  record. So after a reload the hook rebuilds `queuedMessages` and
-  `backgroundJobs` from the run that is going. A job from a run that already
-  ended, and a returned message, do not come back after a reload.
+- **Returned messages after a reload.** The snapshot carries the active run's
+  record and the record of every job whose result no run has taken yet. So
+  after a reload the hook rebuilds `queuedMessages` and `backgroundJobs`, even
+  for a job a past run let go of. A returned message does not come back: its
+  "dismiss" lives only in the page.

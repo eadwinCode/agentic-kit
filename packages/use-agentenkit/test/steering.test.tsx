@@ -148,6 +148,27 @@ describe('steer', () => {
     });
     expect(view.result.current.queuedMessages.map((m) => [m.messageId, m.mode])).toEqual([['q2', 'interrupt']]);
   });
+
+  it('a reload of a finished thread still shows the jobs a past run let go of', async () => {
+    const { view } = await mount({
+      snapshot: {
+        ...running,
+        thread: { id: 't1', state: 'COMPLETED' },
+        runs: [{ id: 'r1', agent: 'chat', depth: 0, state: 'COMPLETED', startedAt: '2026-12-06T10:00:00Z', endedAt: '2026-12-06T10:01:00Z' }],
+        lastEventSeq: 9,
+        activeEvents: [
+          { seq: 5, type: 'PARK_DETACHED', payload: { toolCallId: 'j1', toolName: 'render', runId: 'r1', expiresAt: '2026-12-06T11:00:00Z' } },
+          { seq: 6, type: 'PARK_DETACHED', payload: { toolCallId: 'j2', toolName: 'render', runId: 'r1', expiresAt: '2026-12-06T11:00:00Z' } },
+          { seq: 9, type: 'PARK_RESULT_QUEUED', payload: { toolCallId: 'j2', toolName: 'render', runId: 'r1', status: 'finished' } },
+        ],
+      },
+    });
+    expect(view.result.current.backgroundJobs.map((j) => [j.toolCallId, j.status])).toEqual([
+      ['j1', 'running'],
+      ['j2', 'finished'],
+    ]);
+    expect(view.result.current.pendingInputs).toEqual([]);
+  });
 });
 
 describe('messages that leave the queue', () => {

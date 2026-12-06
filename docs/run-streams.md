@@ -161,7 +161,8 @@ stream: { streamId, runId, items, end, offset } | null
 It is the latest segment's stream while it is open, or ended less than a
 minute ago. `items` leaves out each agent's content up to its last finished
 step, because that part is in the messages already. `offset` is where a live
-read picks up. `activeEvents` is the unfinished run's record entries, and
+read picks up. `activeEvents` is the unfinished run's record entries, plus those of
+background jobs whose result no run has taken yet, and
 `lastEventSeq` is the record's last seq.
 
 ### One run on its own

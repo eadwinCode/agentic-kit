@@ -316,7 +316,8 @@ export interface ThreadSnapshot {
   runs: SnapshotRun[];
   /** The thread record's last seq. */
   lastEventSeq: number;
-  /** The unfinished run's record entries: its open park, a refusal. */
+  /** The unfinished run's record entries (its open park, a refusal), and the
+   *  entries of background jobs whose result no run has taken yet. */
   activeEvents: StreamEvent[];
   /** The run stream in flight, or one that just ended. Absent from a server
    *  older than run streams. */

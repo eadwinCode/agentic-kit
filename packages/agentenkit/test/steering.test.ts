@@ -1123,6 +1123,31 @@ describe('review fixes, round 4', () => {
     expect(notice).toMatchObject({ toolCallId: 'j1', status: 'finished', result: 'a.png' });
   });
 
+  it('the snapshot carries a job a past run let go of, until a run takes its result', async () => {
+    const r = await setup([
+      { chunks: [call('j1', 'render', { jobId: '1' }), finish('tool-calls')] },
+      { chunks: [say('running'), finish('stop')] },
+      { chunks: [say('here it is'), finish('stop')] },
+    ]);
+    const ran = await r.chat.run({ prompt: 'render' });
+    await r.next('dispatch');
+    await r.chat.steer({ threadId: ran.threadId, prompt: 'meanwhile' });
+    await r.drain();
+    expect(await r.state(ran.threadId)).toBe('COMPLETED');
+    const types = async () => (await r.runtime.getThreadSnapshot(ran.threadId))!.activeEvents.map((e) => e.type);
+    expect(await types()).toEqual(['PARK_DETACHED']);
+
+    expect((await r.runtime.hitl.respond({ threadId: ran.threadId, toolCallId: 'j1', approved: true, payload: 'a.png' })).delivered)
+      .toBe(true);
+    await r.drain();
+    expect(await types()).toEqual(['PARK_DETACHED', 'PARK_RESULT_QUEUED']);
+
+    await r.chat.run({ threadId: ran.threadId, prompt: 'is it done?' });
+    await r.drain();
+    expect(await r.record(ran.threadId, 'PARK_RESULT_DELIVERED')).toHaveLength(1);
+    expect(await types()).toEqual([]);
+  });
+
   it('a detach whose record fails is done again, and the job result still lands', async () => {
     const { r, ran } = await parkedOnOne();
     await r.chat.steer({ threadId: ran.threadId, prompt: 'meanwhile' });
