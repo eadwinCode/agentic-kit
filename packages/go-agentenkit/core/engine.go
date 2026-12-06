@@ -1690,15 +1690,20 @@ func ExecuteWithPolicy(ctx context.Context, deps ports.RuntimePorts, agent *Regi
 	// A detached park's deadline (§2.5) comes with its expiry job, whatever
 	// the run is doing now: the job's result is queued as timed out.
 	if input.Kind == ports.JobExpiry {
-		expireDetachedParks(context.WithoutCancel(ctx), deps, input.ThreadID)
+		expireDetachedParks(context.WithoutCancel(ctx), deps, agent, input)
 	}
 	scope := CounterScope(input.ThreadID, input.RunID)
 	outcome, err := exec(ctx, deps, agent, input)
 	if err == nil {
 		switch outcome {
 		case OutcomeExecuted:
-			// Only a run THIS worker executed may reset the retry budget (§2.8)
-			delErr := errors.Join(deps.Kv.Del(ctx, AttemptsKey(scope)), deps.Kv.Del(ctx, RedriveKey(scope)))
+			// Only a run THIS worker executed may reset the retry budget (§2.8).
+			// A wake does not count: it may have done nothing, or only let go
+			// of some parks, while a retry of the run still waits.
+			var delErr error
+			if input.Kind != ports.JobWake {
+				delErr = errors.Join(deps.Kv.Del(ctx, AttemptsKey(scope)), deps.Kv.Del(ctx, RedriveKey(scope)))
+			}
 			// The lock is free now: pick up any answer that landed while
 			// this segment held it, even if the counters were not cleared.
 			lookAfterLock(ctx, deps, agent, input)

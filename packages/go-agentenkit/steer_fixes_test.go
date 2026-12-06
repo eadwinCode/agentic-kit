@@ -387,3 +387,138 @@ func TestSteer_AWakeThatCanChangeNothingOpensNoSegment(t *testing.T) {
 	inbox, _ := agentenkit.LoadInbox(h.ctx, h.rt.Ports(nil), started.ThreadID)
 	mustEqual(t, len(inbox), 1, "the message still waits")
 }
+
+// Round 3, item 1: a wake does not reset the retry budget of a run that is
+// waiting out a retry.
+func TestSteer_AWakeKeepsTheRetryCount(t *testing.T) {
+	h := makeRuntime(t, scripted(step{text: "ok"}))
+	chat := h.rt.CreateStreamTextAgent(agentenkit.StreamTextAgentSpec{Name: "chat", Model: "gpt-4o"})
+	ran := h.run(t, chat, agentenkit.RunInput{Prompt: "first"})
+	_, _ = h.kv.Set(h.ctx, agentenkit.AttemptsKey(ran.RunID), "1", agentenkit.SetOptions{})
+	h.steer(t, chat, agentenkit.SteerInput{ThreadID: ran.ThreadID, Prompt: "second"})
+	h.handle(t, h.shiftKind(t, agentenkit.JobWake))
+	mustEqual(t, h.kvGet(agentenkit.AttemptsKey(ran.RunID)), "1", "the attempts count is still there")
+}
+
+// Round 3, item 2: an interrupt never closes a subagent's park. The message
+// waits for the answer, then the run takes it.
+func TestSteer_AnInterruptLeavesASubagentsParkOpen(t *testing.T) {
+	h := nestedParkSetup(t, step{text: "child: wiped, done"}, step{text: "parent: done, and stopping"})
+	ran := h.run(t, h.chat, agentenkit.RunInput{Prompt: "go"})
+	h.handleNext(t)
+	h.dropKind(agentenkit.JobExpiry)
+	h.steer(t, h.chat, agentenkit.SteerInput{ThreadID: ran.ThreadID, Prompt: "stop", Mode: agentenkit.SteerModeInterrupt})
+	h.drain(t)
+
+	mustEqual(t, h.thread(t, ran.ThreadID).State, agentenkit.StateWaitingForInput, "still parked")
+	mustEqual(t, len(h.events(ran.ThreadID, "INPUT_EXPIRED")), 0, "nothing closed")
+	mustEqual(t, h.model.Calls(), 2, "no call")
+
+	if res, err := h.rt.HITL.Respond(h.ctx, agentenkit.RespondInput{ThreadID: ran.ThreadID, ToolCallID: "d1", Approved: true}); err != nil || !res.Delivered {
+		t.Fatalf("respond: %v %+v", err, res)
+	}
+	h.drain(t)
+	mustStrings(t, *h.executed, []string{"prod"}, "the approved tool ran")
+	mustEqual(t, textOf(h.lastPrompt(3)), "stop", "the parent's next call sees the message")
+	mustEqual(t, len(h.events(ran.ThreadID, "MESSAGE_STEERED")), 1, "taken")
+	mustEqual(t, h.thread(t, ran.ThreadID).State, agentenkit.StateCompleted, "completed")
+}
+
+// Round 3, item 3: an interrupt that comes while a tool runs lets the tool
+// finish. The step is saved, and the message is taken at the boundary.
+func TestSteer_AnInterruptWhileAToolRunsLetsItFinish(t *testing.T) {
+	for _, kind := range []string{"stream", "generate"} {
+		t.Run(kind, func(t *testing.T) {
+			model := scripted(step{calls: []call{{"c1", "lookup", `{}`}}}, step{text: "about the new thing"})
+			h := makeRuntime(t, model)
+			inTool, release := make(chan struct{}), make(chan struct{})
+			runs := 0
+			look := tool("lookup", func(ctx context.Context, _ map[string]any) (string, error) {
+				runs++
+				close(inTool)
+				select {
+				case <-release:
+					return "found A", nil
+				case <-ctx.Done():
+					return "", ctx.Err() // the tool was cut
+				}
+			})
+			var chat *agentenkit.AgentHandle
+			if kind == "stream" {
+				chat = h.rt.CreateStreamTextAgent(agentenkit.StreamTextAgentSpec{Name: "chat", Model: "gpt-4o", Tools: []agentenkit.Tool{look}})
+			} else {
+				chat = h.rt.CreateGenerateTextAgent(agentenkit.GenerateTextAgentSpec{Name: "chat", Model: "gpt-4o", Tools: []agentenkit.Tool{look}})
+			}
+			ran := h.run(t, chat, agentenkit.RunInput{Prompt: "look"})
+			job, _ := h.queue.Shift()
+			done := make(chan error, 1)
+			go func() {
+				_, err := h.rt.Worker.HandleJob(h.ctx, job)
+				done <- err
+			}()
+			<-inTool
+			h.steer(t, chat, agentenkit.SteerInput{ThreadID: ran.ThreadID, Prompt: "look at this instead", Mode: agentenkit.SteerModeInterrupt})
+			time.Sleep(60 * time.Millisecond) // several polls see the interrupt
+			close(release)
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			h.drain(t)
+
+			mustEqual(t, runs, 1, "the tool ran once")
+			mustEqual(t, len(h.events(ran.ThreadID, "STEP_INTERRUPTED")), 0, "nothing was cut")
+			mustStrings(t, h.promptRoles(1), []string{"user", "assistant", "tool", "user"}, "the step was saved, then the message")
+			mustEqual(t, h.model.Params()[1].Messages[2].Content[0].ToolOutput, "found A", "the tool's own result")
+			mustEqual(t, textOf(h.lastPrompt(1)), "look at this instead", "the message")
+			mustEqual(t, h.kvGet(agentenkit.InterruptKey(ran.ThreadID)), "", "the interrupt is cleared")
+			mustEqual(t, h.thread(t, ran.ThreadID).State, agentenkit.StateCompleted, "completed")
+		})
+	}
+}
+
+// Round 3, item 5: a detached park's timeout that could not be saved is
+// tried again by a new expiry job.
+func TestSteer_ADetachedTimeoutThatCouldNotBeSavedIsTriedAgain(t *testing.T) {
+	model := scripted(step{calls: []call{{"c1", "render", `{"scene":"a"}`}}}, step{text: "running; hello"})
+	h, armed := faultyRuntime(t, model, "PARK_RESULT_QUEUED", false)
+	var started, resumed []string
+	chat := renderAgent(h, 300*time.Millisecond, &started, &resumed, nil)
+	ran := h.run(t, chat, agentenkit.RunInput{Prompt: "render a"})
+	h.handleNext(t)
+	expiry := h.shiftKind(t, agentenkit.JobExpiry)
+	h.steer(t, chat, agentenkit.SteerInput{ThreadID: ran.ThreadID, Prompt: "hello"})
+	h.drain(t)
+	mustEqual(t, len(h.events(ran.ThreadID, "PARK_DETACHED")), 1, "detached")
+
+	time.Sleep(350 * time.Millisecond)
+	armed.Store(true)
+	h.handle(t, expiry)
+	mustEqual(t, len(h.events(ran.ThreadID, "PARK_RESULT_QUEUED")), 0, "the timeout was not saved")
+	mustEqual(t, h.kvGet(agentenkit.HitlDetachedKey("c1")), "", "the detached key is freed")
+	again := h.shiftKind(t, agentenkit.JobExpiry)
+	mustEqual(t, again.RunID, ran.RunID, "a new expiry job for the run")
+
+	h.handle(t, again)
+	queued := h.events(ran.ThreadID, "PARK_RESULT_QUEUED")
+	mustEqual(t, len(queued), 1, "the timeout is saved on the next try")
+	mustEqual(t, payload(queued[0])["status"], "timed_out", "status")
+}
+
+// Round 3, item 6: a resend of a message that was taken back is a new
+// message.
+func TestSteer_AResendOfACancelledMessageIsSentAnew(t *testing.T) {
+	h := makeRuntime(t, scripted(step{text: "ok"}))
+	chat := h.rt.CreateStreamTextAgent(agentenkit.StreamTextAgentSpec{Name: "chat", Model: "gpt-4o"})
+	ran := h.run(t, chat, agentenkit.RunInput{Prompt: "first"})
+	one := h.steer(t, chat, agentenkit.SteerInput{ThreadID: ran.ThreadID, Prompt: "second", ClientMessageID: "client-1"})
+	if res, err := chat.CancelSteer(h.ctx, agentenkit.CancelSteerInput{ThreadID: ran.ThreadID, MessageID: one.MessageID}); err != nil || !res.Accepted {
+		t.Fatalf("cancel: %v %+v", err, res)
+	}
+	two := h.steer(t, chat, agentenkit.SteerInput{ThreadID: ran.ThreadID, Prompt: "second", ClientMessageID: "client-1"})
+	if two.MessageID == one.MessageID {
+		t.Fatal("the resend is a new message")
+	}
+	mustEqual(t, len(h.events(ran.ThreadID, "MESSAGE_QUEUED")), 2, "queued again")
+	h.drain(t)
+	mustEqual(t, textOf(h.lastPrompt(0)), "second", "and taken")
+}

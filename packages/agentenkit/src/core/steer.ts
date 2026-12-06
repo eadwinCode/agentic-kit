@@ -44,10 +44,12 @@ export async function steer(deps: RuntimePorts, agent: RegisteredAgent, input: S
   }
   const runId = await currentRunId(deps, threadId);
 
-  const { queued, pending } = await readInbox(deps, threadId);
+  const { queued, pending, unqueued } = await readInbox(deps, threadId);
   if (input.clientMessageId) {
-    // A resend of a message already sent: nothing new is saved or sent.
-    const sent = queued.find((i) => i.clientMessageId === input.clientMessageId);
+    // A resend of a message already sent, still waiting or taken: nothing
+    // new is saved or sent. One that was unqueued (cancelled, stopped,
+    // failed) never reached a run, so its resend is a new message.
+    const sent = queued.find((i) => i.clientMessageId === input.clientMessageId && !unqueued.has(i.id));
     if (sent) {
       return { accepted: true, threadId, ...(runId ? { runId } : {}), messageId: sent.id, mode: sent.mode as SteerResult['mode'] };
     }

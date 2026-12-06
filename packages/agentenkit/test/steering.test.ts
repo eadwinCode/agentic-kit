@@ -17,7 +17,7 @@ import { resolveConfig, type AgentConfig, type RunJob } from '../src/core/types.
 import { runLoop, Steering } from '../src/core/loop.js';
 import { RunLedger } from '../src/core/usage.js';
 import { RunLockLostError } from '../src/core/lease.js';
-import { inboxClaimKey } from '../src/core/keys.js';
+import { attemptsKey, counterScope, inboxClaimKey } from '../src/core/keys.js';
 
 // Run steering: a message sent to a run that is already working (queue and
 // interrupt), and parks a run detaches so the user can keep talking. The
@@ -106,7 +106,7 @@ function lines(prompt: any[]): string[] {
   return out;
 }
 
-async function setup(steps: Step[], config: Partial<AgentConfig> = {}) {
+async function setup(steps: Step[], config: Partial<AgentConfig> = {}, extraTools: Record<string, any> = {}) {
   const s = scripted(steps);
   const storage = new MemoryStorage();
   const bus = new MemoryBus();
@@ -144,6 +144,7 @@ async function setup(steps: Step[], config: Partial<AgentConfig> = {}) {
           throw parkForInput({ reason: 'job', payload: { jobId }, detachable: true, ...(ttlMs ? { ttlMs } : {}) });
         },
       }),
+      ...extraTools,
     },
   });
   /** Run the next job of a kind (any kind when none is given). */
@@ -729,9 +730,11 @@ describe('parity fixes', () => {
     await r.next('expiry');
     expect(await r.kv.get('agent:hitl-detached:j1')).toBeNull();
     expect(await r.record(ran.threadId, 'PARK_RESULT_QUEUED')).toHaveLength(0);
-    // A later expiry lands it.
-    r.queue.items.push({ threadId: ran.threadId, runId: ran.runId, model: 'gpt-4o', agent: 'chat', kind: 'expiry' } as RunJob);
-    r.queue.delays.push(0);
+    // The expiry is queued again, a minute out, and that one lands it.
+    const again = r.queue.items.findIndex((j) => j.kind === 'expiry');
+    expect(again).toBeGreaterThanOrEqual(0);
+    expect(r.queue.delays[again]).toBe(60);
+    expect(r.queue.keyOf(r.queue.items[again]!)).toBe('hitl-expiry:j1');
     await r.next('expiry');
     expect(await r.record(ran.threadId, 'PARK_RESULT_QUEUED')).toMatchObject([{ toolCallId: 'j1', status: 'timed_out' }]);
   });
@@ -906,6 +909,97 @@ describe('review fixes, round 2', () => {
     await working;
     expect(read.filter((k) => k.startsWith('agent:interrupt:'))).toEqual([]);
     expect(r.notices(ran.threadId, 'STEP_INTERRUPTED')).toEqual([]);
+  });
+});
+
+describe('review fixes, round 3', () => {
+  it('a wake keeps the retry budget of a run waiting out a retry', async () => {
+    const r = await setup([{}]);
+    const ran = await r.chat.run({ prompt: 'go' });
+    const key = attemptsKey(counterScope(ran.threadId, ran.runId));
+    await r.kv.set(key, '1');
+    await r.chat.steer({ threadId: ran.threadId, prompt: 'x' });
+    await r.next('wake');
+    expect(await r.kv.get(key)).toBe('1');
+  });
+
+  it('an interrupt that comes while a tool runs lets it finish; the message is taken after', async () => {
+    const toolGate = gate();
+    let started!: () => void;
+    const toolStarted = new Promise<void>((res) => (started = res));
+    let runs = 0;
+    const slow = tool({
+      inputSchema: z.object({}),
+      execute: async () => {
+        runs++;
+        started();
+        await toolGate.p;
+        return { done: true };
+      },
+    });
+    const r = await setup([
+      { chunks: [call('c1', 'slow'), finish('tool-calls')] },
+      { chunks: [say('ok'), finish('stop')] },
+    ], {}, { slow });
+    const ran = await r.chat.run({ prompt: 'go' });
+    const working = r.next('dispatch');
+    await toolStarted;
+    await r.chat.steer({ threadId: ran.threadId, prompt: 'stop, do this', mode: 'interrupt' });
+    await sleep(50); // several control polls
+    toolGate.open();
+    await working;
+    await r.drain();
+
+    expect(runs).toBe(1);
+    expect(r.notices(ran.threadId, 'STEP_INTERRUPTED')).toEqual([]);
+    expect(lines(r.prompts[1]!)).toEqual(['user: go', 'call: c1', 'tool: c1', 'user: stop, do this']);
+    expect(await r.state(ran.threadId)).toBe('COMPLETED');
+    expect(await r.kv.get(`agent:interrupt:${ran.threadId}`)).toBeNull();
+  });
+
+  it('a marker on an expired park is not acted on: the park times out', async () => {
+    const r = await setup([
+      { chunks: [call('j1', 'render', { jobId: '1', ttlMs: 300 }), finish('tool-calls')] },
+      { chunks: [say('ok'), finish('stop')] },
+    ]);
+    const ran = await r.chat.run({ prompt: 'render' });
+    await r.next('dispatch');
+    await r.kv.set('agent:hitl:j1', STEER_DETACH_MARKER);
+    await sleep(350);
+    await r.chat.steer({ threadId: ran.threadId, prompt: 'meanwhile' });
+    await r.drain();
+    expect(await r.record(ran.threadId, 'PARK_DETACHED')).toHaveLength(0);
+    const tool = r.rows(ran.threadId).find((m) => m.role === 'tool')!;
+    expect((tool.content as any)[0].result).toEqual({ responded: false, cancelled: true, reason: 'timeout' });
+    expect(await r.state(ran.threadId)).toBe('COMPLETED');
+  });
+
+  it('a resend of a message that was unqueued is a new message', async () => {
+    const r = await setup([{}]);
+    const ran = await r.chat.run({ prompt: 'go' });
+    const first = await r.chat.steer({ threadId: ran.threadId, prompt: 'x', clientMessageId: 'c-1' });
+    await r.chat.cancelSteer({ threadId: ran.threadId, messageId: first.messageId! });
+    const again = await r.chat.steer({ threadId: ran.threadId, prompt: 'x', clientMessageId: 'c-1' });
+    expect(again.accepted).toBe(true);
+    expect(again.messageId).not.toBe(first.messageId);
+    expect(await r.record(ran.threadId, 'MESSAGE_QUEUED')).toHaveLength(2);
+    // Its own resend is still a no-op.
+    const third = await r.chat.steer({ threadId: ran.threadId, prompt: 'x', clientMessageId: 'c-1' });
+    expect(third.messageId).toBe(again.messageId);
+  });
+
+  it('an interrupt never skips a park that is not the main agent\'s own', () => {
+    const park = (over: Partial<PendingHitl>): PendingHitl => ({
+      toolCallId: 'p', toolName: 't', agentId: null, arguments: {}, frames: [], requestedAt: 0,
+      reason: 'approval', ...over,
+    });
+    const msg = {
+      kind: 'message', id: 'i', seq: 1, runId: 'r', mode: 'interrupt', content: 'x', clientMessageId: '', toolCallId: '',
+      toolName: '', status: '', approved: false, payload: null, agentName: '',
+    } as InboxItem;
+    expect(steerDecision([park({})], ['open'], [msg]).act).toBe(true);
+    expect(steerDecision([park({ agentId: 'sub' })], ['open'], [msg]).act).toBe(false);
+    expect(steerDecision([park({ frames: [{ toolCallId: 'f', agentId: null } as any] })], ['open'], [msg]).act).toBe(false);
   });
 });
 

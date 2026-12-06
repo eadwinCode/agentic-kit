@@ -1493,7 +1493,8 @@ async function runFromInbox(deps: RuntimePorts, agent: RegisteredAgent, input: E
  *  for it like for any park. Its result is a timeout, queued in the inbox
  *  for the run to take; the call is not resumed. Best-effort: an error is
  *  logged, and the job goes on as usual. */
-async function expireDetachedParks(deps: RuntimePorts, threadId: string): Promise<void> {
+async function expireDetachedParks(deps: RuntimePorts, agent: RegisteredAgent, input: ExecuteInput): Promise<void> {
+  const { threadId } = input;
   const log = deps.log ?? console;
   let parks: PendingHitl[];
   try {
@@ -1516,7 +1517,15 @@ async function expireDetachedParks(deps: RuntimePorts, threadId: string): Promis
         // The key is given back so a later answer or expiry can land the
         // result. A crash between the two writes can still lose it.
         await deps.kv.del(hitlDetachedKey(p.toolCallId)).catch(() => {});
-        throw err;
+        log.error('detached park not timed out; trying again in a minute', {
+          threadId, toolCallId: p.toolCallId, err: String(err),
+        });
+        // Nothing else comes for it: the expiry is queued again.
+        await enqueueJob(deps, jobOf(agent, input, 'expiry'), {
+          delaySeconds: 60, key: expiryJobKey(p.toolCallId), priority: PRIORITY_LOW,
+        }).catch((e) => {
+          if (!(e instanceof DuplicateJobError)) throw e;
+        });
       }
     } catch (err) {
       log.error('detached park not timed out', { threadId, toolCallId: p.toolCallId, err: String(err) });
@@ -1537,7 +1546,8 @@ async function steerParked(
 ): Promise<PendingHitl[]> {
   let redone = false;
   for (const p of open) {
-    if (p.landed) continue;
+    // Only a park still open: an expired one settles as a timeout.
+    if ((await verdictReady(deps, p)) !== 'open') continue;
     const marker = steerMarker(await deps.kv.get(hitlKey(p.toolCallId)));
     if (!marker) continue;
     if (marker === 'detach') await detachPark(deps, threadId, p, runId);
@@ -1576,8 +1586,8 @@ async function wakeCanAct(deps: RuntimePorts, threadId: string): Promise<boolean
   if (open.length === 0) return true;
   const readiness = await Promise.all(open.map((p) => verdictReady(deps, p)));
   if (readiness.every((r) => r !== 'open')) return true;
-  for (const p of open) {
-    if (!p.landed && steerMarker(await deps.kv.get(hitlKey(p.toolCallId)))) return true;
+  for (let i = 0; i < open.length; i++) {
+    if (readiness[i] === 'open' && steerMarker(await deps.kv.get(hitlKey(open[i]!.toolCallId)))) return true;
   }
   return steerDecision(open, readiness, await loadInbox(deps, threadId)).act;
 }
@@ -1639,7 +1649,7 @@ export async function executeWithPolicy(
 ): Promise<void> {
   const maxAttempts = policy?.maxAttempts ?? deps.config.runMaxAttempts;
   const scope = counterScope(input.threadId, input.runId);
-  if (input.kind === 'expiry') await expireDetachedParks(deps, input.threadId);
+  if (input.kind === 'expiry') await expireDetachedParks(deps, agent, input);
   try {
     const outcome = await exec(deps, agent, input);
 
@@ -1647,7 +1657,11 @@ export async function executeWithPolicy(
     // lock-conflict no-op must never clear it while the owning worker runs (§2.8)
     if (outcome === 'executed') {
       // Both counters are cleared even if one fails, as in Go (errors.Join).
-      const cleared = await Promise.allSettled([deps.kv.del(attemptsKey(scope)), deps.kv.del(redriveKey(scope))]);
+      // A wake leaves them: it only looks at a parked run, and a run that
+      // waits out a retry must keep the attempts it has spent.
+      const cleared: PromiseSettledResult<void>[] = input.kind === 'wake'
+        ? []
+        : await Promise.allSettled([deps.kv.del(attemptsKey(scope)), deps.kv.del(redriveKey(scope))]);
       // The lock is free now: pick up any answer that landed while this
       // segment held it, even if the counters were not cleared.
       await lookAfterLock(deps, agent, input);

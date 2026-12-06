@@ -95,6 +95,9 @@ type StepCall struct {
 	// CacheSystemPrompt moves the system prompt into Messages as a stamped
 	// message so it can carry a cache breakpoint (§2.6).
 	CacheSystemPrompt bool
+	// ToolsStarted is called once the model is done talking and the step's
+	// tools are about to run. Nil means nobody needs to know.
+	ToolsStarted func()
 }
 
 // ExecuteStep runs ONE round-trip. goai only runs a step's tools inside its
@@ -126,6 +129,11 @@ func ExecuteStep(ctx context.Context, agent *RegisteredAgent, call StepCall) (*S
 	for _, t := range call.Tools {
 		tools = append(tools, t.Tool)
 	}
+	toolsStarted := func() {}
+	if call.ToolsStarted != nil {
+		var once sync.Once
+		toolsStarted = func() { once.Do(call.ToolsStarted) }
+	}
 	opts = append(opts,
 		goai.WithMessages(messages...),
 		goai.WithTools(tools...),
@@ -148,7 +156,13 @@ func ExecuteStep(ctx context.Context, agent *RegisteredAgent, call StepCall) (*S
 		// before executing tools; the stream ending releases the gate too.
 		drained := make(chan struct{})
 		var once sync.Once
-		release := func() { once.Do(func() { close(drained) }) }
+		// The model is done talking at that point too.
+		release := func() {
+			once.Do(func() {
+				toolsStarted()
+				close(drained)
+			})
+		}
 		gated := make([]goai.Tool, 0, len(tools))
 		for _, t := range tools {
 			gated = append(gated, gateTool(t, drained))
@@ -224,6 +238,21 @@ func ExecuteStep(ctx context.Context, agent *RegisteredAgent, call StepCall) (*S
 		// Safe now: the finish chunk arrived, so goai has stopped writing.
 		result = stream.Result()
 	} else {
+		// goai runs the step's tools inside the same call: the first tool
+		// to start marks the end of the model's part.
+		if call.ToolsStarted != nil {
+			marked := make([]goai.Tool, 0, len(tools))
+			for _, t := range tools {
+				if inner := t.Execute; inner != nil {
+					t.Execute = func(ctx context.Context, input json.RawMessage) (string, error) {
+						toolsStarted()
+						return inner(ctx, input)
+					}
+				}
+				marked = append(marked, t)
+			}
+			opts = append(opts, goai.WithTools(marked...))
+		}
 		var err error
 		result, err = goai.GenerateText(ctx, call.Model, opts...)
 		if err != nil {
@@ -697,10 +726,14 @@ func RunLoop(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 			callCtx, endCall = input.Steering.stepContext(genCtx)
 		}
 		stepCtx, limit := startStepLimit(callCtx, deps.Config.StepTimeout, input.Tools)
+		var toolsStarted func()
+		if input.Steering != nil {
+			toolsStarted = input.Steering.toolsStarted
+		}
 		step, err := ExecuteStep(stepCtx, agent, StepCall{
 			Kind: input.Kind, Model: input.Model, Messages: prompt, Tools: withStepLimit(input.Tools, limit),
 			ProviderOptions: input.ProviderOptions, OnChunk: onChunk,
-			System: system, CacheSystemPrompt: input.CacheSystemPrompt,
+			System: system, CacheSystemPrompt: input.CacheSystemPrompt, ToolsStarted: toolsStarted,
 		})
 		expired, ranPast := limit.stop()
 		endCall()

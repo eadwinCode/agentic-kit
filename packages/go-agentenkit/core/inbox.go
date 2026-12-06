@@ -76,14 +76,16 @@ type parkResultQueuedPayload struct {
 var inboxTypes = []string{"MESSAGE_QUEUED", "PARK_RESULT_QUEUED", "MESSAGE_STEERED", "MESSAGE_UNQUEUED", "PARK_RESULT_DELIVERED"}
 
 // loadInbox reads every item ever queued on the thread, in seq order, and
-// which of them are done. One read of the thread record.
-func loadInbox(ctx context.Context, deps ports.RuntimePorts, threadID string) ([]InboxItem, map[string]bool, error) {
+// which of them are done: done maps an item's id to the record entry that
+// closed it (MESSAGE_STEERED, MESSAGE_UNQUEUED or PARK_RESULT_DELIVERED).
+// One read of the thread record.
+func loadInbox(ctx context.Context, deps ports.RuntimePorts, threadID string) ([]InboxItem, map[string]string, error) {
 	events, err := deps.Storage.Events.List(ctx, threadID, ports.ThreadEventFilter{Types: inboxTypes})
 	if err != nil {
 		return nil, nil, err
 	}
 	var all []InboxItem
-	doneMessages, doneParks := map[string]bool{}, map[string]bool{}
+	doneMessages, doneParks := map[string]string{}, map[string]string{}
 	for _, e := range events {
 		switch e.Type {
 		case "MESSAGE_QUEUED":
@@ -116,21 +118,25 @@ func loadInbox(ctx context.Context, deps ports.RuntimePorts, threadID string) ([
 				MessageID string `json:"messageId"`
 			}
 			if e.PayloadInto(&p) == nil && p.MessageID != "" {
-				doneMessages[p.MessageID] = true
+				doneMessages[p.MessageID] = e.Type
 			}
 		case "PARK_RESULT_DELIVERED":
 			var p struct {
 				ToolCallID string `json:"toolCallId"`
 			}
 			if e.PayloadInto(&p) == nil && p.ToolCallID != "" {
-				doneParks[p.ToolCallID] = true
+				doneParks[p.ToolCallID] = e.Type
 			}
 		}
 	}
-	done := map[string]bool{}
+	done := map[string]string{}
 	for _, it := range all {
-		if (it.Kind == inboxMessage && doneMessages[it.ID]) || (it.Kind == inboxParkResult && doneParks[it.ID]) {
-			done[it.ID] = true
+		closed := doneParks[it.ID]
+		if it.Kind == inboxMessage {
+			closed = doneMessages[it.ID]
+		}
+		if closed != "" {
+			done[it.ID] = closed
 		}
 	}
 	return all, done, nil
@@ -144,7 +150,7 @@ func LoadInbox(ctx context.Context, deps ports.RuntimePorts, threadID string) ([
 	}
 	var pending []InboxItem
 	for _, it := range all {
-		if !done[it.ID] {
+		if done[it.ID] == "" {
 			pending = append(pending, it)
 		}
 	}
@@ -415,9 +421,12 @@ func poke(ctx context.Context, deps ports.RuntimePorts, threadID, runID string, 
 		job.TokenBudget, job.CostBudgetMicros = ticket.TokenBudget, ticket.CostBudgetMicros
 		job.ProviderOptions, job.State, job.MaxSteps = ticket.ProviderOptions, ticket.State, ticket.MaxSteps
 	default:
-		rec, err := deps.Admin.Runs().Get(ctx, runID)
-		if err != nil {
-			return err
+		// With no run id there is no record to read.
+		var rec *ports.RunRecord
+		if runID != "" {
+			if rec, err = deps.Admin.Runs().Get(ctx, runID); err != nil {
+				return err
+			}
 		}
 		if rec != nil {
 			job.Model, job.CostBudgetMicros, job.MaxSteps = rec.Model, rec.CostBudgetMicros, rec.MaxSteps

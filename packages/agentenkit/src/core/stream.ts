@@ -8,9 +8,10 @@
  *
  *  Draining fully first also means `onChunk` fires for every part that did
  *  arrive before the failure. */
-export async function drainOrThrow(stream: AsyncIterable<unknown>): Promise<void> {
+export async function drainOrThrow(stream: AsyncIterable<unknown>, onPart?: (part: unknown) => void): Promise<void> {
   let streamError: unknown;
   for await (const part of stream) {
+    onPart?.(part);
     const p = part as { type?: string; error?: unknown; reason?: string } | null;
     if (streamError !== undefined) continue;
     if (p?.type === 'error') streamError = p.error;

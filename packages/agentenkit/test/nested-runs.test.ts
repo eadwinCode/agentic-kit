@@ -106,6 +106,45 @@ async function delegatingRuntime(config: Partial<AgentConfig> = {}) {
 const streams = (storage: MemoryStorage, threadId: string) =>
   storage.messages.store.get(threadId)!.map((m) => `${m.agentId ?? 'main'}/${m.role}`);
 
+describe('an interrupt while a subagent is parked', () => {
+  it('leaves the park alone; the message is taken after the answer', async () => {
+    const r = await delegatingRuntime();
+    const drain = async () => {
+      for (let n = 0; n < 20; n++) {
+        const i = r.queue.items.findIndex((j) => j.kind !== 'expiry');
+        if (i < 0) return;
+        const [job] = r.queue.items.splice(i, 1);
+        r.queue.delays.splice(i, 1);
+        await r.runtime.worker.handleJob(job!);
+      }
+    };
+    const ran = await r.chat.run({ prompt: 'send the mail' });
+    await drain();
+    expect((await r.storage.threads.get(ran.threadId))!.state).toBe('WAITING_FOR_INPUT');
+    const rows = r.storage.messages.store.get(ran.threadId)!.length;
+
+    const s = await r.chat.steer({ threadId: ran.threadId, prompt: 'forget it', mode: 'interrupt' });
+    expect(s.accepted).toBe(true);
+    await drain();
+    // Still parked, nothing closed.
+    expect((await r.storage.threads.get(ran.threadId))!.state).toBe('WAITING_FOR_INPUT');
+    expect(r.storage.messages.store.get(ran.threadId)!.length).toBe(rows);
+    expect(await r.storage.events.list(ran.threadId, { types: ['INPUT_EXPIRED'] })).toHaveLength(0);
+
+    await r.runtime.hitl.respond({ threadId: ran.threadId, toolCallId: 'child_call_1', approved: true });
+    await drain();
+    expect(r.sent).toEqual([{ to: 'a@b.c' }]);
+    expect((await r.storage.threads.get(ran.threadId))!.state).toBe('COMPLETED');
+    expect(await r.storage.events.list(ran.threadId, { types: ['MESSAGE_STEERED'] })).toHaveLength(1);
+    // One spawnSubagent result, not two.
+    const spawnResults = r.storage.messages.store.get(ran.threadId)!
+      .filter((m) => m.role === 'tool')
+      .flatMap((m) => m.content as any[])
+      .filter((p) => p.toolName === 'spawnSubagent');
+    expect(spawnResults).toHaveLength(1);
+  });
+});
+
 describe('a nested run parks (§2.7)', () => {
   it('suspends the whole thread and records the chain waiting on the answer', async () => {
     const r = await delegatingRuntime();

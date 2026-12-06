@@ -14,10 +14,13 @@ A steer message has a mode.
   is running. The run reads it after that step's tool results and before the
   next model call. If the model had already given its final answer, the run
   does not end: it calls the model again to answer the new message.
-- **`interrupt`**. The step that is running is cut. Nothing of it is saved:
-  not its text, not its thinking, not its tool calls. The run sends
-  `STEP_INTERRUPTED`, reads the message, and calls the model again. A cut step
-  does not count against `maxSteps`.
+- **`interrupt`**. While the model is still talking, its call is cut.
+  Nothing of that step is saved: not its text, not its thinking, not its tool
+  calls. The run sends `STEP_INTERRUPTED`, reads the message, and calls the
+  model again. A cut step does not count against `maxSteps`. Once the step's
+  tools have started, nothing is cut: the tools finish, the step is saved,
+  and the message is read at the step boundary, as in `queue` mode. So a cut
+  never stops a tool part way, and never runs a tool twice.
 
 Where the run is when the message lands:
 
@@ -28,6 +31,7 @@ Where the run is when the message lands:
 | `WAITING_FOR_INPUT` on a park that can step aside | The park steps aside and the run goes on with the message. See [Detached parks](#detached-parks). |
 | `WAITING_FOR_INPUT` on an approval, `queue` mode | The run keeps waiting. Once the approval is answered, the message is read after the tool's result. |
 | `WAITING_FOR_INPUT` on an approval, `interrupt` mode | The approval is closed as denied. The model sees `{"denied":true,"reason":"the user sent a new message"}`. A park that is not an approval is closed as `{"cancelled":true,...}`. `INPUT_EXPIRED` is sent with `reason: "steered"`. A late answer gets `No matching pending input request`. |
+| `WAITING_FOR_INPUT` on a subagent's park, either mode | The run keeps waiting. An interrupt never closes a subagent's park. Once it is answered, the message is read after the result. |
 | ended just as the message landed | The platform starts a new run from the waiting messages. It has a new run id. |
 
 When a run is stopped, every message still waiting is taken back with
@@ -308,11 +312,10 @@ the run is idle or parked, the platform queues a small `wake` job so it looks.
 - **An interrupted step is dropped whole.** Its text, thinking and tool calls
   are not saved. The tokens it used are still recorded, with outcome
   `aborted`.
-- **A tool that already started outside work is told only through its
-  context.** When a step is cut, a tool still running sees its context
-  cancelled. If it already sent an email or called an API, that is done; the
-  platform cannot undo it. Make such tools check their context, or mark them
-  for approval.
+- **An interrupt only cuts the model.** Once a step's tools are running, an
+  interrupt waits for them like a queued message does. A long tool (a
+  subagent, a build) is not stopped by a new message; stop the run if you
+  need that.
 - **Only the main agent reads messages.** A subagent's loop never takes a
   steer message. A message sent while a subagent works is read at the main
   agent's next step boundary.

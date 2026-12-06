@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/eadwinCode/agentic-kit/packages/go-agentenkit/ports"
@@ -197,9 +198,11 @@ func queueParkResult(ctx context.Context, deps ports.RuntimePorts, threadID stri
 
 // expireDetachedParks times out every detached park of the thread that is
 // past its deadline: its result is queued as timed out, and the job is never
-// resumed. Run by a park's expiry job, before anything else. Best-effort:
-// errors are logged, never returned.
-func expireDetachedParks(ctx context.Context, deps ports.RuntimePorts, threadID string) {
+// resumed. Run by a park's expiry job (input), before anything else.
+// Best-effort: errors are logged, never returned. A timeout that could not
+// be queued is tried again by a new expiry job.
+func expireDetachedParks(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgent, input ExecuteInput) {
+	threadID := input.ThreadID
 	log := Logger(deps).With("thread", threadID)
 	parks, err := LoadDetachedParks(ctx, deps, threadID)
 	if err != nil {
@@ -221,7 +224,12 @@ func expireDetachedParks(ctx context.Context, deps ports.RuntimePorts, threadID 
 			continue
 		}
 		if err := queueParkResult(ctx, deps, threadID, p, parkTimedOut, false, nil); err != nil {
-			log.Warn("detached park's timeout not queued", "toolCall", p.ToolCallID, "err", err)
+			log.Warn("detached park's timeout not queued; trying again in a minute", "toolCall", p.ToolCallID, "err", err)
+			if err := EnqueueJob(ctx, deps, input.job(agent.Name, ports.JobExpiry), &ports.EnqueueOptions{
+				Delay: time.Minute, Key: expiryJobKey(p.ToolCallID), Priority: ports.PriorityLow,
+			}); err != nil && !errors.Is(err, ports.ErrDuplicateJob) {
+				log.Warn("detached park's expiry not queued again", "toolCall", p.ToolCallID, "err", err)
+			}
 		}
 	}
 }

@@ -2,7 +2,7 @@ import type { RuntimePorts } from '../ports/runtime.js';
 import type { AgentEvent } from './types.js';
 import type { AgentRunState } from './state.js';
 import type { ToolRun } from './builtin/run.js';
-import { canDetach, hitlDoneKey, runApprovedTool, type PendingHitl } from './hitl.js';
+import { canDetach, hitlDoneKey, mainAgentPark, runApprovedTool, type PendingHitl } from './hitl.js';
 import { currentRunId, inboxClaimKey, inboxKey, THREAD_KEY_TTL_SECONDS } from './keys.js';
 import { publish } from './publish.js';
 import { parkStatus } from './messages.js';
@@ -42,17 +42,20 @@ const INBOX_TYPES = [
   'MESSAGE_QUEUED', 'PARK_RESULT_QUEUED', 'MESSAGE_STEERED', 'MESSAGE_UNQUEUED', 'PARK_RESULT_DELIVERED',
 ];
 
-/** Every message ever queued on the thread, and the items still pending,
- *  each in seq order. One read of the thread record. */
+/** Every message ever queued on the thread, the items still pending (each
+ *  in seq order), and the ids of the messages that were unqueued. One read
+ *  of the thread record. */
 export async function readInbox(
   deps: RuntimePorts,
   threadId: string,
-): Promise<{ queued: InboxItem[]; pending: InboxItem[] }> {
+): Promise<{ queued: InboxItem[]; pending: InboxItem[]; unqueued: Set<string> }> {
   const events = await deps.storage.events.list(threadId, { types: INBOX_TYPES });
   const done = new Set<string>();
+  const unqueued = new Set<string>();
   for (const e of events) {
     const p = (e.payload ?? {}) as { messageId?: string; toolCallId?: string };
     if ((e.type === 'MESSAGE_STEERED' || e.type === 'MESSAGE_UNQUEUED') && p.messageId) done.add(`m:${p.messageId}`);
+    if (e.type === 'MESSAGE_UNQUEUED' && p.messageId) unqueued.add(p.messageId);
     if (e.type === 'PARK_RESULT_DELIVERED' && p.toolCallId) done.add(`p:${p.toolCallId}`);
   }
   const queued: InboxItem[] = [];
@@ -63,7 +66,7 @@ export async function readInbox(
     if (item.kind === 'message') queued.push(item);
     if (!done.has(`${item.kind === 'message' ? 'm' : 'p'}:${item.id}`)) pending.push(item);
   }
-  return { queued, pending };
+  return { queued, pending, unqueued };
 }
 
 /** The items still pending in the thread's inbox, in seq order. */
@@ -266,8 +269,8 @@ export async function unqueueMessage(
  *
  *  With no steer message waiting, nothing (`act` false: the usual rules
  *  apply). Otherwise each park still open (not answered, not expired) is
- *  detached when it can be; else skipped when a message asks to interrupt;
- *  else the run keeps waiting (`act` false), because a queued message waits
+ *  detached when it can be; else skipped when a message asks to interrupt
+ *  and the park is the main agent's own; else the run keeps waiting (`act` false), because a queued message waits
  *  for a park that cannot detach. `act` is true only when at least one park
  *  is detached or skipped. */
 export function steerDecision(
@@ -285,7 +288,7 @@ export function steerDecision(
     if (readiness[i] !== 'open') continue;
     const p = open[i]!;
     if (canDetach(p)) detach.push(p);
-    else if (interrupt) skip.push(p);
+    else if (interrupt && mainAgentPark(p)) skip.push(p);
     else return none;
   }
   return { act: detach.length + skip.length > 0, detach, skip };

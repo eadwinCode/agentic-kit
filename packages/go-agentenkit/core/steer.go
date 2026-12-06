@@ -66,11 +66,12 @@ func Steer(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgent,
 		if it.Kind != inboxMessage {
 			continue
 		}
-		// A resend of a message already sent, taken or not, is a no-op.
-		if input.ClientMessageID != "" && it.ClientMessageID == input.ClientMessageID {
+		// A resend of a message already sent, waiting or taken, is a no-op.
+		// One that was taken back (cancelled, stopped, failed) is sent anew.
+		if input.ClientMessageID != "" && it.ClientMessageID == input.ClientMessageID && done[it.ID] != "MESSAGE_UNQUEUED" {
 			return ports.SteerResult{Accepted: true, ThreadID: threadID, RunID: runID, MessageID: it.ID, Mode: it.Mode}, nil
 		}
-		if !done[it.ID] {
+		if done[it.ID] == "" {
 			waiting++
 		}
 	}
@@ -192,8 +193,8 @@ func billingPublisher(deps ports.RuntimePorts, threadID string) func(ctx context
 
 // Steering is one segment's interrupt state, for the main loop only. The
 // segment's poll calls interrupt when it sees the interrupt key. A model
-// call in flight is cut at once; with none in flight, the loop takes the
-// inbox before its next call.
+// call that is still talking is cut at once; once its tools run, or with no
+// call in flight, the loop takes the inbox at the next step boundary.
 type Steering struct {
 	mu         sync.Mutex
 	cancelStep context.CancelFunc
@@ -234,6 +235,15 @@ func (s *Steering) stepContext(parent context.Context) (context.Context, func())
 	}
 }
 
+// toolsStarted disarms the cut: the model is done talking and the step's
+// tools run now. An interrupt from here waits for the step boundary, so a
+// cut never drops tool work or runs a tool twice.
+func (s *Steering) toolsStarted() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cancelStep = nil
+}
+
 // wasCut reports whether an interrupt cut the last call.
 func (s *Steering) wasCut() bool {
 	s.mu.Lock()
@@ -264,9 +274,9 @@ func (s *Steering) markTaken(nonce string) {
 
 // steerDecision says whether waiting messages let a parked run go on (§8):
 // each open park that can detach is detached; in interrupt mode each other
-// open park is skipped (closed). A queue-mode message waits for a park that
-// cannot detach, so then nothing happens. readiness is verdictReady's
-// answer for each park in open.
+// main-agent park is skipped (closed). A queue-mode message waits for a park
+// that cannot detach, and any message waits for a subagent's park, so then
+// nothing happens. readiness is verdictReady's answer for each park in open.
 func steerDecision(open []PendingHitl, readiness []string, inbox []InboxItem) (act bool, detach, skip []PendingHitl) {
 	messages, interrupt := 0, false
 	for _, it := range inbox {
@@ -285,9 +295,11 @@ func steerDecision(open []PendingHitl, readiness []string, inbox []InboxItem) (a
 		switch {
 		case canDetach(p):
 			detach = append(detach, p)
-		case interrupt:
+		case interrupt && mainAgentPark(p):
 			skip = append(skip, p)
 		default:
+			// A queue-mode message waits for this park; any message waits
+			// for a subagent's park, which an interrupt never closes.
 			return false, nil, nil
 		}
 	}
@@ -295,6 +307,12 @@ func steerDecision(open []PendingHitl, readiness []string, inbox []InboxItem) (a
 		return false, nil, nil
 	}
 	return true, detach, skip
+}
+
+// mainAgentPark reports whether the main agent raised the park itself, not
+// a subagent under it. Only such a park can be detached or skipped.
+func mainAgentPark(p PendingHitl) bool {
+	return p.AgentID == "" && len(p.Frames) == 0 && p.Nested == nil && !p.Landed
 }
 
 // readinessOf is verdictReady for each park.

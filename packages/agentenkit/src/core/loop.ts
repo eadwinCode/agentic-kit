@@ -78,6 +78,8 @@ export async function executeStep(
     /** Every SDK stream part, raw, and the platform chunk it maps to (null
      *  when it has none). */
     onChunk?: (chunk: unknown, platform: unknown | null) => Promise<void>;
+    /** Called when the model's stream for the step has finished. */
+    onModelDone?: () => void;
     /** Overrides the user's spec args — a nested run brings its own persona
      *  and must not inherit the parent's (§2.7). */
     system?: string;
@@ -153,7 +155,9 @@ export async function executeStep(
     // streamText is lazy: drain the full stream so onChunk fires per part, and
     // let a provider failure throw here rather than hanging on promises that
     // never settle (see drainOrThrow).
-    await drainOrThrow(result.stream);
+    await drainOrThrow(result.stream, (part) => {
+      if ((part as { type?: string } | null)?.type === 'finish-step') call.onModelDone?.();
+    });
 
     const [text, step, responseMessages] = await Promise.all([
       result.text,
@@ -203,6 +207,19 @@ function capValue(value: unknown, limit: number): unknown {
   if (typeof value === 'string') return cap(value, limit);
   const json = JSON.stringify(value) ?? 'null';
   return json.length <= limit ? value : `${json.slice(0, limit)}…`;
+}
+
+/** Call `started` as each tool of the step begins (see
+ *  Steering.toolsStarted). The tools are otherwise as given. */
+function withToolsStarted(tools: Record<string, any>, started: () => void): Record<string, any> {
+  const out: Record<string, any> = {};
+  for (const [name, t] of Object.entries(tools)) {
+    const execute = (t as any)?.execute;
+    out[name] = typeof execute === 'function'
+      ? { ...t, execute: (args: unknown, opts: unknown) => { started(); return execute(args, opts); } }
+      : t;
+  }
+  return out;
 }
 
 export { RunLedger, seedRunLedger } from './usage.js';
@@ -312,6 +329,13 @@ export class Steering {
     return () => {
       this.cancelStep = null;
     };
+  }
+
+  /** The step's model output is done and its tools start: the call is not
+   *  cut any more. An interrupt from now on waits for the next boundary, so
+   *  a cut never drops tool work and never runs a tool twice. */
+  toolsStarted(): void {
+    this.cancelStep = null;
   }
 
   /** Whether an interrupt cut the last call. */
@@ -554,7 +578,10 @@ export async function runLoop(
         kind: input.kind,
         model: input.model,
         messages: prompt,
-        tools: withStepLimit(input.tools, limit),
+        tools: input.steering
+          ? withToolsStarted(withStepLimit(input.tools, limit), () => input.steering!.toolsStarted())
+          : withStepLimit(input.tools, limit),
+        ...(input.steering ? { onModelDone: () => input.steering!.toolsStarted() } : {}),
         providerOptions: input.providerOptions,
         abortSignal: stepAbort.signal,
         onChunk:

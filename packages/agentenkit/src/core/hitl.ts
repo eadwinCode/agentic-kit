@@ -418,8 +418,14 @@ export interface PendingHitl {
  *  asked for it, it is not an approval, the main agent raised it, and its
  *  call has no result yet. */
 export function canDetach(p: PendingHitl): boolean {
-  return !!p.detachable && !isApprovalPark(p) && p.agentId === null && p.frames.length === 0
-    && !p.nested && !p.landed;
+  return !!p.detachable && !isApprovalPark(p) && mainAgentPark(p);
+}
+
+/** A park the main agent raised itself: not a subagent's, nothing waiting
+ *  on it above, not landed. Only such a park may be detached or skipped, so
+ *  neither ever writes a spawnSubagent result. */
+export function mainAgentPark(p: PendingHitl): boolean {
+  return p.agentId === null && p.frames.length === 0 && !p.nested && !p.landed;
 }
 
 /** When a park stops being answerable, epoch ms. */

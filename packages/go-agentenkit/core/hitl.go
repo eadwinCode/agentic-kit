@@ -435,7 +435,7 @@ func (p PendingHitl) IsApproval() bool { return p.Reason == "" || p.Reason == Re
 // sends a message: the tool asked for it, it is not an approval, the main
 // agent raised it, and its own call has no result yet.
 func canDetach(p PendingHitl) bool {
-	return p.Detachable && !p.IsApproval() && p.AgentID == "" && len(p.Frames) == 0 && p.Nested == nil && !p.Landed
+	return p.Detachable && !p.IsApproval() && mainAgentPark(p)
 }
 
 func fromInputRequired(e ports.AgentEvent) (PendingHitl, error) {
