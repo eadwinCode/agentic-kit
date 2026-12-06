@@ -2,16 +2,17 @@
 
 ## Compaction
 
-Before every run segment the platform checks whether the history still fits, and
-summarizes the older part if it does not. History always fits the model's
-budget; you never have to prune by hand.
+Before every run segment, and again between the steps of a run, the platform
+checks whether the history still fits, and summarizes the older part if it
+does not. History always fits the model's budget; you never have to prune by
+hand.
 
 ```
 budget = min(model contextWindow, contextCeilingTokens) - contextOutputReserveTokens
 
 prompt = the latest summary + the messages after the last one it covers
 if estimate(prompt) > budget × compactionTrigger:
-    keep the last  budget × contextTailShare  verbatim, starting at a user turn
+    keep the last  budget × contextTailShare  verbatim, starting at a step boundary
     summarize everything before it (the last summary included) into one new
     system message that records the last message it covers
 ```
@@ -20,10 +21,34 @@ The summary records which message it covers up to, and from then on the
 prompt carries the summary and only what came after. So a thread compacts
 once each time it grows past the trigger, never on every run after, and the
 summary call only ever reads the last summary plus the turns since. The kept
-tail always starts at a user turn, so it can never open on a tool result whose
-call went into the summary. A single turn larger than the whole window is sent
-as it is, with a warning logged: the estimate is rough, and the provider
-decides.
+tail always starts at a step boundary: a user turn, or an assistant turn with
+every result of the step before it behind it. So it can never open on a tool
+result whose call went into the summary. A single turn larger than the whole
+window is sent as it is, with a warning logged: the estimate is rough, and the
+provider decides.
+
+### Between the steps of a run
+
+One long run can grow past the window on its own, as tool calls and results
+pile up. So the same check runs before every step after the first, and when
+the prompt is past the line the thread is compacted right there and the run
+goes on with the smaller history. The cut can fall inside the run: the run's
+own user turn and its earlier steps go into the summary, and the latest steps
+stay as they are.
+
+It compacts rarely and in big pieces, down to the tail share, so the cached
+prompt prefix holds for many steps in between. When the latest steps alone are
+past the line, nothing more can be cut: a warning is logged, the call goes as
+it is, and the next try waits until the prompt has grown by another tail's
+worth. A summary call that fails between steps is logged and the run goes on
+without it, since the prompt is past the line but still inside the window.
+The token and cost caps are checked again after the summary call. Nested runs
+do not compact between steps.
+
+When the kept tail opens on an assistant turn, the summary is sent as a user
+turn (starting "Summary of the conversation so far"), because Anthropic and
+Google refuse a message list that opens on the model's own turn. Before a user
+turn it stays a system message.
 
 | Setting | Default | Meaning |
 | :--- | :--- | :--- |
@@ -59,8 +84,9 @@ usage.context; // { usedTokens, budgetTokens, compactAtTokens, messages }
 
 The estimate is rough, so a provider can still refuse a prompt the platform
 thought would fit ("prompt is too long", `context_length_exceeded`, …). The
-run does not fail on it: the thread is compacted at once, keeping only the
-latest user turn verbatim, and the run goes on from the steps it already
+run does not fail on it: the thread is compacted at once, keeping the latest
+user turn and what came after verbatim if that fits the tail share (else only
+the latest step), and the run goes on from the steps it already
 saved. This happens once per segment; a second refusal fails the step like
 any other error. `isContextOverflow(err)` (Go: `core.IsContextOverflow`) is
 the check.
@@ -68,7 +94,9 @@ the check.
 ### Compacting on request
 
 `compactThread` (Go: `CompactThread`) summarizes a thread now, whatever its
-size, for a `/compact` command. Only the latest user turn stays as it is. It
+size, for a `/compact` command. The latest user turn and what came after stay
+as they are when they fit the tail share; otherwise only the latest step does.
+It
 is refused while a run is queued or running, and the summary call is recorded
 without a run.
 

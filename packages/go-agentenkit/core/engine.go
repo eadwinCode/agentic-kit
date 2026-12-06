@@ -1040,16 +1040,27 @@ func Execute(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 		}
 		// runLoop compacts (§2.6) and runs the loop. force compacts whatever
 		// the estimate says; steps is how many steps are left.
-		runLoop := func(force bool, steps int) (*LoopOutcome, error) {
-			history, err := CompactContext(ctx, deps, threadID, input.Model, CompactOptions{RunID: runID, GenCtx: genCtx, Ledger: ledger, Force: force})
+		// compact compacts the stored history (§2.6) and builds the prompt
+		// from it, with its size.
+		compact := func(opts CompactOptions) ([]provider.Message, int, error) {
+			opts.RunID, opts.GenCtx, opts.Ledger = runID, genCtx, ledger
+			history, err := CompactContext(ctx, deps, threadID, input.Model, opts)
 			if err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 			// Prompt caching (§2.6): stamp the stable prefix once; appended step
 			// messages extend the prompt without invalidating the breakpoints.
 			messages := RepairDanglingToolCalls(MessagesFromDTOs(history))
 			if deps.Config.PromptCaching {
 				messages = MarkPromptCaching(messages)
+			}
+			return messages, HistoryTokens(history), nil
+		}
+		_, line, tail := CompactionLine(deps, input.Model)
+		runLoop := func(force bool, steps int) (*LoopOutcome, error) {
+			messages, tokens, err := compact(CompactOptions{Force: force})
+			if err != nil {
+				return nil, err
 			}
 			return RunLoop(ctx, deps, agent, threadID, LoopInput{
 				AgentID: "", RunID: runID, Kind: agent.Kind, Model: model.Instance(),
@@ -1067,6 +1078,14 @@ func Execute(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 					_, _ = Publish(ctx, deps, threadID, "CHUNK", p)
 				},
 				OnChunk: agent.Args.OnChunk, // the user callback sees every raw chunk
+				// The same check between steps, so one long run cannot grow
+				// past the window as its tool results pile up.
+				Compaction: &StepCompaction{
+					Tokens: tokens, Line: line, Tail: tail,
+					Compact: func(context.Context) ([]provider.Message, int, error) {
+						return compact(CompactOptions{Due: true})
+					},
+				},
 			}, ledger)
 		}
 		loop, err = runLoop(false, maxSteps)

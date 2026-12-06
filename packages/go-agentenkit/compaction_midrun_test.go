@@ -1,0 +1,228 @@
+package agentenkit_test
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/zendev-sh/goai/provider"
+
+	agentenkit "github.com/eadwinCode/agentic-kit/packages/go-agentenkit"
+	"github.com/eadwinCode/agentic-kit/packages/go-agentenkit/core"
+	"github.com/eadwinCode/agentic-kit/packages/go-agentenkit/ports"
+)
+
+// A thread also compacts between the steps of one run, not only when a run
+// starts: tool results pile up step by step, and one long run must not grow
+// past the window. The same cases run in the TS package
+// (test/compaction-midrun.test.ts).
+
+// countingSummarizer answers every summary call "summary" and counts them.
+type countingSummarizer struct {
+	mu    sync.Mutex
+	calls int
+	fail  bool // every call fails, as a provider outage would
+}
+
+func (m *countingSummarizer) ModelID() string { return "mock-summarizer" }
+
+func (m *countingSummarizer) DoGenerate(context.Context, provider.GenerateParams) (*provider.GenerateResult, error) {
+	m.mu.Lock()
+	m.calls++
+	fail := m.fail
+	m.mu.Unlock()
+	if fail {
+		return nil, errBoom
+	}
+	return &provider.GenerateResult{Text: "summary", FinishReason: provider.FinishStop,
+		Usage: provider.Usage{InputTokens: 100, OutputTokens: 10}}, nil
+}
+
+func (m *countingSummarizer) DoStream(context.Context, provider.GenerateParams) (*provider.StreamResult, error) {
+	panic("the summarizer is never streamed")
+}
+
+func (m *countingSummarizer) Calls() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.calls
+}
+
+// syncBuffer is a log sink a test can read while the runtime writes to it.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+// midRunRuntime: a 1,800-token budget, compacting past 1,440, keeping a
+// 450-token tail. The agent calls "fetch" toolSteps times, then answers;
+// each fetch returns resultChars characters.
+func midRunRuntime(t *testing.T, toolSteps, resultChars int) (*harness, *agentenkit.AgentHandle, *countingSummarizer, *syncBuffer) {
+	t.Helper()
+	steps := make([]step, 0, toolSteps+1)
+	for i := 1; i <= toolSteps; i++ {
+		steps = append(steps, step{calls: []call{{id: fmt.Sprintf("c%d", i), name: "fetch", args: `{}`}}})
+	}
+	steps = append(steps, step{text: "done"})
+	summarizer := &countingSummarizer{}
+	logs := &syncBuffer{}
+	var h *harness
+	h = makeRuntimeOpts(t, scripted(steps...), func(o *agentenkit.RuntimeOptions) {
+		o.Log = slog.New(slog.NewTextHandler(logs, nil))
+		o.ResolveModel = func(name string) (agentenkit.ResolvedModel, error) {
+			if name == "summarizer" {
+				return agentenkit.ResolvedModel{Instance: func() provider.LanguageModel { return summarizer }, ContextWindow: 128_000}, nil
+			}
+			return agentenkit.ResolvedModel{Instance: func() provider.LanguageModel { return h.model }, ContextWindow: 128_000}, nil
+		}
+	}, func(c *agentenkit.AgentConfig) {
+		c.ContextCeilingTokens = 2_000
+		c.ContextOutputReserveTokens = 200
+		c.CompactionModel = "summarizer"
+		c.PromptCaching = false
+	})
+	n := 0
+	chat := h.rt.CreateStreamTextAgent(agentenkit.StreamTextAgentSpec{
+		Name: "chat", Model: "gpt-4o",
+		Tools: []agentenkit.Tool{tool("fetch", func(context.Context, map[string]any) (string, error) {
+			n++
+			return fmt.Sprintf("result-%d %s", n, strings.Repeat("r", resultChars)), nil
+		})},
+	})
+	return h, chat, summarizer, logs
+}
+
+// promptTokens sizes a prompt the way compaction sizes the stored history.
+func promptTokens(messages []provider.Message) int {
+	rows := make([]ports.MessageDTO, 0, len(messages))
+	for _, m := range messages {
+		rows = append(rows, ports.MessageDTO{Content: core.ContentFromMessage(m)})
+	}
+	return core.HistoryTokens(rows)
+}
+
+func TestCompaction_ALongRunCompactsBetweenItsSteps(t *testing.T) {
+	// Each fetch result is about 300 tokens: eight of them are far past the
+	// line, and the run starts well under it.
+	h, chat, summarizer, _ := midRunRuntime(t, 8, 1_200)
+	ran := h.run(t, chat, agentenkit.RunInput{Prompt: "look it all up"})
+	h.handleNext(t)
+
+	mustEqual(t, h.thread(t, ran.ThreadID).State, ports.StateCompleted, "the run finishes")
+	mustEqual(t, h.model.Calls(), 9, "every step ran")
+
+	// Every call stayed under the line.
+	line := 1_440
+	for i, p := range h.model.Params() {
+		if got := promptTokens(p.Messages); got > line {
+			t.Fatalf("call %d sent %d tokens, past the %d line", i+1, got, line)
+		}
+	}
+
+	// The thread got a summary in the middle of the run, after some of the
+	// run's own steps and before its answer.
+	if summarizer.Calls() == 0 {
+		t.Fatal("no summary call")
+	}
+	msgs, _ := h.storage.Messages().List(h.ctx, ran.ThreadID, agentenkit.MainAgent, agentenkit.StorageContext{})
+	firstSummary, firstCall, answer := -1, -1, -1
+	for i, m := range msgs {
+		switch {
+		case strings.Contains(string(m.Content), core.ContextSummaryType) && firstSummary < 0:
+			firstSummary = i
+		case m.Role == ports.RoleAssistant && strings.Contains(string(m.Content), "tool-call") && firstCall < 0:
+			firstCall = i
+		case m.Role == ports.RoleAssistant && strings.Contains(string(m.Content), "done"):
+			answer = i
+		}
+	}
+	if firstSummary < 0 || firstCall < 0 || answer < 0 || firstSummary < firstCall || firstSummary > answer {
+		t.Fatalf("summary at %d, first call at %d, answer at %d: not in the middle of the run", firstSummary, firstCall, answer)
+	}
+
+	// The first prompt after the cut opens on the summary as a user turn,
+	// then the kept step's assistant turn: a list every provider takes.
+	var after []provider.Message
+	for _, p := range h.model.Params() {
+		if strings.Contains(string(promptJSON(p.Messages)), "Summary of the conversation so far") {
+			after = p.Messages
+			break
+		}
+	}
+	if len(after) < 2 {
+		t.Fatal("no prompt carried the summary")
+	}
+	mustEqual(t, after[0].Role, provider.RoleUser, "the summary goes as a user turn")
+	mustEqual(t, after[1].Role, provider.RoleAssistant, "the kept tail opens on an assistant turn")
+	if strings.Contains(string(promptJSON(after)), "look it all up") {
+		t.Fatal("the run's own user turn went into the summary")
+	}
+
+	// Billed to the run, and announced.
+	compactions := 0
+	for _, r := range h.storage.UsageRows() {
+		if r.Kind == agentenkit.KindCompaction {
+			compactions++
+			mustEqual(t, r.RunID, ran.RunID, "the summary call is billed to the run")
+		}
+	}
+	mustEqual(t, compactions, summarizer.Calls(), "one usage row per summary call")
+	if len(h.events(ran.ThreadID, "CONTEXT_COMPACTED")) == 0 {
+		t.Fatal("no CONTEXT_COMPACTED event")
+	}
+	// Compacted in big pieces, not on every step.
+	if n := len(h.events(ran.ThreadID, "CONTEXT_COMPACTED")); n > 3 {
+		t.Fatalf("%d compactions for 8 steps: compacting too often", n)
+	}
+}
+
+func TestCompaction_AStepLargerThanTheTailDoesNotLoop(t *testing.T) {
+	// One fetch result alone (about 1,600 tokens) is past the line, so no
+	// compaction can get the prompt under it.
+	h, chat, summarizer, logs := midRunRuntime(t, 3, 6_400)
+	ran := h.run(t, chat, agentenkit.RunInput{Prompt: "fetch the big one"})
+	h.handleNext(t)
+
+	mustEqual(t, h.thread(t, ran.ThreadID).State, ports.StateCompleted, "the run finishes")
+	mustEqual(t, h.model.Calls(), 4, "every step ran once")
+	// A history this size takes a few summary calls (it is cut into chunks
+	// the summarizer can hold), so compactions are counted by their event.
+	if n := len(h.events(ran.ThreadID, "CONTEXT_COMPACTED")); summarizer.Calls() == 0 || n == 0 || n > 3 {
+		t.Fatalf("%d compactions for 3 tool steps: want at most one per step", n)
+	}
+	if !strings.Contains(logs.String(), "prompt still past the compaction line") {
+		t.Fatalf("no warning logged; logs:\n%s", logs.String())
+	}
+}
+
+func TestCompaction_AFailedSummaryBetweenStepsDoesNotFailTheRun(t *testing.T) {
+	h, chat, summarizer, logs := midRunRuntime(t, 8, 1_200)
+	summarizer.fail = true
+	ran := h.run(t, chat, agentenkit.RunInput{Prompt: "look it all up"})
+	h.handleNext(t)
+
+	mustEqual(t, h.thread(t, ran.ThreadID).State, ports.StateCompleted, "the run finishes")
+	mustEqual(t, h.model.Calls(), 9, "every step ran")
+	if summarizer.Calls() == 0 {
+		t.Fatal("no summary was tried")
+	}
+	if !strings.Contains(logs.String(), "compaction between steps failed") {
+		t.Fatalf("no warning logged; logs:\n%s", logs.String())
+	}
+}

@@ -240,14 +240,15 @@ type (
 	ExecuteOutcome = core.ExecuteOutcome
 	StopOptions    = core.StopOptions
 
-	FinalizeInput = core.FinalizeInput
-	Policy        = core.Policy
-	ExecuteFunc   = core.ExecuteFunc
-	StepResult    = core.StepResult
-	StepCall      = core.StepCall
-	LoopInput     = core.LoopInput
-	LoopOutcome   = core.LoopOutcome
-	RunLedger     = core.RunLedger
+	FinalizeInput  = core.FinalizeInput
+	Policy         = core.Policy
+	ExecuteFunc    = core.ExecuteFunc
+	StepResult     = core.StepResult
+	StepCall       = core.StepCall
+	LoopInput      = core.LoopInput
+	StepCompaction = core.StepCompaction
+	LoopOutcome    = core.LoopOutcome
+	RunLedger      = core.RunLedger
 
 	AgentHandle     = core.Handle
 	RegisteredAgent = core.RegisteredAgent
@@ -369,6 +370,8 @@ var (
 	ContextBudget     = core.ContextBudget
 	ContextUsageOf    = core.ContextUsage
 	CompactContext    = core.CompactContext
+	CompactionLine    = core.CompactionLine
+	HistoryTokens     = core.HistoryTokens
 
 	NewSemaphore      = core.NewSemaphore
 	RunNestedAgent    = core.RunNestedAgent

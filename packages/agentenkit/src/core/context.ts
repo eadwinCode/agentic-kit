@@ -48,16 +48,32 @@ export async function contextUsage(
   threadId: string,
   model: string,
 ): Promise<ContextUsage> {
-  const budgetTokens = contextBudget(deps, model) - deps.config.contextOutputReserveTokens;
+  const { budget, line } = compactionLine(deps, model);
   // The main agent's stream only — a nested run's turns are its own (§2.7)
   const history = promptHistory(await deps.storage.messages.list(threadId, { agentId: null }));
   return {
-    usedTokens: history.reduce((sum, m) => sum + estimateTokens(m.content), 0),
-    budgetTokens,
-    compactAtTokens: Math.floor(budgetTokens * deps.config.compactionTrigger),
+    usedTokens: historyTokens(history),
+    budgetTokens: budget,
+    compactAtTokens: line,
     messages: history.length,
   };
 }
+
+/** The §2.6 math in one place. `budget` is what the prompt may hold (the
+ *  model's window less room for the answer), `line` is the size past which a
+ *  thread compacts, and `tail` is how much a compaction keeps word for word. */
+export function compactionLine(deps: RuntimePorts, model: string): { budget: number; line: number; tail: number } {
+  const budget = contextBudget(deps, model) - deps.config.contextOutputReserveTokens;
+  return {
+    budget,
+    line: Math.floor(budget * deps.config.compactionTrigger),
+    tail: Math.floor(budget * deps.config.contextTailShare),
+  };
+}
+
+/** The size of a stored history, counted the way compaction counts it. */
+export const historyTokens = (history: Array<{ content: unknown }>) =>
+  history.reduce((sum, m) => sum + estimateTokens(m.content), 0);
 
 /** What a compaction needs to know about the run it serves. */
 export interface CompactOptions {
@@ -69,10 +85,14 @@ export interface CompactOptions {
   /** The run's ledger, so the summary call counts against the run's caps like
    *  any other call. Absent records the row on its own. */
   ledger?: RunLedger;
-  /** Compact whatever the history's size: everything older than the recent
-   *  tail goes into the summary. Used when a provider has refused a prompt as
+  /** Compact whatever the history's size: everything older than the latest
+   *  step goes into the summary. Used when a provider has refused a prompt as
    *  too long, and for a compaction someone asked for. */
   force?: boolean;
+  /** The caller has already found the prompt past the line (the check
+   *  between a run's steps), so the size is not measured again. The kept
+   *  tail is the usual share. */
+  due?: boolean;
 }
 
 // Returns a history array guaranteed to fit the model's budget. Compaction is
@@ -88,31 +108,38 @@ export async function compactContext(
   model: string,
   opts: CompactOptions = {},
 ): Promise<MessageDTO[]> {
-  const budget = contextBudget(deps, model) - deps.config.contextOutputReserveTokens;
+  const { budget, line, tail: tailBudget } = compactionLine(deps, model);
   // Scoped to the main agent: unscoped, delegated turns would be compacted
   // into — and then fed back through — the parent's prompt (§2.7)
   const history = promptHistory(await deps.storage.messages.list(threadId, { agentId: null }));
 
-  const total = history.reduce((sum, m) => sum + estimateTokens(m.content), 0);
-  if (!opts.force && total <= budget * deps.config.compactionTrigger) return history;
+  const total = historyTokens(history);
+  if (!opts.force && !opts.due && total <= line) return history;
 
   // Keep the most recent tail verbatim ...
   let tailStart = history.length;
   let tailTokens = 0;
   for (let i = history.length - 1; i >= 0; i -= 1) {
     const t = estimateTokens(history[i]!.content);
-    if (tailTokens + t > budget * deps.config.contextTailShare) break;
+    if (tailTokens + t > tailBudget) break;
     tailStart = i;
     tailTokens += t;
   }
-  // ... starting at a user turn. Cut anywhere else and the tail can open on a
-  // tool result whose call went into the summary, which no provider accepts.
-  // The first user turn inside the budget, or failing that the last one before.
-  tailStart = userTurnAtOrAfter(history, tailStart);
+  // ... starting at a step boundary: a user turn, or an assistant turn (all
+  // results of the step before it come before it). Cut anywhere else and the
+  // tail can open on a tool result whose call went into the summary, which no
+  // provider accepts. Cutting before an assistant turn lets one long run be
+  // shrunk part way through, not only between runs.
+  tailStart = stepStartAtOrAfter(history, tailStart);
   if (opts.force) {
     // Forced (a refusal, or asked for): the tail share is what proved too
-    // much, so only the latest user turn stays verbatim.
-    tailStart = userTurnAtOrAfter(history, history.length);
+    // much. The latest user turn and what came after stay verbatim when they
+    // fit the tail share, so the user's own words are kept; otherwise only the
+    // latest step does.
+    tailStart = history.map((m) => m.role).lastIndexOf('user');
+    if (tailStart < 0 || historyTokens(history.slice(tailStart)) > tailBudget) {
+      tailStart = stepStartAtOrAfter(history, history.length);
+    }
   }
   const older = history.slice(0, tailStart);
   const tail = history.slice(tailStart);
@@ -135,22 +162,30 @@ export async function compactContext(
   await publish(deps, threadId, 'CONTEXT_COMPACTED', { summarizedMessages: older.length });
 
   const out = [summary, ...tail];
-  // Still over the window: a tail turn alone is larger than it. The next run
-  // compacts from this summary on, so this never loops; the call goes as it is
-  // and the provider decides, but it is worth saying.
-  warnOverBudget(deps, threadId, out.reduce((sum, m) => sum + estimateTokens(m.content), 0), budget);
+  // Still over the window: a tail turn alone is larger than it. The next
+  // compaction starts from this summary, so this never loops; the call goes as
+  // it is and the provider decides, but it is worth saying.
+  warnOverBudget(deps, threadId, historyTokens(out), budget);
   return out;
 }
 
-/** Move a tail start onto a user turn: the first one at or after `start`, or
- *  failing that the last one before it. With no user turn at all, the tail is
+/** Move a tail start onto a step boundary: the first one at or after `start`,
+ *  or failing that the last one before it. With none at all, the tail is
  *  empty. */
-function userTurnAtOrAfter(history: MessageDTO[], start: number): number {
-  for (let i = start; i < history.length; i += 1) if (history[i]!.role === 'user') return i;
+function stepStartAtOrAfter(history: MessageDTO[], start: number): number {
+  for (let i = start; i < history.length; i += 1) if (isStepStart(history[i]!)) return i;
   for (let i = Math.min(start, history.length) - 1; i >= 0; i -= 1) {
-    if (history[i]!.role === 'user') return i;
+    if (isStepStart(history[i]!)) return i;
   }
   return history.length;
+}
+
+/** Whether a tail may open on this message. A user turn may. So may an
+ *  assistant turn: tool results always follow the call that asked for them,
+ *  so every result before it answers a call before it too. A tool result
+ *  never may, and neither may a summary. */
+function isStepStart(m: MessageDTO): boolean {
+  return !summaryOf(m) && (m.role === 'user' || m.role === 'assistant');
 }
 
 /** Log a prompt estimated past the whole window. */
