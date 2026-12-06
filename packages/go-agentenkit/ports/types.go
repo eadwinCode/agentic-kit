@@ -844,6 +844,9 @@ const (
 	// refusal here fails the run. The check may also lower the run's caps
 	// through Budget.
 	BillingAtPickup BillingStage = "pickup"
+	// BillingAtSteer runs inside Steer, before the message is queued. A
+	// refusal here means the message never reaches the run.
+	BillingAtSteer BillingStage = "steer"
 )
 
 // RunBudget is the money and step cap a segment runs with.
@@ -1015,7 +1018,22 @@ type AgentConfig struct {
 	// ProviderOptions are applied to EVERY run (§3.1). An agent spec
 	// overrides this, and a run input overrides both, per provider namespace.
 	ProviderOptions ProviderOptions
+	// SteerInboxMax is the most steer messages that may wait at once on a
+	// thread. Default 20.
+	SteerInboxMax int
+	// DetachedResults is what a detached park's result does when it arrives
+	// after its run ended. DetachedResultsWait (the default): it waits and
+	// goes with the user's next message. DetachedResultsWake: it starts a
+	// new run on its own.
+	DetachedResults string
 }
+
+// What a detached park's result does when its run has ended. See
+// AgentConfig.DetachedResults.
+const (
+	DetachedResultsWait = "wait"
+	DetachedResultsWake = "wake"
+)
 
 // mergeConfig fills c's never-zero fields from d.
 func mergeConfig(c, d AgentConfig) AgentConfig {
@@ -1062,6 +1080,10 @@ func mergeConfig(c, d AgentConfig) AgentConfig {
 	if c.CompactionModel == "" {
 		c.CompactionModel = d.CompactionModel
 	}
+	orInt(&c.SteerInboxMax, d.SteerInboxMax)
+	if c.DetachedResults == "" {
+		c.DetachedResults = d.DetachedResults
+	}
 	return c
 }
 
@@ -1098,6 +1120,8 @@ func DefaultConfig() AgentConfig {
 		StreamTTL:                  24 * time.Hour,
 		StreamFlush:                50 * time.Millisecond,
 		StreamFlushEvents:          32,
+		SteerInboxMax:              20,
+		DetachedResults:            DetachedResultsWait,
 	}
 }
 
@@ -1156,6 +1180,12 @@ func ResolveConfig(partial *AgentConfig) (AgentConfig, error) {
 	}
 	if config.CompactionModel == "" {
 		return config, errors.New("invalid config: CompactionModel must be set")
+	}
+	if config.SteerInboxMax < 1 {
+		return config, fmt.Errorf("invalid config: SteerInboxMax (%d) must be at least 1", config.SteerInboxMax)
+	}
+	if config.DetachedResults != DetachedResultsWait && config.DetachedResults != DetachedResultsWake {
+		return config, fmt.Errorf("invalid config: DetachedResults (%q) must be %q or %q", config.DetachedResults, DetachedResultsWait, DetachedResultsWake)
 	}
 	return config, nil
 }

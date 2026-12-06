@@ -84,10 +84,30 @@ h1 { font-size: 1.15rem; margin: 0; }
 .approval .approve { background: var(--good); }
 .approval .deny { background: var(--bad); }
 
+.notice { align-self: center; max-width: 46rem; margin: 0; padding: 0.3rem 0.8rem; border: 1px dashed var(--line); border-radius: 999px; color: var(--muted); font-size: 0.8rem; font-style: italic; }
 .activity { color: var(--muted); font-size: 0.85rem; margin: 0; }
 .error { color: var(--bad); margin: 0; }
 
-.composer { display: flex; gap: 0.5rem; padding: 0.75rem 1.5rem 1rem; border-top: 1px solid var(--line); }
+/* Above the input: background jobs, returned and waiting messages. */
+.tray { display: flex; flex-direction: column; gap: 0.4rem; padding: 0 1.5rem; }
+.tray:not(:empty) { padding-bottom: 0.6rem; }
+.panel { border: 1px solid var(--line); border-radius: 8px; background: var(--panel); padding: 0.4rem 0.6rem; font-size: 0.85rem; }
+.panel.returned { border-color: var(--wait); }
+.panel h4 { margin: 0 0 0.3rem; font-size: 0.75rem; color: var(--muted); font-weight: 500; }
+.panel ul { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 0.3rem; }
+.panel li { display: flex; align-items: center; gap: 0.5rem; }
+.panel .text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.panel .tag { font-size: 0.75rem; color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: 0 0.5rem; }
+.panel .tag.running { color: var(--wait); }
+.panel .tag.finished { color: var(--good); }
+.panel .tag.denied, .panel .tag.timed_out { color: var(--bad); }
+.panel button { border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); padding: 0.1rem 0.6rem; font-size: 0.8rem; }
+.panel button:disabled { opacity: 0.5; cursor: default; }
+
+.composer { display: flex; flex-wrap: wrap; gap: 0.5rem; padding: 0.5rem 1.5rem 1rem; border-top: 1px solid var(--line); }
+.busy-mode { flex-basis: 100%; display: flex; gap: 0.75rem; align-items: center; border: 0; margin: 0; padding: 0; font-size: 0.8rem; color: var(--muted); }
+.busy-mode legend { float: left; padding: 0; }
+.busy-mode label { display: flex; align-items: center; gap: 0.25rem; cursor: pointer; }
 .composer textarea { flex: 1; resize: none; font: inherit; padding: 0.5rem 0.7rem; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--text); }
 .composer button { border: 0; border-radius: 8px; padding: 0 1.2rem; background: var(--accent); color: white; }
 .composer button:disabled { opacity: 0.5; cursor: default; }

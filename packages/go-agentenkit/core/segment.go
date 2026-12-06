@@ -47,7 +47,7 @@ func ActiveSegment(deps ports.RuntimePorts, threadID string) *SegmentStream {
 
 var immediateEvents = map[string]bool{
 	ports.EventRunStarted: true, ports.EventToolCallResult: true, ports.EventStepFinished: true,
-	ports.EventInputRequired: true, ports.EventSubagentFinished: true,
+	ports.EventStepInterrupted: true, ports.EventInputRequired: true, ports.EventSubagentFinished: true,
 }
 
 func immediate(e ports.StreamEvent) bool {
@@ -291,6 +291,12 @@ func (s *SegmentStream) mapLocked(typ string, p map[string]any, payload json.Raw
 				OutputTokens: num(p["outputTokens"]), TotalTokens: num(p["totalTokens"]),
 			},
 		})
+	// A steer cut the model call in flight: what it was writing ends here,
+	// and the stream says so after it. Nothing of the cut step is saved, so
+	// no STEP_FINISHED follows. On the stream, not the bus: a client then
+	// drops the step's text with no piece of it still to come.
+	case "STEP_INTERRUPTED":
+		return append(s.endBlocksLocked(""), &ports.StepInterruptedEvent{Step: int(num(p["step"]))})
 	case "INPUT_REQUIRED":
 		var e ports.InputRequiredEvent
 		_ = json.Unmarshal(payload, &e)

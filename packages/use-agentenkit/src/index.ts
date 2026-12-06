@@ -1,5 +1,5 @@
 export { useAgentThread } from './useAgentThread.js';
-export type { UseAgentThread, UseAgentThreadOptions, RunOptions } from './useAgentThread.js';
+export type { UseAgentThread, UseAgentThreadOptions, RunOptions, SteerOptions } from './useAgentThread.js';
 
 export { AgentRunProvider } from './provider.js';
 export type { AgentRunProviderProps } from './provider.js';
@@ -35,6 +35,7 @@ export {
   contentToText,
   formatCost,
   isToolError,
+  isParkResultContent,
   isToolParked,
   messageToEntry,
   messageToEntries,
@@ -49,14 +50,20 @@ export { formatCursor, streamItemEvents, type ThreadCursor } from './frames.js';
 export type {
   AgentState,
   AgentActivity,
+  BackgroundJob,
   ConnectionState,
   ActivityPhase,
   Attachment,
   ChatEntry,
   EntryPart,
   MessageRole,
+  ParkResultStatus,
   PendingInput,
+  QueuedMessage,
+  ReturnedMessage,
   RunResult,
+  SteerMode,
+  SteerResult,
   SnapshotMessage,
   SnapshotRun,
   StreamEvent,

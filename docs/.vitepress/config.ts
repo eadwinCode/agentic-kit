@@ -60,6 +60,7 @@ export default defineConfig({
           { text: 'Web tools', link: '/web-tools' },
           { text: 'Sandboxes', link: '/sandboxes' },
           { text: 'Human in the loop', link: '/human-in-the-loop' },
+          { text: 'Run steering', link: '/steering' },
           { text: 'Subagents', link: '/subagents' },
           { text: 'Context and tokens', link: '/context-and-tokens' },
           { text: 'Cost and pricing', link: '/cost-and-pricing' },

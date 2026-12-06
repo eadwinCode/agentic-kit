@@ -11,6 +11,11 @@ export type AgentRunConfigLike = Partial<AgentRunConfig> & {
   /** Status and headers for the run route. */
   runStatus?: number;
   runHeaders?: Record<string, string>;
+  /** What the steer route returns, and with what status. */
+  steerResult?: Record<string, unknown> & { accepted: boolean };
+  steerStatus?: number;
+  /** What the steer cancel route returns. */
+  cancelSteerResult?: Record<string, unknown>;
 };
 
 export interface FakeStream {
@@ -36,7 +41,7 @@ const defaultSnapshot: ThreadSnapshot = {
  *  network or EventSource is involved — the transport being injectable is the
  *  same property that makes the hook testable. */
 export function harness(over: AgentRunConfigLike = {}) {
-  const { snapshot, historyStatus, runResult, runStatus, runHeaders, ...config } = over;
+  const { snapshot, historyStatus, runResult, runStatus, runHeaders, steerResult, steerStatus, cancelSteerResult, ...config } = over;
   const calls: Array<{ url: string; init?: RequestInit }> = [];
   const streams: FakeStream[] = [];
 
@@ -64,6 +69,15 @@ export function harness(over: AgentRunConfigLike = {}) {
       });
     }
     if (url.includes('threads')) return json({ threads: [] });
+    // Before `run`: neither steer route has "run" in it, but keep them first.
+    if (url.includes('steer/cancel')) {
+      const res = cancelSteerResult ?? { accepted: true };
+      return json(res, res.accepted === false ? 409 : 200);
+    }
+    if (url.includes('steer')) {
+      const res = steerResult ?? { accepted: true, threadId: 't1', runId: 'r1', messageId: 'q1', mode: 'queue' };
+      return json(res, steerStatus ?? (res.accepted ? 200 : 409));
+    }
     if (url.includes('run') || url.includes('start')) {
       return json(runResult ?? { accepted: true, threadId: 't1', runId: 'r1' }, runStatus, runHeaders);
     }

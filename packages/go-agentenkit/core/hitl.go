@@ -25,6 +25,11 @@ const HITLParked = "__hitl_parked__"
 // HitlKey is the handoff key an answer is written to.
 func HitlKey(toolCallID string) string { return "agent:hitl:" + toolCallID }
 
+// HitlDetachedKey guards a detached park's result: the first answer, or the
+// timeout, wins it. A park's own answer key may hold a steer marker by then
+// (see claimPark), so a detached park needs a key of its own.
+func HitlDetachedKey(toolCallID string) string { return "agent:hitl-detached:" + toolCallID }
+
 // HitlDoneKey keeps an approved tool's output until its result is saved
 // (§2.5), so a retry lands the same output instead of running the tool again.
 func HitlDoneKey(toolCallID string) string { return "agent:hitl-done:" + toolCallID }
@@ -93,6 +98,15 @@ type ParkRequest struct {
 	// TTL is how long the park stays answerable; zero keeps Config.HITLTTL.
 	// A job that outlives it resumes as expired, like an unanswered approval.
 	TTL time.Duration
+	// Detachable lets the run let go of this park when the user sends a
+	// message while it waits: the call gets Placeholder as its result now,
+	// the run goes on with the message, and the job's real result comes
+	// back later as a notice message. Only a main-agent park that is not an
+	// approval can detach.
+	Detachable bool
+	// Placeholder is the result the model sees for a detached call. Nil
+	// keeps a default that says the job is still running.
+	Placeholder any
 }
 
 // ParkForInput is what a tool returns to park itself:
@@ -128,6 +142,9 @@ type ParkInput struct {
 	Reason string
 	// TTL overrides Config.HITLTTL for this park; zero keeps it.
 	TTL time.Duration
+	// Detachable and Placeholder are the tool's own (see ParkRequest).
+	Detachable  bool
+	Placeholder json.RawMessage
 	// Frames are the calls waiting on this answer, innermost first (§2.7).
 	Frames []HitlFrame
 	// Nested is the run that raised this park; nil when the main agent did.
@@ -217,7 +234,15 @@ func WithHitl(deps ports.RuntimePorts, threadID string, tools []ports.Tool, hc H
 			p := ParkInput{
 				ThreadID: threadID, ToolCallID: toolCallID, ToolName: name, Args: args,
 				AgentID: hc.AgentID, Frames: hc.Frames, Nested: hc.Nested, Resume: hc.Resume,
-				Reason: req.Reason, TTL: req.TTL,
+				Reason: req.Reason, TTL: req.TTL, Detachable: req.Detachable,
+			}
+			if req.Placeholder != nil {
+				p.Placeholder = MarshalPayload(req.Placeholder)
+			}
+			// A call whose step was already cut (a steer, a stop) parks
+			// nothing: the step is dropped, and its park with it.
+			if err := ctx.Err(); err != nil {
+				return "", err
 			}
 			if hc.Parks != nil {
 				hc.Parks.add(p) // written once the step is saved
@@ -276,6 +301,9 @@ type inputRequiredPayload struct {
 	// ExpiresAt is when the park stops being answerable; absent on a park
 	// recorded before per-park TTLs existed, which uses Config.HITLTTL.
 	ExpiresAt *time.Time `json:"expiresAt,omitempty"`
+	// Detachable and Placeholder are the tool's own (see ParkRequest).
+	Detachable  bool            `json:"detachable,omitempty"`
+	Placeholder json.RawMessage `json:"placeholder,omitempty"`
 }
 
 // ParkForApproval is the §2.5 suspension as a durable state transition. NO
@@ -330,7 +358,7 @@ func ParkForApproval(ctx context.Context, deps ports.RuntimePorts, i ParkInput) 
 	if _, err := Publish(ctx, deps, i.ThreadID, "INPUT_REQUIRED", inputRequiredPayload{
 		ToolCallID: i.ToolCallID, ToolName: i.ToolName, AgentID: nullable(i.AgentID),
 		Arguments: args, InputSchema: nil, Frames: frames, Nested: i.Nested, Resume: &resume,
-		Reason: reason, ExpiresAt: &expiresAt,
+		Reason: reason, ExpiresAt: &expiresAt, Detachable: i.Detachable, Placeholder: i.Placeholder,
 	}); err != nil {
 		return err
 	}
@@ -387,6 +415,9 @@ type PendingHitl struct {
 	// waiting for its result.
 	Landed      bool
 	ResumeFrame int
+	// Detachable and Placeholder are the tool's own (see ParkRequest).
+	Detachable  bool
+	Placeholder json.RawMessage
 }
 
 // Deadline is when this park stops being answerable.
@@ -399,6 +430,13 @@ func (p PendingHitl) Deadline(cfg ports.AgentConfig) time.Time {
 
 // IsApproval reports whether a human is the responder.
 func (p PendingHitl) IsApproval() bool { return p.Reason == "" || p.Reason == ReasonApproval }
+
+// canDetach reports whether the run may let go of a park when the user
+// sends a message: the tool asked for it, it is not an approval, the main
+// agent raised it, and its own call has no result yet.
+func canDetach(p PendingHitl) bool {
+	return p.Detachable && !p.IsApproval() && mainAgentPark(p)
+}
 
 func fromInputRequired(e ports.AgentEvent) (PendingHitl, error) {
 	var p inputRequiredPayload
@@ -416,6 +454,7 @@ func fromInputRequired(e ports.AgentEvent) (PendingHitl, error) {
 	pending := PendingHitl{
 		ToolCallID: p.ToolCallID, ToolName: p.ToolName, AgentID: agentID, Arguments: p.Arguments,
 		Frames: frames, Nested: p.Nested, RequestedAt: e.CreatedAt, Resume: p.Resume, Reason: p.Reason,
+		Detachable: p.Detachable, Placeholder: p.Placeholder,
 	}
 	if p.ExpiresAt != nil {
 		pending.ExpiresAt = *p.ExpiresAt
@@ -530,6 +569,10 @@ func Respond(ctx context.Context, deps ports.RuntimePorts, input ports.RespondIn
 			break
 		}
 	}
+	if thread != nil && match == nil {
+		// Not open: it may be a park the run let go of (see detachPark).
+		return respondDetached(ctx, deps, input)
+	}
 	if thread == nil || thread.State != ports.StateWaitingForInput || match == nil {
 		return ports.RespondResult{Delivered: false, Error: "No matching pending input request"}, nil
 	}
@@ -550,6 +593,19 @@ func Respond(ctx context.Context, deps ports.RuntimePorts, input ports.RespondIn
 		return ports.RespondResult{}, err
 	}
 	if !written {
+		// The key may hold a steer marker, not an answer: the run is letting
+		// go of this park right now (see claimPark).
+		raw, _, err := deps.Kv.Get(ctx, HitlKey(input.ToolCallID))
+		if err != nil {
+			return ports.RespondResult{}, err
+		}
+		switch action, _ := steerMarker(raw); action {
+		case steerDetach:
+			// Being detached: the answer is its result, as for a detached park.
+			return answerDetached(ctx, deps, input, *match)
+		case steerSkip:
+			return ports.RespondResult{Delivered: false, Error: "No matching pending input request"}, nil
+		}
 		return ports.RespondResult{Delivered: false, Error: "This request was already answered"}, nil
 	}
 	// Bus-only fast-path notice (seq 0 = never persisted) for live UIs (§2.5)

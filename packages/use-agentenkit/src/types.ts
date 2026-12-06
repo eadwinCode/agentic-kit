@@ -31,7 +31,20 @@ export type EntryPart =
       state: 'streaming' | 'running' | 'done' | 'error';
       result?: unknown;
     }
-  | { type: 'tool-result'; toolCallId: string; toolName?: string; result: unknown };
+  | { type: 'tool-result'; toolCallId: string; toolName?: string; result: unknown }
+  /** A background job's result, put in the history as a user turn. It is a
+   *  notice, not something the user typed: the entry that holds it is a
+   *  `system` line. */
+  | {
+      type: 'park-result';
+      toolCallId: string;
+      toolName: string;
+      status: ParkResultStatus;
+      result: unknown;
+    };
+
+/** How a background job (a detached park) ended. */
+export type ParkResultStatus = 'finished' | 'denied' | 'timed_out';
 
 export interface ChatEntry {
   id: string;
@@ -161,6 +174,70 @@ export interface PendingInput {
   agentName?: string;
   depth?: number;
   arguments: unknown;
+  /** The tool said this park may step aside: if the user sends a message
+   *  while the run waits on it, the run goes on and the job's result comes
+   *  later as a notice. See `backgroundJobs`. */
+  detachable?: boolean;
+}
+
+/** How a message sent during a run is handled. `queue` waits for the end of
+ *  the current step. `interrupt` cuts the step that is running. */
+export type SteerMode = 'queue' | 'interrupt';
+
+/** A message sent while a run was going, waiting for the run to take it. */
+export interface QueuedMessage {
+  /** The server's id for it. Before the server answers, the sender's own
+   *  copy has `optimistic:queued:<clientMessageId>` here. */
+  messageId: string;
+  clientMessageId?: string;
+  /** The run that was active when it was sent. */
+  runId?: string;
+  mode: SteerMode;
+  text: string;
+  parts: EntryPart[];
+  /** When the server queued it, ISO time. */
+  queuedAt?: string;
+  /** `sending` until the server has it, then `queued`. */
+  status: 'sending' | 'queued';
+}
+
+/** A queued message the run never took: the run was stopped, failed, or the
+ *  server refused the run that would have taken it. Kept so an app can offer
+ *  to send it again. A message the user cancelled is not returned. */
+export interface ReturnedMessage extends QueuedMessage {
+  /** `stopped`, `failed`, or the reason the server gave. */
+  reason: string;
+}
+
+/** A tool that stepped aside so the run could go on (a detached park). Its
+ *  result comes later as a notice in the conversation. */
+export interface BackgroundJob {
+  toolCallId: string;
+  toolName: string;
+  /** The run that started it. */
+  runId?: string;
+  /** When the job stops being answerable, ISO time. */
+  expiresAt?: string;
+  /** `running` until its result arrives; then how it ended. The job leaves
+   *  the list once the run has taken its result. */
+  status: 'running' | ParkResultStatus;
+  /** What the tool asked with, when this client saw its park. */
+  arguments?: unknown;
+  /** The park's reason, when this client saw its park. */
+  reason?: string;
+}
+
+/** What the steer route answers. */
+export interface SteerResult {
+  accepted: boolean;
+  threadId?: string;
+  runId?: string;
+  messageId?: string;
+  mode?: SteerMode;
+  error?: string;
+  /** Why it was refused: `no_active_run`, `inbox_full`, `bad_input`,
+   *  `billing`, or your route's own code. */
+  reason?: string;
 }
 
 export interface ThreadListItem {
@@ -239,7 +316,8 @@ export interface ThreadSnapshot {
   runs: SnapshotRun[];
   /** The thread record's last seq. */
   lastEventSeq: number;
-  /** The unfinished run's record entries: its open park, a refusal. */
+  /** The unfinished run's record entries (its open park, a refusal), and the
+   *  entries of background jobs whose result no run has taken yet. */
   activeEvents: StreamEvent[];
   /** The run stream in flight, or one that just ended. Absent from a server
    *  older than run streams. */
@@ -263,4 +341,9 @@ export interface RunResult {
   /** How long to wait before sending again, when the server said: the
    *  body's `retryAfterSeconds`, or else a `Retry-After` header in seconds. */
   retryAfterSeconds?: number;
+  /** The thread had a run going, so the message was sent to that run
+   *  instead of starting a new one (see `whenBusy`). */
+  steered?: boolean;
+  /** The queued message's id, when `steered` is true. */
+  messageId?: string;
 }

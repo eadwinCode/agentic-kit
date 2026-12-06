@@ -135,20 +135,56 @@ func ThreadSnapshotOf(ctx context.Context, deps ports.RuntimePorts, threadID, af
 	if len(events) > 0 {
 		snap.LastEventSeq = events[len(events)-1].Seq
 	}
-	// The unfinished run's record entries: its open park, a refusal.
+	// The unfinished run's record entries (its open park, a refusal), and
+	// the entries of background jobs whose result no run has taken yet, from
+	// any run: a job outlives the run that let it go.
+	runID := ""
 	if IsActive(thread.State) {
-		runID, err := CurrentRunID(ctx, deps, threadID)
-		if err != nil {
+		if runID, err = CurrentRunID(ctx, deps, threadID); err != nil {
 			return nil, err
 		}
-		for _, e := range events {
-			if runID != "" && e.RunID == runID {
-				snap.ActiveEvents = append(snap.ActiveEvents, e)
-			}
+	}
+	jobs := openJobs(events)
+	for _, e := range events {
+		if (runID != "" && e.RunID == runID) || (jobEntries[e.Type] && jobs[toolCallIDOf(e)]) {
+			snap.ActiveEvents = append(snap.ActiveEvents, e)
 		}
 	}
 	if snap.Stream, err = SnapshotStreamOf(ctx, deps, threadID); err != nil {
 		return nil, err
 	}
 	return snap, nil
+}
+
+// jobEntries are a background job's own record entries, before a run takes
+// its result.
+var jobEntries = map[string]bool{"PARK_DETACHED": true, "PARK_RESULT_QUEUED": true}
+
+func toolCallIDOf(e ports.AgentEvent) string {
+	var p struct {
+		ToolCallID string `json:"toolCallId"`
+	}
+	_ = e.PayloadInto(&p)
+	return p.ToolCallID
+}
+
+// openJobs lists the jobs let go of (or with a result queued) whose result
+// no run has taken yet.
+func openJobs(events []ports.AgentEvent) map[string]bool {
+	open := map[string]bool{}
+	for _, e := range events {
+		if !jobEntries[e.Type] && e.Type != "PARK_RESULT_DELIVERED" {
+			continue
+		}
+		id := toolCallIDOf(e)
+		if id == "" {
+			continue
+		}
+		if jobEntries[e.Type] {
+			open[id] = true
+		} else {
+			delete(open, id)
+		}
+	}
+	return open
 }

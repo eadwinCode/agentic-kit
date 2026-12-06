@@ -29,7 +29,7 @@ export function activeSegment(deps: RuntimePorts, threadId: string): SegmentStre
 
 /** Events that go out at once rather than wait for the window. */
 const IMMEDIATE = new Set([
-  'RUN_STARTED', 'TOOL_CALL_RESULT', 'STEP_FINISHED', 'INPUT_REQUIRED', 'SUBAGENT_FINISHED',
+  'RUN_STARTED', 'TOOL_CALL_RESULT', 'STEP_FINISHED', 'STEP_INTERRUPTED', 'INPUT_REQUIRED', 'SUBAGENT_FINISHED',
 ]);
 
 const immediate = (e: StreamEvent): boolean =>
@@ -204,9 +204,20 @@ export class SegmentStream {
           },
         ]);
       }
+      // The step in flight was cut for a steer message: nothing of it is
+      // saved, so the main agent's open text and reasoning end here, and the
+      // stream says so after them. On the stream, not the bus: a client then
+      // drops the step's text with no piece of it still to come.
+      case 'STEP_INTERRUPTED':
+        return this.push([...this.endBlocks(''), { type: 'STEP_INTERRUPTED', step: Number(p.step ?? 0) }]);
       case 'INPUT_REQUIRED':
+      {
         // Through JSON, so a Date goes out as the string every store holds.
-        return this.push([{ ...JSON.parse(JSON.stringify(p)), type: 'INPUT_REQUIRED' }]);
+        // The placeholder is the run's own business: the stream event has no
+        // field for it.
+        const { placeholder: _placeholder, ...event } = JSON.parse(JSON.stringify(p));
+        return this.push([{ ...event, type: 'INPUT_REQUIRED' }]);
+      }
       case 'SUBAGENT_STARTED':
         return this.push([
           { type: 'SUBAGENT_STARTED', subagentId: String(p.agentId), name: String(p.name ?? ''), depth: Number(p.depth ?? 0) },

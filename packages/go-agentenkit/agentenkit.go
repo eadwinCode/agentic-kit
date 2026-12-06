@@ -71,6 +71,10 @@ type (
 	DeleteThreadResult    = ports.DeleteThreadResult
 	RespondInput          = ports.RespondInput
 	RespondResult         = ports.RespondResult
+	SteerInput            = ports.SteerInput
+	SteerResult           = ports.SteerResult
+	CancelSteerInput      = ports.CancelSteerInput
+	CancelSteerResult     = ports.CancelSteerResult
 	ThreadUsage           = ports.ThreadUsage
 	ThreadSnapshot        = ports.ThreadSnapshot
 	StreamTextAgentSpec   = ports.StreamTextAgentSpec
@@ -185,14 +189,26 @@ const (
 	JobResume   = ports.JobResume
 	JobExpiry   = ports.JobExpiry
 	JobReclaim  = ports.JobReclaim
+	JobWake     = ports.JobWake
 	PriorityLow = ports.PriorityLow
 
 	BillingAtDispatch = ports.BillingAtDispatch
 	BillingAtPickup   = ports.BillingAtPickup
+	BillingAtSteer    = ports.BillingAtSteer
 
 	RefusedActiveRun = ports.RefusedActiveRun
 	RefusedQueueFull = ports.RefusedQueueFull
 	RefusedBilling   = ports.RefusedBilling
+	// RefusedNoActiveRun, RefusedInboxFull and RefusedBadInput are Steer's.
+	RefusedNoActiveRun = ports.RefusedNoActiveRun
+	RefusedInboxFull   = ports.RefusedInboxFull
+	RefusedBadInput    = ports.RefusedBadInput
+
+	SteerModeQueue     = ports.SteerModeQueue
+	SteerModeInterrupt = ports.SteerModeInterrupt
+
+	DetachedResultsWait = ports.DetachedResultsWait
+	DetachedResultsWake = ports.DetachedResultsWake
 )
 
 // Errors a queue answers with, so a host can tell them apart.
@@ -269,6 +285,8 @@ type (
 	HitlCtx      = core.HitlCtx
 	ParkInput    = core.ParkInput
 	PendingHitl  = core.PendingHitl
+	InboxItem    = core.InboxItem
+	Steering     = core.Steering
 
 	SubagentCtx = core.SubagentCtx
 	Semaphore   = core.Semaphore
@@ -351,20 +369,26 @@ var (
 	SeqKey           = core.SeqKey
 
 	RunLockKey     = core.RunLockKey
+	InboxKey       = core.InboxKey
+	InterruptKey   = core.InterruptKey
+	InboxClaimKey  = core.InboxClaimKey
 	ParseLockValue = core.ParseLockValue
 	NewID          = core.NewID
 
 	CountTokens     = core.CountTokens
 	AttributeTokens = core.AttributeTokens
 
-	Respond         = core.Respond
-	ParkForApproval = core.ParkForApproval
-	ParkForInput    = core.ParkForInput
-	AsParkRequest   = core.AsParkRequest
-	LoadPendingHitl = core.LoadPendingHitl
-	LoadOpenHitls   = core.LoadOpenHitls
-	WithHitl        = core.WithHitl
-	HitlKey         = core.HitlKey
+	Respond           = core.Respond
+	ParkForApproval   = core.ParkForApproval
+	ParkForInput      = core.ParkForInput
+	AsParkRequest     = core.AsParkRequest
+	LoadPendingHitl   = core.LoadPendingHitl
+	LoadOpenHitls     = core.LoadOpenHitls
+	LoadDetachedParks = core.LoadDetachedParks
+	LoadInbox         = core.LoadInbox
+	WithHitl          = core.WithHitl
+	HitlKey           = core.HitlKey
+	HitlDetachedKey   = core.HitlDetachedKey
 
 	ReclaimIfOrphaned = core.ReclaimIfOrphaned
 	ContextBudget     = core.ContextBudget
@@ -378,6 +402,8 @@ var (
 	SpawnSubagentTool = core.SpawnSubagentTool
 
 	Run          = core.Run
+	Steer        = core.Steer
+	CancelSteer  = core.CancelSteer
 	Stop         = core.Stop
 	StopRun      = core.StopRun
 	DeleteThread = core.DeleteThread

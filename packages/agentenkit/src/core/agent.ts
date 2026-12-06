@@ -4,7 +4,9 @@ import type { ExecuteInput } from './engine.js';
 import type {
   AgentHandle,
   AgentKind,
+  CancelSteerInput,
   GenerateTextAgentSpec,
+  SteerInput,
   ProviderOptions,
   RunInput,
   StreamTextAgentSpec,
@@ -13,6 +15,7 @@ import type {
 import { execute, executeWithPolicy } from './engine.js';
 import { run } from './run.js';
 import { stop } from './stop.js';
+import { cancelSteer, steer } from './steer.js';
 
 /** The registry entry behind a handle: the bound generation flavor, the
  *  spec-level defaults the engine reads, and the user's generation args
@@ -59,6 +62,8 @@ function createHandle(scope: ScopeFn, agent: RegisteredAgent, lookup: AgentLooku
       executeWithPolicy(scope(input.state, input.runId), agent, input, policy),
     run: (input: RunInput) => run(scope(input.state), agent, input),
     stop: (threadId: string, state?: AgentRunState) => stop(scope(state), threadId, { agent: lookup }),
+    steer: (input: SteerInput) => steer(scope(input.state), agent, input),
+    cancelSteer: (input: CancelSteerInput) => cancelSteer(scope(input.state), input),
   };
 }
 

@@ -1,0 +1,25 @@
+[
+  {
+    "name": "a finished job with a JSON result",
+    "part": {
+      "type": "park-result", "toolCallId": "c1", "toolName": "render", "status": "finished",
+      "result": { "url": "https://cdn/x.mp4", "frames": 24 }
+    },
+    "text": "[Background job c1 (render) finished] {\"url\":\"https://cdn/x.mp4\",\"frames\":24}"
+  },
+  {
+    "name": "a finished job with a string result",
+    "part": { "type": "park-result", "toolCallId": "c2", "toolName": "render", "status": "finished", "result": "all done" },
+    "text": "[Background job c2 (render) finished] all done"
+  },
+  {
+    "name": "a denied job",
+    "part": { "type": "park-result", "toolCallId": "c3", "toolName": "deploy", "status": "denied", "result": { "denied": true } },
+    "text": "[Background job c3 (deploy) was denied] {\"denied\":true}"
+  },
+  {
+    "name": "a timed out job",
+    "part": { "type": "park-result", "toolCallId": "c4", "toolName": "render", "status": "timed_out", "result": { "timedOut": true } },
+    "text": "[Background job c4 (render) timed out] {\"timedOut\":true}"
+  }
+]

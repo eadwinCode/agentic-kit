@@ -408,8 +408,10 @@ export function mergeProviderOptions(
  *  - `redrive`: a job that found the run lock held by an older run;
  *  - `resume`: a parked run continuing after an answer (§2.5);
  *  - `expiry`: a park's own deadline (§2.5);
- *  - `reclaim`: an orphaned thread re-dispatched (§2.5). */
-export type JobKind = 'retry' | 'redrive' | 'resume' | 'expiry' | 'reclaim';
+ *  - `reclaim`: an orphaned thread re-dispatched (§2.5);
+ *  - `wake`: a poke: something is in the run's inbox (a steer message or a
+ *    detached park's result). */
+export type JobKind = 'retry' | 'redrive' | 'resume' | 'expiry' | 'reclaim' | 'wake';
 
 export interface RunJob {
   threadId: string;
@@ -701,6 +703,13 @@ export interface AgentConfig {
    *  an agent spec overrides this, and a run input overrides both, per
    *  provider namespace. */
   providerOptions?: ProviderOptions;
+  /** The most steer messages that may wait at once on a thread. A steer past
+   *  it is refused with `inbox_full`. Default 20. */
+  steerInboxMax: number;
+  /** What a detached park's result does when it arrives after its run
+   *  ended. `'wait'` (the default): it waits in the inbox and goes with the
+   *  user's next message. `'wake'`: it starts a new run on its own. */
+  detachedResults: 'wait' | 'wake';
 }
 
 /** What `billingPreCheck` receives: the thread about to run, the run's state
@@ -714,8 +723,9 @@ export interface BillingCheck {
   /** When the check runs. `dispatch` is inside `run`, before anything is
    *  written: a refusal means the run never exists. `pickup` is when a worker
    *  takes the job (a first dispatch, a retry, a resume): a refusal fails the
-   *  run. */
-  stage: 'dispatch' | 'pickup';
+   *  run. `steer` is inside `steer`, before the message is saved: a refusal
+   *  means the message never reaches the run. */
+  stage: 'dispatch' | 'pickup' | 'steer';
   /** The caps the job carries, at pickup only. The check may LOWER either and
    *  the segment runs with the lowered cap; raising is ignored. */
   budget?: RunBudget;
@@ -769,6 +779,8 @@ export const DEFAULT_CONFIG: AgentConfig = {
   sandboxKeepOnPark: false,
   sandboxDefaults: {},
   sandboxStateDir: '.agentenkit',
+  steerInboxMax: 20,
+  detachedResults: 'wait',
 };
 
 export function resolveConfig(partial?: Partial<AgentConfig>): AgentConfig {
@@ -800,13 +812,16 @@ export function resolveConfig(partial?: Partial<AgentConfig>): AgentConfig {
       `Invalid config: runRedriveDelaySeconds (${config.runRedriveDelaySeconds}) must be a non-negative integer`,
     );
   }
-  for (const key of ['streamGraceMs', 'streamTtlMs', 'streamFlushEvents', 'builtinToolResultCapChars', 'sandboxIdleTtlMs', 'sandboxMaxLifetimeMs'] as const) {
+  for (const key of ['streamGraceMs', 'streamTtlMs', 'streamFlushEvents', 'builtinToolResultCapChars', 'sandboxIdleTtlMs', 'sandboxMaxLifetimeMs', 'steerInboxMax'] as const) {
     if (!Number.isInteger(config[key]) || config[key] < 1) {
       throw new Error(`Invalid config: ${key} (${config[key]}) must be an integer of at least 1`);
     }
   }
   if (config.sandboxScope !== 'thread' && config.sandboxScope !== 'run') {
     throw new Error(`Invalid config: sandboxScope (${JSON.stringify(config.sandboxScope)}) must be "thread" or "run"`);
+  }
+  if (config.detachedResults !== 'wait' && config.detachedResults !== 'wake') {
+    throw new Error(`Invalid config: detachedResults (${JSON.stringify(config.detachedResults)}) must be "wait" or "wake"`);
   }
   if (!config.sandboxStateDir) config.sandboxStateDir = DEFAULT_CONFIG.sandboxStateDir;
   for (const key of ['stepTimeoutMs', 'segmentTimeoutMs', 'maxQueueWaitMs', 'maxQueueDepth', 'streamFlushMs'] as const) {

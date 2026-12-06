@@ -98,6 +98,15 @@ export interface StepFinishedEvent {
   usage: StreamUsage;
 }
 
+/** The main agent's model call was cut to read a steer message. Nothing of
+ *  the step is saved, so a client drops what the step streamed. It comes in
+ *  order with that text, so no piece of the cut step lands after it. */
+export interface StepInterruptedEvent {
+  type: 'STEP_INTERRUPTED';
+  /** 1-based: the step that was cut. */
+  step: number;
+}
+
 export interface MessageAppendedEvent {
   type: 'MESSAGE_APPENDED';
   message: {
@@ -126,6 +135,9 @@ export interface InputRequiredEvent {
   resume?: unknown;
   reason: string;
   expiresAt?: string;
+  /** The park may be detached when the user sends a new message: the run
+   *  goes on and the job's result comes back later as a notice. */
+  detachable?: boolean;
 }
 
 export interface SubagentStartedEvent {
@@ -188,6 +200,7 @@ export type StreamEvent =
   | ToolCallResultEvent
   | SourceEvent
   | StepFinishedEvent
+  | StepInterruptedEvent
   | MessageAppendedEvent
   | InputRequiredEvent
   | SubagentStartedEvent

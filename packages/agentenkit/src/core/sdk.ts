@@ -14,6 +14,7 @@
  *  which SDK version is installed. */
 
 import { InvalidToolInputError, NoSuchToolError } from 'ai';
+import { parkResultText } from './messages.js';
 
 type Part = Record<string, any>;
 type Message = { role: string; content: unknown; [key: string]: unknown };
@@ -98,6 +99,9 @@ function toModelPart(raw: unknown): unknown {
         },
       };
     }
+    // A detached park's result: the model reads it as one line of text.
+    case 'park-result':
+      return { type: 'text', text: parkResultText(p) };
     case 'redacted-reasoning': {
       const { data, type: _t, ...rest } = p;
       return {

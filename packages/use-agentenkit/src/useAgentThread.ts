@@ -9,20 +9,35 @@ import {
   type ResolvedConfig,
 } from './config.js';
 import { mergeConfig, useAgentRunConfig } from './context.js';
-import { isToolError, isToolParked, messageToEntries, messageToEntry, stateActivity, toolCallOutcomes, toolCallResults } from './format.js';
+import {
+  contentToParts,
+  contentToText,
+  isToolError,
+  isToolParked,
+  messageToEntries,
+  messageToEntry,
+  stateActivity,
+  toolCallOutcomes,
+  toolCallResults,
+} from './format.js';
 import { formatCursor, streamItemEvents } from './frames.js';
 import type {
   AgentActivity,
   AgentState,
   Attachment,
+  BackgroundJob,
   ChatEntry,
   ConnectionState,
   EntryPart,
   MessageRole,
   FollowFrame,
   PendingInput,
+  QueuedMessage,
+  ReturnedMessage,
   RunResult,
   SnapshotMessage,
+  SteerMode,
+  SteerResult,
   StreamEvent,
   SubagentStatus,
   SubagentView,
@@ -61,17 +76,49 @@ export interface UseAgentThread {
    *  says so here, rather than marking the thread FAILED. Cleared by the next
    *  send that is accepted. */
   error: string | null;
+  /** Messages sent while a run was going, waiting for the run to take
+   *  them, oldest first. The sender's own copy shows at once with status
+   *  `sending`. A message leaves the list when the run takes it (it then
+   *  shows in `entries`) or when it is cancelled. */
+  queuedMessages: QueuedMessage[];
+  /** Queued messages the run never took, because it was stopped or failed.
+   *  Kept so the app can offer to send them again; `dismissReturned`
+   *  clears them. */
+  returnedMessages: ReturnedMessage[];
+  /** Tools that stepped aside so the run could go on (detached parks). A job
+   *  stays here until the run has taken its result. */
+  backgroundJobs: BackgroundJob[];
   loadThreads: () => Promise<void>;
   loadUsage: (threadId?: string) => Promise<void>;
   newThread: () => void;
   selectThread: (threadId: string) => void;
   deleteThread: (threadId: string) => Promise<boolean>;
   /** Refused, with `error` set, while a run is queued, running or waiting on
-   *  an approval, or while an earlier send is still in flight. */
+   *  an approval, or while an earlier send is still in flight. With
+   *  `whenBusy` set to `queue` or `interrupt`, a send while a run is going
+   *  is steered into that run instead (see `steer`). */
   run: (prompt: string, options?: RunOptions) => Promise<RunResult>;
+  /** Send a message to the run that is going. By default it waits for the
+   *  end of the current step; `interrupt: true` cuts the step. Refused, with
+   *  `error` set, when the thread has no run going. */
+  steer: (text: string, options?: SteerOptions) => Promise<SteerResult>;
+  /** Take back a queued message the run has not taken yet. False when the
+   *  run already took it, or on a transport failure. */
+  cancelQueued: (messageId: string) => Promise<boolean>;
+  /** Forget a returned message, or all of them when no id is given. */
+  dismissReturned: (messageId?: string) => void;
   /** False on refusal or transport failure; activity.detail explains why. */
   stop: () => Promise<boolean>;
   respondToInput: (toolCallId: string, approved: boolean, payload?: unknown) => Promise<boolean>;
+}
+
+export interface SteerOptions {
+  /** Cut the step that is running, rather than wait for its end. */
+  interrupt?: boolean;
+  /** Images sent with the message. */
+  attachments?: Attachment[];
+  /** Anything else the steer route accepts — merged into the request body. */
+  [key: string]: unknown;
 }
 
 export interface RunOptions {
@@ -204,8 +251,23 @@ const PLATFORM_TYPES: ReadonlySet<string> = new Set([
   'HITL_RESPONSE', 'MESSAGE_APPENDED', 'MESSAGES_DROPPED', 'CONTEXT_COMPACTED', 'SUBAGENT_STARTED',
   'SUBAGENT_CHUNK', 'SUBAGENT_COMPLETED', 'SUBAGENT_FAILED', 'TEXT_RESULT', 'THREAD_DELETED', 'HEARTBEAT',
   'RUN_REFUSED', 'TOKEN_BUDGET_EXHAUSTED', 'COST_BUDGET_EXHAUSTED', 'RUN_STARTED', 'RUN_ENDED',
-  'RECORD_CHANGED', 'SNAPSHOT',
+  'RECORD_CHANGED', 'SNAPSHOT', 'MESSAGE_QUEUED', 'MESSAGE_STEERED', 'MESSAGE_UNQUEUED', 'PARK_DETACHED',
+  'PARK_RESULT_QUEUED', 'PARK_RESULT_DELIVERED', 'STEP_INTERRUPTED',
 ]);
+
+/** A fresh id for a message this client sends. The server echoes it back,
+ *  so the real message can replace exactly this client's own copy. */
+function newClientMessageId(): string {
+  return `cm-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+/** The parts a message this client sends shows with: its text, then its
+ *  images. */
+function sentParts(text: string, attachments: readonly Attachment[] | undefined): EntryPart[] {
+  const parts: EntryPart[] = text ? [{ type: 'text', text }] : [];
+  for (const a of attachments ?? []) parts.push({ type: 'image', image: a.url, mimeType: a.mediaType });
+  return parts;
+}
 
 export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThread {
   const { initialThreadId, ...config } = options;
@@ -238,6 +300,21 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
   const [currentRun, setCurrentRun] = useState<ThreadRun | null>(null);
   const [connection, setConnection] = useState<ConnectionState>('connecting');
   const [error, setError] = useState<string | null>(null);
+  const [queuedMessages, setQueuedMessages] = useState<QueuedMessage[]>([]);
+  const [returnedMessages, setReturnedMessages] = useState<ReturnedMessage[]>([]);
+  const [backgroundJobs, setBackgroundJobs] = useState<BackgroundJob[]>([]);
+  /** The queue as last set. Kept beside the state so an event can read the
+   *  item it moves (to `returnedMessages`) in the same pass. */
+  const queuedRef = useRef<QueuedMessage[]>([]);
+  const updateQueued = useCallback((fn: (prev: QueuedMessage[]) => QueuedMessage[]) => {
+    const next = fn(queuedRef.current);
+    if (next === queuedRef.current) return;
+    queuedRef.current = next;
+    setQueuedMessages(next);
+  }, []);
+  /** What each park asked, by tool call id, so a job that steps aside can
+   *  keep its arguments and reason. */
+  const parkInfo = useRef<Map<string, { arguments: unknown; reason: string }>>(new Map());
   /** Bumped to read the thread again and open a new stream after the old one
    *  closed for good. */
   const [reloadKey, setReloadKey] = useState(0);
@@ -344,6 +421,11 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
     setUsage(null);
     setCurrentRun(null);
     setError(null);
+    queuedRef.current = [];
+    setQueuedMessages([]);
+    setReturnedMessages([]);
+    setBackgroundJobs([]);
+    parkInfo.current = new Map();
   }, []);
 
   /** One place where the caller's headers and fetch are applied. */
@@ -700,9 +782,13 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
                     arguments: p.arguments,
                     reason,
                     ...(p.expiresAt ? { expiresAt: p.expiresAt } : {}),
+                    ...(p.detachable === true ? { detachable: true } : {}),
                   },
                 ],
           );
+          if (typeof p.toolCallId === 'string') {
+            parkInfo.current.set(p.toolCallId, { arguments: p.arguments, reason });
+          }
           // The child that asked is suspended, not working.
           if (p.agentId) {
             setSubagents((prev) =>
@@ -717,8 +803,111 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
         case 'INPUT_EXPIRED':
           // Only this request expired; any sibling approval is still open.
           setPendingInputs((prev) => prev.filter((r) => r.toolCallId !== p.toolCallId));
-          setActivity({ phase: 'failed', label: labels.approvalExpired });
+          // A park closed because the user sent a message is not a failure:
+          // the run goes on with that message.
+          if (p.reason !== 'steered') setActivity({ phase: 'failed', label: labels.approvalExpired });
           break;
+
+        // A message sent during the run now waits for the run to take it.
+        // The sender's own copy is found by the id it gave the message.
+        case 'MESSAGE_QUEUED': {
+          if (typeof p.messageId !== 'string') break;
+          const clientMessageId = typeof p.clientMessageId === 'string' ? p.clientMessageId : undefined;
+          const item: QueuedMessage = {
+            messageId: p.messageId,
+            ...(clientMessageId ? { clientMessageId } : {}),
+            ...(typeof p.runId === 'string' ? { runId: p.runId } : {}),
+            mode: p.mode === 'interrupt' ? 'interrupt' : 'queue',
+            text: contentToText(p.content, format),
+            parts: contentToParts(p.content),
+            ...(typeof p.queuedAt === 'string' ? { queuedAt: p.queuedAt } : {}),
+            status: 'queued',
+          };
+          updateQueued((prev) => {
+            if (prev.some((m) => m.messageId === item.messageId)) return prev;
+            const own = clientMessageId ? prev.findIndex((m) => m.clientMessageId === clientMessageId) : -1;
+            if (own === -1) return [...prev, item];
+            const next = [...prev];
+            next[own] = item;
+            return next;
+          });
+          break;
+        }
+
+        // The run took the message. It shows in the conversation through its
+        // own MESSAGE_APPENDED, which comes first.
+        case 'MESSAGE_STEERED':
+          updateQueued((prev) => prev.filter((m) => m.messageId !== p.messageId));
+          break;
+
+        // The message left the queue without being taken. One the user
+        // cancelled is simply gone; one the run dropped (it stopped or
+        // failed) is kept so the app can offer it again.
+        case 'MESSAGE_UNQUEUED': {
+          const item = queuedRef.current.find((m) => m.messageId === p.messageId);
+          updateQueued((prev) => prev.filter((m) => m.messageId !== p.messageId));
+          if (!item || p.reason === 'cancelled') break;
+          const reason = typeof p.reason === 'string' && p.reason ? p.reason : 'stopped';
+          setReturnedMessages((prev) =>
+            prev.some((m) => m.messageId === item.messageId) ? prev : [...prev, { ...item, reason }],
+          );
+          break;
+        }
+
+        // A park stepped aside so the run could go on: it is no longer
+        // something the run waits on, but a job whose result comes later.
+        case 'PARK_DETACHED': {
+          if (typeof p.toolCallId !== 'string') break;
+          setPendingInputs((prev) => prev.filter((r) => r.toolCallId !== p.toolCallId));
+          const asked = parkInfo.current.get(p.toolCallId);
+          const job: BackgroundJob = {
+            toolCallId: p.toolCallId,
+            toolName: String(p.toolName ?? 'tool'),
+            ...(typeof p.runId === 'string' ? { runId: p.runId } : {}),
+            ...(typeof p.expiresAt === 'string' ? { expiresAt: p.expiresAt } : {}),
+            status: 'running',
+            ...(asked ? { arguments: asked.arguments, reason: asked.reason } : {}),
+          };
+          setBackgroundJobs((prev) => (prev.some((j) => j.toolCallId === job.toolCallId) ? prev : [...prev, job]));
+          break;
+        }
+
+        // The job's result arrived. It waits for the run to take it.
+        case 'PARK_RESULT_QUEUED': {
+          if (typeof p.toolCallId !== 'string') break;
+          const status = p.status === 'denied' || p.status === 'timed_out' ? p.status : 'finished';
+          setBackgroundJobs((prev) =>
+            prev.some((j) => j.toolCallId === p.toolCallId)
+              ? prev.map((j) => (j.toolCallId === p.toolCallId ? { ...j, status } : j))
+              : [
+                  ...prev,
+                  {
+                    toolCallId: p.toolCallId,
+                    toolName: String(p.toolName ?? 'tool'),
+                    ...(typeof p.runId === 'string' ? { runId: p.runId } : {}),
+                    status,
+                  },
+                ],
+          );
+          break;
+        }
+
+        // The run took the result; its notice shows in the conversation.
+        case 'PARK_RESULT_DELIVERED':
+          setBackgroundJobs((prev) => prev.filter((j) => j.toolCallId !== p.toolCallId));
+          break;
+
+        // The step that was running was cut to read a new message. Nothing
+        // of it was saved, so what it streamed goes: else its half answer
+        // would run into the next step's text. A subagent's card stays.
+        case 'STEP_INTERRUPTED': {
+          const floor = committedSerial.current;
+          setEntries((prev) =>
+            prev.filter((e) => e.id.startsWith('live:subagent:') || liveSerialOf(e.id) <= floor),
+          );
+          setActivity({ phase: 'thinking', label: labels.thinking });
+          break;
+        }
 
         case 'SUBAGENT_STARTED': {
           setActivity({ phase: 'tool-call', label: labels.subagentWorking, detail: p.name });
@@ -782,7 +971,7 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
           break;
       }
     },
-    [flushDeltas, loadThreads, loadUsage, newThread, queueDelta, setActivity],
+    [flushDeltas, loadThreads, loadUsage, newThread, queueDelta, setActivity, updateQueued],
   );
 
   /** One item from a run stream. A new stream starts its own cursor; an
@@ -896,6 +1085,12 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
       for (const view of byAgent.values()) if (view.text) view.text += '\n';
       setSubagents([...byAgent.values()]);
       setPendingInputs([]);
+      // The queue and the jobs are rebuilt from the record entries below:
+      // the active run's, and those of jobs whose result is not taken yet. A message this client is still sending is kept: the server
+      // has not answered for it yet. Returned messages stay until the app
+      // dismisses them.
+      updateQueued((prev) => prev.filter((m) => m.status === 'sending'));
+      setBackgroundJobs([]);
       void loadUsage(forThread);
       // The latest run's clocks. An end this client already saw on the
       // wire stands over a snapshot that does not carry it yet.
@@ -927,7 +1122,7 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
       if (snapshot.stream?.end) setActivity(stateActivity(snapshot.thread.state, cfg.labels));
       lastSeqRef.current = Math.max(lastSeqRef.current, snapshot.lastEventSeq);
     },
-    [applyEvent, applyStreamItem, flushDeltas, loadUsage, setActivity],
+    [applyEvent, applyStreamItem, flushDeltas, loadUsage, setActivity, updateQueued],
   );
 
   /** Where the hook is, as the server reads it. */
@@ -1074,15 +1269,128 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
     };
   }, [applyFrame, clearThreadState, cursor, flushDeltas, hydrate, request, setActivity, threadId, reloadKey]);
 
+  const steer = useCallback(
+    async (text: string, options: SteerOptions = {}): Promise<SteerResult> => {
+      const cfg = cfgRef.current;
+      const { interrupt, attachments, ...rest } = options;
+      const target = threadRef.current;
+      if (!target) {
+        setError(cfg.labels.steerNoThread);
+        return { accepted: false, error: cfg.labels.steerNoThread, reason: 'no_active_run' };
+      }
+      const mode: SteerMode = interrupt ? 'interrupt' : 'queue';
+      // The sender sees its message in the queue at once. The server's
+      // MESSAGE_QUEUED, or its answer, swaps in the real id.
+      const clientMessageId = newClientMessageId();
+      const optimisticId = `optimistic:queued:${clientMessageId}`;
+      updateQueued((prev) => [
+        ...prev,
+        { messageId: optimisticId, clientMessageId, mode, text, parts: sentParts(text, attachments), status: 'sending' },
+      ]);
+      try {
+        const response = await postJson(cfg.baseUrl + cfg.routes.steer, {
+          threadId: target,
+          prompt: text,
+          mode,
+          clientMessageId,
+          ...(attachments ? { attachments } : {}),
+          ...rest,
+        });
+        const data = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+        if (!response.ok || !data?.accepted) {
+          throw new RunRefused(refusal(response, data, `${cfg.labels.steerFailed} (${response.status})`));
+        }
+        const accepted = data as unknown as SteerResult;
+        if (threadRef.current === target) {
+          setError(null);
+          // Only a copy still waiting for this answer is touched: the
+          // stream may already have named it, or the run taken it.
+          updateQueued((prev) =>
+            prev.map((m) =>
+              m.messageId === optimisticId
+                ? {
+                    ...m,
+                    messageId: accepted.messageId ?? m.messageId,
+                    ...(accepted.runId ? { runId: accepted.runId } : {}),
+                    mode: accepted.mode ?? m.mode,
+                    status: 'queued',
+                  }
+                : m,
+            ),
+          );
+        }
+        return accepted;
+      } catch (err) {
+        const why = err instanceof Error ? err.message : String(err);
+        if (threadRef.current === target) {
+          updateQueued((prev) => prev.filter((m) => m.messageId !== optimisticId));
+          setError(why);
+        }
+        const refused = err instanceof RunRefused ? err.result : {};
+        return { ...refused, accepted: false, threadId: target, error: why };
+      }
+    },
+    [postJson, updateQueued],
+  );
+
+  const cancelQueued = useCallback(
+    async (messageId: string) => {
+      const target = threadRef.current;
+      if (!target) return false;
+      const cfg = cfgRef.current;
+      try {
+        // A message the server has not confirmed has no id it knows.
+        if (messageId.startsWith('optimistic:')) throw new Error(cfg.labels.cancelQueuedFailed);
+        const response = await postJson(cfg.baseUrl + cfg.routes.cancelSteer, { threadId: target, messageId });
+        await checkControlResponse(response, 'accepted', cfg.labels.cancelQueuedFailed);
+        if (threadRef.current === target) updateQueued((prev) => prev.filter((m) => m.messageId !== messageId));
+        return true;
+      } catch (err) {
+        if (threadRef.current === target) setActivity({
+          phase: 'failed', label: cfg.labels.cancelQueuedFailed,
+          detail: err instanceof Error ? err.message : String(err),
+        });
+        return false;
+      }
+    },
+    [postJson, setActivity, updateQueued],
+  );
+
+  const dismissReturned = useCallback((messageId?: string) => {
+    setReturnedMessages((prev) => (messageId === undefined ? [] : prev.filter((m) => m.messageId !== messageId)));
+  }, []);
+
   const run = useCallback(
     async (prompt: string, options: RunOptions = {}): Promise<RunResult> => {
       const cfg = cfgRef.current;
       const { model = cfg.defaultModel, editMessageId, attachments, ...rest } = options;
       const shown = shownRef.current;
+      let busy = ACTIVE.includes(shown.agentState);
+
+      // Opted in: a send while a run is going goes to that run. An edit
+      // cannot: it would rewrite turns the run is reading.
+      if (busy && cfg.whenBusy !== 'refuse' && !editMessageId && threadRef.current) {
+        const steered = await steer(prompt, { ...rest, interrupt: cfg.whenBusy === 'interrupt', attachments });
+        if (steered.accepted) {
+          return {
+            accepted: true,
+            threadId: steered.threadId ?? threadRef.current,
+            ...(steered.runId ? { runId: steered.runId } : {}),
+            steered: true,
+            ...(steered.messageId ? { messageId: steered.messageId } : {}),
+          };
+        }
+        // The run ended while the message was on its way: start a new one.
+        if (steered.reason !== 'no_active_run') {
+          const { accepted: _accepted, mode: _mode, messageId: _messageId, ...why } = steered;
+          return { ...why, accepted: false, threadId: threadRef.current };
+        }
+        busy = false;
+      }
 
       // One run at a time: a send while one is going would wipe its approval
       // cards, and two fast sends on a new thread would make two threads.
-      if (sending.current || ACTIVE.includes(shown.agentState)) {
+      if (sending.current || busy) {
         setError(cfg.labels.runBusy);
         return { accepted: false, threadId: threadRef.current, error: cfg.labels.runBusy };
       }
@@ -1095,16 +1403,13 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
 
       // Named here, echoed back on the turn's MESSAGE_APPENDED, so the real
       // message replaces exactly this optimistic one.
-      const clientMessageId = `cm-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      const clientMessageId = newClientMessageId();
       setEntries((prev) => {
         // An edit replaces that turn and everything it led to, mirroring what
         // the server is about to do to the durable history.
         const at = editMessageId ? prev.findIndex((e) => e.id === editMessageId) : -1;
         const kept = at === -1 ? prev : prev.slice(0, at);
-        const parts: EntryPart[] = prompt ? [{ type: 'text', text: prompt }] : [];
-        for (const a of attachments ?? []) {
-          parts.push({ type: 'image', image: a.url, mimeType: a.mediaType });
-        }
+        const parts = sentParts(prompt, attachments);
         return [
           ...kept,
           { id: `optimistic:user:${clientMessageId}`, kind: 'text', role: 'user', text: prompt, parts },
@@ -1161,7 +1466,7 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
         sending.current = false;
       }
     },
-    [loadThreads, postJson, setActivity],
+    [loadThreads, postJson, setActivity, steer],
   );
 
   const stop = useCallback(async () => {
@@ -1226,12 +1531,18 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
     currentRun,
     connection,
     error,
+    queuedMessages,
+    returnedMessages,
+    backgroundJobs,
     loadThreads,
     loadUsage,
     newThread,
     selectThread,
     deleteThread,
     run,
+    steer,
+    cancelQueued,
+    dismissReturned,
     stop,
     respondToInput,
   };

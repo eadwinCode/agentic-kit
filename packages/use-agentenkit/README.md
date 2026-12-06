@@ -51,6 +51,8 @@ With no config it calls the default routes below. Nothing else is assumed.
 | `run` | POST | `/api/agent/run` | `{ threadId?, prompt, model, editMessageId? }` |
 | `stop` | POST | `/api/agent/control` | `{ threadId }` |
 | `respond` | POST | `/api/agent/respond` | `{ threadId, toolCallId, approved, payload? }` |
+| `steer` | POST | `/api/agent/steer` | `{ threadId, prompt, mode, clientMessageId, attachments? }` |
+| `cancelSteer` | POST | `/api/agent/steer/cancel` | `{ threadId, messageId }` |
 | `stream` | GET (SSE) | `/api/agent/stream` | `?threadId=&since=` |
 | `history` | GET | `/api/agent/history` | `?threadId=` |
 | `usage` | GET | `/api/agent/usage` | `?threadId=` |
@@ -161,14 +163,23 @@ without the text. Anthropic extended thinking and DeepSeek R1 do send it.
 
 State: `threadId`, `entries`, `agentState`, `activity`, `historyLoading`,
 `pendingInputs`, `subagents`, `threads`, `threadsLoading`, `usage`,
-`currentRun`.
+`currentRun`, `queuedMessages`, `returnedMessages`, `backgroundJobs`.
 
 `currentRun` is the thread's latest run with its clocks, `{ id, startedAt?,
 endedAt? }`, for a "running for" timer. It is hydrated from the snapshot and
 then kept from `STATE_CHANGE` alone, so it never costs a history request.
 
-Actions: `run`, `stop`, `respondToInput`, `newThread`, `selectThread`,
-`deleteThread`, `loadThreads`, `loadUsage`.
+Actions: `run`, `steer`, `cancelQueued`, `dismissReturned`, `stop`,
+`respondToInput`, `newThread`, `selectThread`, `deleteThread`, `loadThreads`,
+`loadUsage`.
+
+`steer(text, { interrupt? })` sends a message to the run that is going: it is
+read at the next step, or at once with `interrupt: true`. It shows in
+`queuedMessages` until the run takes it. A message the run never took (it
+stopped or failed) moves to `returnedMessages`, so the app can offer it back.
+`backgroundJobs` lists tools that stepped aside so the run could go on. Set
+`whenBusy: 'queue'` to make `run()` steer instead of refuse while a run is
+going. See [Run steering](https://eadwincode.github.io/agentic-kit/steering).
 
 `stop()` and `respondToInput()` return a boolean: `true` confirms delivery;
 `false` reports refusal or transport failure through `activity.label` and

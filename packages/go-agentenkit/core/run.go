@@ -51,7 +51,20 @@ func IsActive(state ports.ExecutionState) bool {
 // queue (§2.8). It accepts no execution responsibility whatsoever; the queue
 // does the rest, and the job dispatches back to THIS handle. The worker that
 // picks the job up moves the thread to RUNNING.
-func Run(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgent, input ports.RunInput) (result ports.RunResult, runErr error) {
+func Run(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgent, input ports.RunInput) (ports.RunResult, error) {
+	return run(ctx, deps, agent, input, false)
+}
+
+// run is Run. fromInbox starts a run that answers what waits in the thread's
+// inbox (see inboxLook): it has no prompt of its own, so no user turn is
+// appended at dispatch; its segment start takes the inbox instead.
+func run(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgent, input ports.RunInput, fromInbox bool) (result ports.RunResult, runErr error) {
+	if fromInbox {
+		input.Prompt, input.Attachments, input.EditMessageID, input.IfActive = "", nil, "", ""
+	}
+	if input.IfActive != "" && input.IfActive != ports.SteerModeQueue && input.IfActive != ports.SteerModeInterrupt {
+		return ports.RunResult{Accepted: false, ThreadID: input.ThreadID, Error: `IfActive must be "", "queue" or "interrupt"`, Reason: ports.RefusedBadInput}, nil
+	}
 	// Model resolution order (§3.1): run input → spec default → DefaultModel
 	model := input.Model
 	if model == "" {
@@ -94,7 +107,21 @@ func Run(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgent, i
 	}
 	initialState := thread.State
 	if IsActive(ports.ExecutionState(state)) || IsActive(thread.State) {
-		return refuseFor(ports.RefusedActiveRun, "Thread has an active run")
+		// An edit cannot be steered: it rewrites turns the run is using.
+		if input.IfActive == "" || input.EditMessageID != "" {
+			return refuseFor(ports.RefusedActiveRun, "Thread has an active run")
+		}
+		steered, err := Steer(ctx, deps, agent, ports.SteerInput{
+			ThreadID: threadID, Prompt: input.Prompt, Attachments: input.Attachments, Mode: input.IfActive,
+			ClientMessageID: input.ClientMessageID, State: input.State,
+		})
+		if err != nil {
+			return ports.RunResult{}, err
+		}
+		return ports.RunResult{
+			Accepted: steered.Accepted, ThreadID: threadID, RunID: steered.RunID, State: thread.State,
+			Error: steered.Error, Reason: steered.Reason, Steered: true, MessageID: steered.MessageID,
+		}, nil
 	}
 
 	// Billing pre-execution check (§4), a user-injected hook. A refusal is
@@ -104,9 +131,7 @@ func Run(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgent, i
 	if deps.Config.BillingPreCheck != nil {
 		check := ports.BillingCheck{
 			ThreadID: threadID, State: input.State, Stage: ports.BillingAtDispatch,
-			PublishEvent: func(ctx context.Context, typ string, payload any, durable bool) (ports.AgentEvent, error) {
-				return PublishEvent(ctx, deps, threadID, typ, payload, PublishOptions{Durable: durable})
-			},
+			PublishEvent: billingPublisher(deps, threadID),
 		}
 		if err := deps.Config.BillingPreCheck(ctx, check); err != nil {
 			_ = PublishNotice(ctx, deps, threadID, "RUN_REFUSED", map[string]any{"reason": "billing", "error": err.Error()})
@@ -257,24 +282,21 @@ func Run(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgent, i
 		}
 	}
 
-	userMessage, err := deps.Storage.Messages.Append(ctx, threadID, ports.NewMessage{
-		Role: ports.RoleUser, Content: UserContent(input.Prompt, input.Attachments),
-	})
-	if err != nil {
-		return ports.RunResult{}, err
-	}
-	// The user's turn goes on the bus like everything else (§2.2). Without it
-	// a second client watching the same thread sees the reply stream in with
-	// no question in front of it.
-	appended := map[string]any{
-		"id": userMessage.ID, "role": userMessage.Role, "content": userMessage.Content,
-		"agentId": nullable(userMessage.AgentID), "createdAt": userMessage.CreatedAt,
-	}
-	if input.ClientMessageID != "" {
-		appended["clientMessageId"] = input.ClientMessageID // the sender's own name for it
-	}
-	if _, err := Publish(ctx, deps, threadID, "MESSAGE_APPENDED", appended); err != nil {
-		return ports.RunResult{}, err
+	// A run from the inbox has no turn of its own: its segment start takes
+	// the inbox's.
+	if !fromInbox {
+		userMessage, err := deps.Storage.Messages.Append(ctx, threadID, ports.NewMessage{
+			Role: ports.RoleUser, Content: UserContent(input.Prompt, input.Attachments),
+		})
+		if err != nil {
+			return ports.RunResult{}, err
+		}
+		// The user's turn goes on the bus like everything else (§2.2). Without
+		// it a second client watching the same thread sees the reply stream in
+		// with no question in front of it.
+		if err := publishAppended(ctx, deps, threadID, userMessage, input.ClientMessageID); err != nil {
+			return ports.RunResult{}, err
+		}
 	}
 
 	if active, err := dispatchActive(ctx, deps, threadID, runID); err != nil {

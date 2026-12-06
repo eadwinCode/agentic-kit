@@ -78,6 +78,11 @@ func StopRun(ctx context.Context, deps ports.RuntimePorts, threadID string, opts
 			return ports.StopResult{}, err
 		}
 	}
+	// A message sent to the stopped run never reaches it. A detached park's
+	// result stays: it goes with the user's next message.
+	if err := unqueueMessages(ctx, deps, threadID, "stopped"); err != nil {
+		Logger(deps).Warn("stop: waiting messages not unqueued", "thread", threadID, "err", err)
+	}
 	return ports.StopResult{Accepted: true}, nil
 }
 
@@ -140,33 +145,46 @@ func closeOpenParks(ctx context.Context, deps ports.RuntimePorts, threadID strin
 	result := map[string]any{"cancelled": true, "reason": "stopped"}
 	closed := map[string]bool{} // two parks in one child share its frames
 	for _, p := range open {
-		frames := p.Frames
-		if p.Landed {
-			// Its own call has its result already; only the levels above wait.
-			frames = frames[p.ResumeFrame:]
-		} else {
-			if _, err := deps.Storage.Messages.Append(ctx, threadID, ports.NewMessage{
-				Role: ports.RoleTool, AgentID: p.AgentID, Content: ToolResultContent(p.ToolCallID, p.ToolName, result),
-			}); err != nil {
-				return err
-			}
-			if p.Nested != nil {
-				recordStoppedRun(ctx, deps, p.Nested.AgentID, time.Now())
-			}
+		if err := closePark(ctx, deps, threadID, p, result, result, closed); err != nil {
+			return err
 		}
-		for _, f := range frames {
-			if closed[f.ToolCallID] {
-				continue
-			}
+	}
+	return nil
+}
+
+// closePark answers one open park with result, and every call waiting on it
+// one level up with frameResult (§2.7), whose run records end CANCELLED.
+// closed holds the frames already answered, so two parks in one child do
+// not answer its frames twice; nil answers them all.
+func closePark(ctx context.Context, deps ports.RuntimePorts, threadID string, p PendingHitl, result, frameResult any, closed map[string]bool) error {
+	frames := p.Frames
+	if p.Landed {
+		// Its own call has its result already; only the levels above wait.
+		frames = frames[p.ResumeFrame:]
+	} else {
+		if _, err := deps.Storage.Messages.Append(ctx, threadID, ports.NewMessage{
+			Role: ports.RoleTool, AgentID: p.AgentID, Content: ToolResultContent(p.ToolCallID, p.ToolName, result),
+		}); err != nil {
+			return err
+		}
+		if p.Nested != nil {
+			recordStoppedRun(ctx, deps, p.Nested.AgentID, time.Now())
+		}
+	}
+	for _, f := range frames {
+		if closed[f.ToolCallID] {
+			continue
+		}
+		if closed != nil {
 			closed[f.ToolCallID] = true
-			if _, err := deps.Storage.Messages.Append(ctx, threadID, ports.NewMessage{
-				Role: ports.RoleTool, AgentID: f.AgentID, Content: ToolResultContent(f.ToolCallID, "spawnSubagent", result),
-			}); err != nil {
-				return err
-			}
-			if f.Nested != nil {
-				recordStoppedRun(ctx, deps, f.Nested.AgentID, time.Now())
-			}
+		}
+		if _, err := deps.Storage.Messages.Append(ctx, threadID, ports.NewMessage{
+			Role: ports.RoleTool, AgentID: f.AgentID, Content: ToolResultContent(f.ToolCallID, "spawnSubagent", frameResult),
+		}); err != nil {
+			return err
+		}
+		if f.Nested != nil {
+			recordStoppedRun(ctx, deps, f.Nested.AgentID, time.Now())
 		}
 	}
 	return nil

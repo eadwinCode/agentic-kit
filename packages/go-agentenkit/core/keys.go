@@ -70,6 +70,21 @@ func RedriveKey(runID string) string { return "agent:redrive:" + runID }
 // one check, not one each. It lapses on its own.
 func ResumeCheckKey(runID string) string { return "agent:resume-check:" + runID }
 
+// InboxKey is the inbox hint: something may be waiting for the thread's run
+// (a steer message, a detached park's result). Its value is a nonce. With no
+// hint there is nothing to read; the items themselves live in the thread
+// record.
+func InboxKey(threadID string) string { return "agent:inbox:" + threadID }
+
+// InterruptKey is set while an interrupt-mode steer message waits. The
+// running segment's poll sees it and cuts the model call in flight. Its
+// value is a nonce.
+func InterruptKey(threadID string) string { return "agent:interrupt:" + threadID }
+
+// InboxClaimKey says who got an inbox item: "taken:<runId>" or "cancelled".
+// Set once; the first writer wins.
+func InboxClaimKey(itemID string) string { return "agent:inbox-claim:" + itemID }
+
 // CurrentRunID is the run that owns the thread right now, or "" on a thread
 // that predates run ids. Resuming a parked run (§2.5) REUSES this: a resume
 // is the same run continuing, so it must never bump the id.

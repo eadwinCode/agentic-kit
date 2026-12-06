@@ -28,6 +28,25 @@ export const redriveKey = (scope: string) => `agent:redrive:${scope}`;
  *  each. It lapses on its own. */
 export const resumeCheckKey = (runId: string) => `agent:resume-check:${runId}`;
 
+/** The inbox hint: something may be waiting for the thread's run (a steer
+ *  message or a detached park's result). Its value is a nonce. A reader that
+ *  finds it absent skips every inbox read. */
+export const inboxKey = (threadId: string) => `agent:inbox:${threadId}`;
+
+/** Set while an interrupt is waiting for the thread's run. Its value is a
+ *  nonce. */
+export const interruptKey = (threadId: string) => `agent:interrupt:${threadId}`;
+
+/** Who got an inbox item: "taken:<runId>" or "cancelled". Written once. */
+export const inboxClaimKey = (itemId: string) => `agent:inbox-claim:${itemId}`;
+
+/** Say that something may be waiting in the thread's inbox. A producer saves
+ *  the item first and only then calls this, so a reader that sees the hint
+ *  always finds the item. */
+export async function setInboxHint(deps: RuntimePorts, threadId: string): Promise<void> {
+  await deps.kv.set(inboxKey(threadId), randomUUID(), { exSeconds: THREAD_KEY_TTL_SECONDS });
+}
+
 /** What the retry counters are keyed by: the run id, or the thread id for a
  *  legacy dispatch that has none. */
 export const counterScope = (threadId: string, runId?: string) => runId || threadId;

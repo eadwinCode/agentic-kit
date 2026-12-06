@@ -71,6 +71,7 @@ Each item also has the `offset` the store gave it.
 | `TOOL_CALL_RESULT` | `toolCallId`, `toolName`, `result` |
 | `SOURCE` | `source` — a page or document the model cited |
 | `STEP_FINISHED` | `step`, `agentId`, `finishReason`, `usage` — the step's messages are saved |
+| `STEP_INTERRUPTED` | `step` — the main agent's step was cut for a [steer message](./steering.md); nothing of it is saved, so drop what it streamed |
 | `MESSAGE_APPENDED` | `message`, `clientMessageId?` |
 | `INPUT_REQUIRED` | the park: `toolCallId`, `toolName`, `arguments`, `reason`, `expiresAt?`, … |
 | `SUBAGENT_STARTED` | `subagentId`, `name`, `depth` |
@@ -160,7 +161,8 @@ stream: { streamId, runId, items, end, offset } | null
 It is the latest segment's stream while it is open, or ended less than a
 minute ago. `items` leaves out each agent's content up to its last finished
 step, because that part is in the messages already. `offset` is where a live
-read picks up. `activeEvents` is the unfinished run's record entries, and
+read picks up. `activeEvents` is the unfinished run's record entries, plus those of
+background jobs whose result no run has taken yet, and
 `lastEventSeq` is the record's last seq.
 
 ### One run on its own

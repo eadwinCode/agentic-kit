@@ -29,6 +29,8 @@ func (s *server) routes(ui string) http.Handler {
 	mux.HandleFunc("POST /api/agent/run", s.run)
 	mux.HandleFunc("POST /api/agent/control", s.stop)
 	mux.HandleFunc("POST /api/agent/respond", s.respond)
+	mux.HandleFunc("POST /api/agent/steer", s.steer)
+	mux.HandleFunc("POST /api/agent/steer/cancel", s.cancelSteer)
 	mux.HandleFunc("GET /api/agent/stream", s.stream)
 	mux.HandleFunc("GET /api/agent/history", s.history)
 	mux.HandleFunc("GET /api/agent/usage", s.usage)
@@ -113,6 +115,59 @@ func (s *server) respond(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, statusIf(res.Delivered), res)
+}
+
+// steer sends a message to the run that is going: queued for the next step,
+// or (mode "interrupt") cutting the step that runs now.
+func (s *server) steer(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ThreadID        string                  `json:"threadId"`
+		Prompt          string                  `json:"prompt"`
+		Attachments     []agentenkit.Attachment `json:"attachments"`
+		Mode            string                  `json:"mode"`
+		ClientMessageID string                  `json:"clientMessageId"`
+	}
+	if err := decode(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"accepted": false, "error": err.Error()})
+		return
+	}
+	res, err := s.chat.Steer(r.Context(), agentenkit.SteerInput{
+		ThreadID: body.ThreadID, Prompt: body.Prompt, Attachments: body.Attachments,
+		Mode: body.Mode, ClientMessageID: body.ClientMessageID,
+	})
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	status := http.StatusAccepted
+	if !res.Accepted {
+		status = http.StatusConflict
+	}
+	writeJSON(w, status, res)
+}
+
+// cancelSteer takes back a message the run has not taken yet.
+func (s *server) cancelSteer(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ThreadID  string `json:"threadId"`
+		MessageID string `json:"messageId"`
+	}
+	if err := decode(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"accepted": false, "error": err.Error()})
+		return
+	}
+	res, err := s.chat.CancelSteer(r.Context(), agentenkit.CancelSteerInput{
+		ThreadID: body.ThreadID, MessageID: body.MessageID,
+	})
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	status := http.StatusOK
+	if !res.Accepted {
+		status = http.StatusConflict
+	}
+	writeJSON(w, status, res)
 }
 
 // stream is the SSE feed: the thread record from the cursor, then the run
