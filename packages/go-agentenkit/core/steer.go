@@ -123,7 +123,7 @@ func Steer(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgent,
 
 // CancelSteer takes back a steer message the run has not taken yet.
 func CancelSteer(ctx context.Context, deps ports.RuntimePorts, input ports.CancelSteerInput) (ports.CancelSteerResult, error) {
-	all, _, err := loadInbox(ctx, deps, input.ThreadID)
+	all, done, err := loadInbox(ctx, deps, input.ThreadID)
 	if err != nil {
 		return ports.CancelSteerResult{}, err
 	}
@@ -136,6 +136,15 @@ func CancelSteer(ctx context.Context, deps ports.RuntimePorts, input ports.Cance
 	}
 	if item == nil {
 		return ports.CancelSteerResult{Accepted: false, Error: "Message not found"}, nil
+	}
+	// Only a message still waiting can be taken back. One a run took, or one
+	// already taken back, is refused here: its claim may look stale once a
+	// newer run is the current one, and must not be claimed again.
+	switch done[input.MessageID] {
+	case "MESSAGE_UNQUEUED":
+		return ports.CancelSteerResult{Accepted: false, Error: "This message was already cancelled"}, nil
+	case "MESSAGE_STEERED":
+		return ports.CancelSteerResult{Accepted: false, Error: "The run has already taken this message"}, nil
 	}
 	current, err := CurrentRunID(ctx, deps, input.ThreadID)
 	if err != nil {
@@ -348,7 +357,8 @@ func steerMarker(raw string) (string, bool) {
 
 // parkStates reads each park's answer key once: its readiness (see
 // verdictReady), and the steer marker on it when the park is still open
-// (a segment claimed it and died before it acted).
+// (a segment claimed it and died before it acted), or when it is past its
+// deadline with a detach marker and an answer already queued.
 func parkStates(ctx context.Context, deps ports.RuntimePorts, open []PendingHitl) (readiness, markers []string, err error) {
 	readiness, markers = make([]string, len(open)), make([]string, len(open))
 	for i, p := range open {
@@ -359,8 +369,26 @@ func parkStates(ctx context.Context, deps ports.RuntimePorts, open []PendingHitl
 			}
 		}
 		readiness[i] = readinessFrom(p, raw, found, deps.Config)
-		if action, marked := steerMarker(raw); marked && readiness[i] == "open" {
+		action, marked := steerMarker(raw)
+		if !marked {
+			continue
+		}
+		if readiness[i] == "open" {
 			markers[i] = action
+			continue
+		}
+		// Past its deadline, a marked park times out, unless it was being
+		// detached and its answer is already queued as the job's result:
+		// then the detach is finished, so the model does not get both a
+		// timeout and the result.
+		if readiness[i] == "expired" && action == steerDetach {
+			_, answered, err := deps.Kv.Get(ctx, HitlDetachedKey(p.ToolCallID))
+			if err != nil {
+				return nil, nil, err
+			}
+			if answered {
+				markers[i] = action
+			}
 		}
 	}
 	return readiness, markers, nil

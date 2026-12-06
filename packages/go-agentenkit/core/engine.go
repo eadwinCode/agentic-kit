@@ -1080,6 +1080,15 @@ func Execute(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 					return taken, err
 				}
 			}
+			// A steer whose message this take got may have set its key just
+			// after the read above. With no interrupt message left waiting,
+			// that key would only cut the next call for nothing. Best-effort:
+			// a cut with nothing to take only costs a step.
+			if len(taken) > 0 {
+				if err := dropInterrupt(c, deps, threadID); err != nil {
+					Logger(deps).Warn("left-over interrupt not cleared after a take", "thread", threadID, "err", err)
+				}
+			}
 			steering.markTaken(nonce)
 			return taken, nil
 		}

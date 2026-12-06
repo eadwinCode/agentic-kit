@@ -23,13 +23,24 @@ var defaultPlaceholder = json.RawMessage(`{"status":"running","note":"This job i
 // steeredReason is why a park was let go of: the user sent a new message.
 const steeredReason = "the user sent a new message"
 
-// detachPark lets go of one park in the segment that holds the lock: its
-// call gets the placeholder as its result, and PARK_DETACHED is recorded.
-// From here LoadOpenHitls sees the call answered.
+// detachPark lets go of one park in the segment that holds the lock:
+// PARK_DETACHED is recorded, and its call gets the placeholder as its
+// result. From here LoadOpenHitls sees the call answered.
+//
+// PARK_DETACHED is written first. If the placeholder then fails, the park
+// is still open and keeps its marker, so the next segment detaches it again.
+// The other order could lose the job's result: a park with its placeholder
+// but no PARK_DETACHED is neither open nor detached.
 func detachPark(ctx context.Context, deps ports.RuntimePorts, threadID, runID string, p PendingHitl) error {
 	placeholder := p.Placeholder
 	if len(placeholder) == 0 || string(placeholder) == "null" {
 		placeholder = defaultPlaceholder
+	}
+	if _, err := Publish(ctx, deps, threadID, "PARK_DETACHED", map[string]any{
+		"toolCallId": p.ToolCallID, "toolName": p.ToolName, "runId": runID,
+		"expiresAt": p.Deadline(deps.Config),
+	}); err != nil {
+		return err
 	}
 	if _, err := deps.Storage.Messages.Append(ctx, threadID, ports.NewMessage{
 		Role: ports.RoleTool, Content: ToolResultContent(p.ToolCallID, p.ToolName, placeholder),
@@ -37,11 +48,7 @@ func detachPark(ctx context.Context, deps ports.RuntimePorts, threadID, runID st
 		return err
 	}
 	streamToolResult(ctx, deps, threadID, "", p.ToolCallID, p.ToolName, placeholder)
-	_, err := Publish(ctx, deps, threadID, "PARK_DETACHED", map[string]any{
-		"toolCallId": p.ToolCallID, "toolName": p.ToolName, "runId": runID,
-		"expiresAt": p.Deadline(deps.Config),
-	})
-	return err
+	return nil
 }
 
 // skipPark closes one park an interrupt passes over: an approval is denied,

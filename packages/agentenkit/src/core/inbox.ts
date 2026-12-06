@@ -3,7 +3,7 @@ import type { AgentEvent } from './types.js';
 import type { AgentRunState } from './state.js';
 import type { ToolRun } from './builtin/run.js';
 import { canDetach, hitlDoneKey, mainAgentPark, runApprovedTool, type PendingHitl } from './hitl.js';
-import { currentRunId, inboxClaimKey, inboxKey, THREAD_KEY_TTL_SECONDS } from './keys.js';
+import { currentRunId, inboxClaimKey, inboxKey, interruptKey, THREAD_KEY_TTL_SECONDS } from './keys.js';
 import { publish } from './publish.js';
 import { parkStatus } from './messages.js';
 
@@ -67,6 +67,18 @@ export async function readInbox(
     if (!done.has(`${item.kind === 'message' ? 'm' : 'p'}:${item.id}`)) pending.push(item);
   }
   return { queued, pending, unqueued };
+}
+
+/** Clears the interrupt key when no interrupt message waits. The key is read
+ *  before the inbox, and only that value is cleared: a steer's message is
+ *  saved before its key is set, so an interrupt that came after the read
+ *  keeps its key. */
+export async function dropInterrupt(deps: RuntimePorts, threadId: string): Promise<void> {
+  const nonce = await deps.kv.get(interruptKey(threadId));
+  if (nonce === null || nonce === undefined) return;
+  const { pending } = await readInbox(deps, threadId);
+  if (pending.some((i) => i.kind === 'message' && i.mode === 'interrupt')) return;
+  await deps.kv.delIfValue(interruptKey(threadId), nonce);
 }
 
 /** The items still pending in the thread's inbox, in seq order. */
@@ -218,7 +230,9 @@ async function parkArguments(deps: RuntimePorts, threadId: string): Promise<Map<
 
 /** A detached park's result as the call's result: the tool's resume when the
  *  job finished (run exactly as an approved park runs it), else a denial or
- *  a timeout. */
+ *  a timeout. When the run that reads it has no such tool (another agent's
+ *  run), the job's answer goes in as it came, so the job's output is not
+ *  lost to an "Unknown tool" error. */
 async function parkResult(
   deps: RuntimePorts,
   threadId: string,
@@ -228,6 +242,7 @@ async function parkResult(
 ): Promise<unknown> {
   if (item.status === 'denied') return { denied: true };
   if (item.status !== 'finished') return { timedOut: true };
+  if (!ctx.rawTools[item.toolName]?.execute) return item.payload ?? null;
   return runApprovedTool(
     deps, threadId, { toolCallId: item.toolCallId, toolName: item.toolName, arguments: args },
     ctx.rawTools[item.toolName], item.payload, ctx.signal, ctx.state, ctx.toolRun,

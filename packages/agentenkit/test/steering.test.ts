@@ -188,6 +188,31 @@ async function setup(steps: Step[], config: Partial<AgentConfig> = {}, extraTool
   };
 }
 
+/** The next append of an event of this type fails. */
+function failOnce(r: Awaited<ReturnType<typeof setup>>, type: string) {
+  const append = r.storage.events.append.bind(r.storage.events);
+  let failed = false;
+  r.storage.events.append = (async (threadId: string, e: any) => {
+    if (!failed && e.type === type) {
+      failed = true;
+      throw new Error('store down');
+    }
+    return append(threadId, e);
+  }) as typeof r.storage.events.append;
+}
+
+/** A run parked on one detachable job park, j1. */
+async function parkedOnOne(config: Partial<AgentConfig> = {}) {
+  const r = await setup([
+    { chunks: [call('j1', 'render', { jobId: '1' }), finish('tool-calls')] },
+    { chunks: [say('ok'), finish('stop')] },
+  ], config);
+  const ran = await r.chat.run({ prompt: 'render' });
+  await r.next('dispatch');
+  expect(await r.state(ran.threadId)).toBe('WAITING_FOR_INPUT');
+  return { r, ran };
+}
+
 describe('steering, queue mode', () => {
   it('a message sent while a step runs is taken at the next step boundary', async () => {
     const g = gate();
@@ -647,17 +672,6 @@ describe('park-result notices', () => {
 
 describe('parity fixes', () => {
   /** Make the next record write of `type` fail once. */
-  function failOnce(r: Awaited<ReturnType<typeof setup>>, type: string) {
-    const append = r.storage.events.append.bind(r.storage.events);
-    let failed = false;
-    r.storage.events.append = (async (threadId: string, e: any) => {
-      if (!failed && e.type === type) {
-        failed = true;
-        throw new Error('store down');
-      }
-      return append(threadId, e);
-    }) as typeof r.storage.events.append;
-  }
 
   it('a lost lock stops every take: at the top of a step and after a cut', async () => {
     const r = await setup([{ hang: '' }]);
@@ -811,16 +825,6 @@ describe('parity fixes', () => {
 
 describe('review fixes, round 2', () => {
   /** A run parked on one render job. */
-  async function parkedOnOne(config: Partial<AgentConfig> = {}) {
-    const r = await setup([
-      { chunks: [call('j1', 'render', { jobId: '1' }), finish('tool-calls')] },
-      { chunks: [say('ok'), finish('stop')] },
-    ], config);
-    const ran = await r.chat.run({ prompt: 'render' });
-    await r.next('dispatch');
-    expect(await r.state(ran.threadId)).toBe('WAITING_FOR_INPUT');
-    return { r, ran };
-  }
 
   it('an answer that lands just before the detach is settled the usual way', async () => {
     const { r, ran } = await parkedOnOne();
@@ -1020,6 +1024,137 @@ describe('review fixes, round 3', () => {
     expect(steerDecision([park({})], ['open'], [msg]).act).toBe(true);
     expect(steerDecision([park({ agentId: 'sub' })], ['open'], [msg]).act).toBe(false);
     expect(steerDecision([park({ frames: [{ toolCallId: 'f', agentId: null } as any] })], ['open'], [msg]).act).toBe(false);
+  });
+});
+
+describe('review fixes, round 4', () => {
+  it('a message an older run took cannot be cancelled once a newer run is current', async () => {
+    const r = await setup([
+      { chunks: [say('one'), finish('stop')] },
+      { chunks: [say('two'), finish('stop')] },
+    ]);
+    const ran = await r.chat.run({ prompt: 'go' });
+    const kept = await r.chat.steer({ threadId: ran.threadId, prompt: 'keep me' });
+    await r.next('dispatch');
+    await r.drain();
+    expect(lines(r.prompts[0]!)).toEqual(['user: go', 'user: keep me']);
+    // A newer run is the current one, so the old run's claim looks stale.
+    const again = await r.chat.run({ threadId: ran.threadId, prompt: 'again' });
+    expect(again.runId).not.toBe(ran.runId);
+    expect(await r.chat.cancelSteer({ threadId: ran.threadId, messageId: kept.messageId! }))
+      .toEqual({ accepted: false, error: 'The run has already taken this message' });
+    expect(await r.record(ran.threadId, 'MESSAGE_UNQUEUED')).toEqual([]);
+  });
+
+  it('a key a steer sets just after the take read it does not cut the next call', async () => {
+    const g = gate();
+    const r = await setup([
+      { gate: g.p, chunks: [say('ok'), finish('stop')] },
+      { chunks: [say('cut for nothing, then again'), finish('stop')] },
+    ]);
+    const ran = await r.chat.run({ prompt: 'go' });
+    await r.chat.steer({ threadId: ran.threadId, prompt: 'b', mode: 'interrupt' });
+    const key = `agent:interrupt:${ran.threadId}`;
+    // The steer's key lands after the take read the key, as the take claims
+    // the message: its message is saved already, so this take gets it.
+    const set = r.kv.set.bind(r.kv);
+    let late = false;
+    r.kv.set = (async (k: string, v: string, o?: any) => {
+      const done = await set(k, v, o);
+      if (k.startsWith('agent:inbox-claim:') && v.startsWith('taken:') && !late) {
+        late = true;
+        await set(key, 'late');
+      }
+      return done;
+    }) as typeof r.kv.set;
+    const working = r.next('dispatch');
+    await r.untilCall(1);
+    await sleep(50); // several polls of the key
+    expect(await r.kv.get(key)).toBeNull();
+    g.open();
+    await working;
+    await r.drain();
+    expect(late).toBe(true);
+    expect(r.prompts).toHaveLength(1);
+    expect(lines(r.prompts[0]!)).toEqual(['user: go', 'user: b']);
+  });
+
+  it('a marker on an expired park whose answer is queued finishes the detach, not a timeout', async () => {
+    const r = await setup([
+      { chunks: [call('j1', 'render', { jobId: '1', ttlMs: 300 }), finish('tool-calls')] },
+      { chunks: [say('ok'), finish('stop')] },
+    ]);
+    const ran = await r.chat.run({ prompt: 'render' });
+    await r.next('dispatch');
+    // A segment claimed the park to detach it and died; the job's answer
+    // then met the marker and was queued as its result.
+    await r.kv.set('agent:hitl:j1', STEER_DETACH_MARKER);
+    expect(await r.runtime.hitl.respond({ threadId: ran.threadId, toolCallId: 'j1', approved: true, payload: 'a.png' }))
+      .toEqual({ delivered: true });
+    await sleep(350); // past the deadline before any segment ran
+    await r.drain();
+    expect(await r.record(ran.threadId, 'PARK_DETACHED')).toHaveLength(1);
+    const results = r.rows(ran.threadId).filter((m) => m.role === 'tool').map((m) => (m.content as any)[0].result);
+    expect(results).toHaveLength(1);
+    expect(results[0]).not.toMatchObject({ reason: 'timeout' });
+    expect(await r.record(ran.threadId, 'PARK_RESULT_DELIVERED')).toMatchObject([{ toolCallId: 'j1', status: 'finished' }]);
+    expect(await r.state(ran.threadId)).toBe('COMPLETED');
+  });
+
+  it('a job result read by a run without that tool goes in as the job answered it', async () => {
+    const r = await setup([
+      { chunks: [call('j1', 'render', { jobId: '1' }), finish('tool-calls')] },
+      { chunks: [say('running'), finish('stop')] },
+      { chunks: [say('here it is'), finish('stop')] },
+    ]);
+    const other = r.runtime.createStreamTextAgent({ name: 'other', model: 'gpt-4o', tools: {} });
+    const ran = await r.chat.run({ prompt: 'render' });
+    await r.next('dispatch');
+    await r.chat.steer({ threadId: ran.threadId, prompt: 'meanwhile' });
+    await r.drain();
+    expect(await r.state(ran.threadId)).toBe('COMPLETED');
+    expect(await r.runtime.hitl.respond({ threadId: ran.threadId, toolCallId: 'j1', approved: true, payload: 'a.png' }))
+      .toEqual({ delivered: true });
+    await r.drain();
+    expect((await other.run({ threadId: ran.threadId, prompt: 'is it done?' })).accepted).toBe(true);
+    await r.drain();
+    const notice = r.rows(ran.threadId).flatMap((m) => (Array.isArray(m.content) ? m.content : []))
+      .find((part: any) => part.type === 'park-result') as any;
+    expect(notice).toMatchObject({ toolCallId: 'j1', status: 'finished', result: 'a.png' });
+  });
+
+  it('a detach whose record fails is done again, and the job result still lands', async () => {
+    const { r, ran } = await parkedOnOne();
+    await r.chat.steer({ threadId: ran.threadId, prompt: 'meanwhile' });
+    failOnce(r, 'PARK_DETACHED');
+    await r.drain();
+    expect(await r.record(ran.threadId, 'PARK_DETACHED')).toHaveLength(1);
+    expect(r.rows(ran.threadId).filter((m) => m.role === 'tool')).toHaveLength(1);
+    expect(await r.runtime.hitl.respond({ threadId: ran.threadId, toolCallId: 'j1', approved: true, payload: 'a.png' }))
+      .toEqual({ delivered: true });
+    expect(await r.record(ran.threadId, 'PARK_RESULT_QUEUED'))
+      .toMatchObject([{ toolCallId: 'j1', status: 'finished', payload: 'a.png' }]);
+  });
+
+  it('a detach whose placeholder fails is done again: the park was still open', async () => {
+    const { r, ran } = await parkedOnOne();
+    await r.chat.steer({ threadId: ran.threadId, prompt: 'meanwhile' });
+    const append = r.storage.messages.append.bind(r.storage.messages);
+    let failed = false;
+    r.storage.messages.append = (async (threadId: string, m: any) => {
+      if (!failed && m.role === 'tool') {
+        failed = true;
+        throw new Error('store down');
+      }
+      return append(threadId, m);
+    }) as typeof r.storage.messages.append;
+    await r.drain();
+    expect(failed).toBe(true);
+    expect(r.rows(ran.threadId).filter((m) => m.role === 'tool')).toHaveLength(1);
+    expect(await r.runtime.hitl.respond({ threadId: ran.threadId, toolCallId: 'j1', approved: true, payload: 'a.png' }))
+      .toEqual({ delivered: true });
+    expect(await r.record(ran.threadId, 'PARK_RESULT_QUEUED'))
+      .toMatchObject([{ toolCallId: 'j1', status: 'finished', payload: 'a.png' }]);
   });
 });
 

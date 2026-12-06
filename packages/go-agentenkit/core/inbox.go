@@ -315,7 +315,9 @@ func parkRequests(ctx context.Context, deps ports.RuntimePorts, threadID string)
 
 // parkResultValue turns a detached park's result into what the model reads.
 // A finished job runs the tool's call again with the answer's payload,
-// exactly as a resume runs an approved call.
+// exactly as a resume runs an approved call. When the run that reads it has
+// no such tool (another agent's run), the job's answer goes in as it came,
+// so the job's output is not lost to an "Unknown tool" error.
 func parkResultValue(ctx context.Context, deps ports.RuntimePorts, t inboxTake, item InboxItem, parks map[string]PendingHitl) (json.RawMessage, error) {
 	switch item.Status {
 	case parkFinished:
@@ -323,9 +325,16 @@ func parkResultValue(ctx context.Context, deps ports.RuntimePorts, t inboxTake, 
 		if !ok {
 			p = PendingHitl{ToolCallID: item.ToolCallID, ToolName: item.ToolName}
 		}
+		tool := findTool(t.rawTools, item.ToolName)
+		if tool == nil || tool.Execute == nil {
+			if len(item.Payload) == 0 {
+				return json.RawMessage("null"), nil
+			}
+			return item.Payload, nil
+		}
 		run := t.toolRun
 		run.AgentID = ""
-		return runApprovedCall(ctx, t.genCtx, deps, t.threadID, p, item.Payload, findTool(t.rawTools, item.ToolName), t.state, run)
+		return runApprovedCall(ctx, t.genCtx, deps, t.threadID, p, item.Payload, tool, t.state, run)
 	case parkDenied:
 		return MarshalPayload(map[string]any{"denied": true}), nil
 	default:

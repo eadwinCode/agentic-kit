@@ -13,7 +13,7 @@ import { currentRunId, interruptKey, setInboxHint, THREAD_KEY_TTL_SECONDS } from
 import { ACTIVE_STATES, publish, publishEvent, publishNotice } from './publish.js';
 import { userContent } from './messages.js';
 import { poke } from './hitl.js';
-import { readInbox, unqueueMessage } from './inbox.js';
+import { dropInterrupt, readInbox, unqueueMessage } from './inbox.js';
 
 export const STEER_MODE_QUEUE = 'queue';
 export const STEER_MODE_INTERRUPT = 'interrupt';
@@ -100,9 +100,18 @@ export async function steer(deps: RuntimePorts, agent: RegisteredAgent, input: S
 
 /** Take back a steer message the run has not taken yet. */
 export async function cancelSteer(deps: RuntimePorts, input: CancelSteerInput): Promise<CancelSteerResult> {
-  const { queued } = await readInbox(deps, input.threadId);
-  const item = queued.find((i) => i.id === input.messageId);
-  if (!item) return { accepted: false, error: 'Message not found' };
+  const { queued, pending, unqueued } = await readInbox(deps, input.threadId);
+  if (!queued.some((i) => i.id === input.messageId)) return { accepted: false, error: 'Message not found' };
+  // Only a message still waiting can be taken back. One a run took, or one
+  // already taken back, is refused here: its claim may look stale once a
+  // newer run is the current one, and must not be claimed again.
+  const item = pending.find((i) => i.kind === 'message' && i.id === input.messageId);
+  if (!item) {
+    return {
+      accepted: false,
+      error: unqueued.has(input.messageId) ? 'This message was already cancelled' : 'The run has already taken this message',
+    };
+  }
   const current = await currentRunId(deps, input.threadId);
   const claim = await unqueueMessage(deps, input.threadId, item, 'cancelled', current);
   if (!claim.won) {
@@ -126,14 +135,3 @@ export async function cancelSteer(deps: RuntimePorts, input: CancelSteerInput): 
   return { accepted: true };
 }
 
-/** Clears the interrupt key when no interrupt message waits. The key is read
- *  before the inbox, and only that value is cleared: a steer's message is
- *  saved before its key is set, so an interrupt that came after the read
- *  keeps its key. */
-async function dropInterrupt(deps: RuntimePorts, threadId: string): Promise<void> {
-  const nonce = await deps.kv.get(interruptKey(threadId));
-  if (nonce === null || nonce === undefined) return;
-  const { pending } = await readInbox(deps, threadId);
-  if (pending.some((i) => i.kind === 'message' && i.mode === STEER_MODE_INTERRUPT)) return;
-  await deps.kv.delIfValue(interruptKey(threadId), nonce);
-}

@@ -44,7 +44,7 @@ import { enqueueJob, Lease, parseLockValue, runLockKey, RunLockLostError } from 
 import { activeSegment, closeLostSegment, openSegment, type SegmentStream } from './segment.js';
 import type { StreamEnd } from './stream-events.js';
 import { closeOpenParks, closePark } from './stop.js';
-import { loadInbox, staleClaim, steerDecision, type InboxItem, takeInbox, unqueueMessages, type TakeContext } from './inbox.js';
+import { dropInterrupt, loadInbox, staleClaim, steerDecision, type InboxItem, takeInbox, unqueueMessages, type TakeContext } from './inbox.js';
 import { run } from './run.js';
 import { callOnFinish, isTerminal, runBill, settleEndedRun, settleRun } from './settle.js';
 import { DuplicateJobError, PRIORITY_LOW } from '../ports/queue.js';
@@ -161,21 +161,26 @@ async function streamToolResult(
 /** Detach a park so its run can go on (see ParkRequest.detachable): the call
  *  gets the placeholder as its result now, and the job's real result comes
  *  back later as a notice. The answer's key and the expiry row are left as
- *  they are: the park still takes its answer, and still times out. */
+ *  they are: the park still takes its answer, and still times out.
+ *
+ *  PARK_DETACHED is written first. If the placeholder then fails, the park
+ *  is still open and keeps its marker, so the next segment detaches it
+ *  again. The other order could lose the job's result: a park with its
+ *  placeholder but no PARK_DETACHED is neither open nor detached. */
 async function detachPark(deps: RuntimePorts, threadId: string, p: PendingHitl, runId: string): Promise<void> {
   const placeholder = p.placeholder ?? DEFAULT_PLACEHOLDER;
-  await deps.storage.messages.append(threadId, {
-    role: 'tool',
-    agentId: null,
-    content: [{ type: 'tool-result', toolCallId: p.toolCallId, toolName: p.toolName, result: placeholder }],
-  });
-  await streamToolResult(deps, threadId, null, p.toolCallId, p.toolName, placeholder);
   await publish(deps, threadId, 'PARK_DETACHED', {
     toolCallId: p.toolCallId,
     toolName: p.toolName,
     runId,
     expiresAt: new Date(hitlDeadline(p, deps.config)).toISOString(),
   });
+  await deps.storage.messages.append(threadId, {
+    role: 'tool',
+    agentId: null,
+    content: [{ type: 'tool-result', toolCallId: p.toolCallId, toolName: p.toolName, result: placeholder }],
+  });
+  await streamToolResult(deps, threadId, null, p.toolCallId, p.toolName, placeholder);
 }
 
 /** Close a park an interrupt skips: one that cannot detach. An approval is
@@ -834,6 +839,17 @@ export async function execute(
         const nonce = await deps.kv.get(interruptKey(threadId));
         const taken = await takeInbox(deps, threadId, takeCtx);
         if (nonce) await deps.kv.delIfValue(interruptKey(threadId), nonce);
+        // A steer whose message this take got may have set its key just
+        // after the read above. With no interrupt message left waiting, that
+        // key would only cut the next call for nothing. Best-effort: a cut
+        // with nothing to take only costs a step.
+        if (taken.length > 0) {
+          await dropInterrupt(deps, threadId).catch((err) => {
+            ((deps.log ?? console) as { warn?: (m: string, ...r: unknown[]) => void }).warn?.(
+              'left-over interrupt not cleared after a take', { thread: threadId, err },
+            );
+          });
+        }
         steering?.markTaken(nonce);
         return taken;
       };
@@ -1546,9 +1562,7 @@ async function steerParked(
 ): Promise<PendingHitl[]> {
   let redone = false;
   for (const p of open) {
-    // Only a park still open: an expired one settles as a timeout.
-    if ((await verdictReady(deps, p)) !== 'open') continue;
-    const marker = steerMarker(await deps.kv.get(hitlKey(p.toolCallId)));
+    const marker = await markerToRedo(deps, p, await verdictReady(deps, p));
     if (!marker) continue;
     if (marker === 'detach') await detachPark(deps, threadId, p, runId);
     else await skipPark(deps, threadId, p);
@@ -1570,6 +1584,21 @@ async function steerParked(
   return loadOpenHitls(deps, threadId);
 }
 
+/** The steer marker a segment must act on again: one left on a park still
+ *  open, by a segment that died before it acted. Past its deadline, a marked
+ *  park times out instead, unless it was being detached and its answer is
+ *  already queued as the job's result: then the detach is finished, so the
+ *  model does not get both a timeout and the result. */
+async function markerToRedo(
+  deps: RuntimePorts, p: PendingHitl, ready: 'answered' | 'expired' | 'open',
+): Promise<'detach' | 'skip' | null> {
+  if (ready === 'answered') return null;
+  const marker = steerMarker(await deps.kv.get(hitlKey(p.toolCallId)));
+  if (!marker || ready === 'open') return marker;
+  if (marker !== 'detach') return null;
+  return (await deps.kv.get(hitlDetachedKey(p.toolCallId))) !== null ? marker : null;
+}
+
 /** Claim a park for a steer action. False when an answer is there first. */
 async function claimPark(deps: RuntimePorts, p: PendingHitl, marker: string): Promise<boolean> {
   const remainingSec = Math.floor((hitlDeadline(p, deps.config) - Date.now()) / 1000);
@@ -1587,7 +1616,7 @@ async function wakeCanAct(deps: RuntimePorts, threadId: string): Promise<boolean
   const readiness = await Promise.all(open.map((p) => verdictReady(deps, p)));
   if (readiness.every((r) => r !== 'open')) return true;
   for (let i = 0; i < open.length; i++) {
-    if (readiness[i] === 'open' && steerMarker(await deps.kv.get(hitlKey(open[i]!.toolCallId)))) return true;
+    if (await markerToRedo(deps, open[i]!, readiness[i]!)) return true;
   }
   return steerDecision(open, readiness, await loadInbox(deps, threadId)).act;
 }

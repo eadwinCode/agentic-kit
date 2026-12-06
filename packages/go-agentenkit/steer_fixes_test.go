@@ -2,6 +2,7 @@ package agentenkit_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"sync/atomic"
@@ -521,4 +522,225 @@ func TestSteer_AResendOfACancelledMessageIsSentAnew(t *testing.T) {
 	mustEqual(t, len(h.events(ran.ThreadID, "MESSAGE_QUEUED")), 2, "queued again")
 	h.drain(t)
 	mustEqual(t, textOf(h.lastPrompt(0)), "second", "and taken")
+}
+
+// Round 4: a message an older run took is not taken back once a newer run
+// is the current one. Its claim looks stale then, but the message is no
+// longer waiting.
+func TestSteer_AMessageAnOlderRunTookCannotBeCancelled(t *testing.T) {
+	model := scripted(step{text: "one"}, step{text: "two"})
+	h := makeRuntime(t, model)
+	chat := h.rt.CreateStreamTextAgent(agentenkit.StreamTextAgentSpec{Name: "chat", Model: "gpt-4o"})
+	ran := h.run(t, chat, agentenkit.RunInput{Prompt: "go"})
+	kept := h.steer(t, chat, agentenkit.SteerInput{ThreadID: ran.ThreadID, Prompt: "keep me"})
+	h.drain(t)
+	mustEqual(t, textOf(h.lastPrompt(0)), "keep me", "the first run took it")
+
+	again := h.run(t, chat, agentenkit.RunInput{ThreadID: ran.ThreadID, Prompt: "again"})
+	mustEqual(t, again.RunID != ran.RunID, true, "a newer run is current")
+	res, err := chat.CancelSteer(h.ctx, agentenkit.CancelSteerInput{ThreadID: ran.ThreadID, MessageID: kept.MessageID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustEqual(t, res.Accepted, false, "refused")
+	mustEqual(t, res.Error, "The run has already taken this message", "as taken")
+	mustEqual(t, len(h.events(ran.ThreadID, "MESSAGE_UNQUEUED")), 0, "nothing unqueued")
+}
+
+// Round 4: a detach whose PARK_DETACHED cannot be written leaves the park
+// open with its marker, so the retry detaches it, and the job's result
+// still lands.
+func TestSteer_ADetachWhoseRecordFailsIsDoneAgain(t *testing.T) {
+	model := scripted(step{calls: []call{{"c1", "render", `{"scene":"a"}`}}}, step{text: "running; hello"})
+	h, armed := faultyRuntime(t, model, "PARK_DETACHED", false)
+	var started, resumed []string
+	chat := renderAgent(h, 0, &started, &resumed, nil)
+	ran := h.run(t, chat, agentenkit.RunInput{Prompt: "render a"})
+	h.handleNext(t)
+	h.dropKind(agentenkit.JobExpiry)
+	armed.Store(true)
+	h.steer(t, chat, agentenkit.SteerInput{ThreadID: ran.ThreadID, Prompt: "hello"})
+	h.drain(t)
+
+	mustEqual(t, armed.Load(), false, "the write failed once")
+	mustEqual(t, len(h.events(ran.ThreadID, "PARK_DETACHED")), 1, "detached")
+	mustEqual(t, countOf(h.roles(ran.ThreadID), "tool"), 1, "one placeholder")
+	assertDetachedAnswerLands(t, h, ran.ThreadID)
+}
+
+// toolFailStorage fails the first save of a tool message while armed.
+type toolFailStorage struct {
+	ports.Storage
+	armed *atomic.Bool
+}
+
+type toolFailMessages struct {
+	ports.MessageStore
+	armed *atomic.Bool
+}
+
+func (s toolFailStorage) Messages() ports.MessageStore {
+	return toolFailMessages{s.Storage.Messages(), s.armed}
+}
+
+func (m toolFailMessages) Append(ctx context.Context, threadID string, msg ports.NewMessage, sc ports.StorageContext) (*ports.MessageDTO, error) {
+	if msg.Role == ports.RoleTool && m.armed.CompareAndSwap(true, false) {
+		return nil, errors.New("storage down")
+	}
+	return m.MessageStore.Append(ctx, threadID, msg, sc)
+}
+
+// Round 4: a detach whose placeholder cannot be saved is done again: the
+// park was still open, and its marker still there.
+func TestSteer_ADetachWhosePlaceholderFailsIsDoneAgain(t *testing.T) {
+	model := scripted(step{calls: []call{{"c1", "render", `{"scene":"a"}`}}}, step{text: "running; hello"})
+	armed := &atomic.Bool{}
+	h := makeRuntimeOpts(t, model, func(o *agentenkit.RuntimeOptions) {
+		o.Storage = toolFailStorage{Storage: o.Storage, armed: armed}
+	})
+	var started, resumed []string
+	chat := renderAgent(h, 0, &started, &resumed, nil)
+	ran := h.run(t, chat, agentenkit.RunInput{Prompt: "render a"})
+	h.handleNext(t)
+	h.dropKind(agentenkit.JobExpiry)
+	armed.Store(true)
+	h.steer(t, chat, agentenkit.SteerInput{ThreadID: ran.ThreadID, Prompt: "hello"})
+	h.drain(t)
+
+	mustEqual(t, armed.Load(), false, "the save failed once")
+	mustEqual(t, countOf(h.roles(ran.ThreadID), "tool"), 1, "one placeholder")
+	assertDetachedAnswerLands(t, h, ran.ThreadID)
+}
+
+// assertDetachedAnswerLands answers the detached park c1 and checks its
+// result is queued.
+func assertDetachedAnswerLands(t *testing.T, h *harness, threadID string) {
+	t.Helper()
+	res, err := h.rt.HITL.Respond(h.ctx, agentenkit.RespondInput{ThreadID: threadID, ToolCallID: "c1", Approved: true, Payload: map[string]any{"url": "https://cdn/a"}})
+	if err != nil || !res.Delivered {
+		t.Fatalf("the job's answer lands: %v %+v", err, res)
+	}
+	queued := h.events(threadID, "PARK_RESULT_QUEUED")
+	mustEqual(t, len(queued), 1, "queued as the job's result")
+	mustEqual(t, payload(queued[0])["status"], "finished", "status")
+}
+
+func countOf(list []string, s string) int {
+	n := 0
+	for _, x := range list {
+		if x == s {
+			n++
+		}
+	}
+	return n
+}
+
+// lateKeyKv sets the interrupt key once, right after the first message
+// claim of a take: the take has read the key by then, as with a steer whose
+// key lands just after that read.
+type lateKeyKv struct {
+	ports.Kv
+	thread *string
+	done   *atomic.Bool
+}
+
+func (k lateKeyKv) Set(ctx context.Context, key, value string, opts ports.SetOptions) (bool, error) {
+	ok, err := k.Kv.Set(ctx, key, value, opts)
+	if err == nil && strings.HasPrefix(key, "agent:inbox-claim:") && strings.HasPrefix(value, "taken:") && k.done.CompareAndSwap(false, true) {
+		_, _ = k.Kv.Set(ctx, agentenkit.InterruptKey(*k.thread), "late", ports.SetOptions{})
+	}
+	return ok, err
+}
+
+// Round 4: a key a steer sets just after the take read it is cleared when no
+// interrupt message is left, so it does not cut the next call for nothing.
+func TestSteer_AKeySetJustAfterTheTakeDoesNotCutTheNextCall(t *testing.T) {
+	model := scripted(step{text: "ok", delay: 200 * time.Millisecond}, step{text: "cut for nothing, then again"})
+	late := &atomic.Bool{}
+	threadID := ""
+	h := makeRuntimeOpts(t, model, func(o *agentenkit.RuntimeOptions) {
+		o.Kv = lateKeyKv{Kv: o.Kv, thread: &threadID, done: late}
+	})
+	chat := h.rt.CreateStreamTextAgent(agentenkit.StreamTextAgentSpec{Name: "chat", Model: "gpt-4o"})
+	ran := h.run(t, chat, agentenkit.RunInput{Prompt: "go"})
+	threadID = ran.ThreadID
+	h.steer(t, chat, agentenkit.SteerInput{ThreadID: ran.ThreadID, Prompt: "b", Mode: agentenkit.SteerModeInterrupt})
+	h.drain(t)
+
+	mustEqual(t, late.Load(), true, "the late key was set")
+	mustEqual(t, model.Calls(), 1, "the call was not cut")
+	mustStrings(t, h.promptRoles(0), []string{"user", "user"}, "the message went in")
+}
+
+// Round 4: a detach marker on a park past its deadline, whose answer is
+// already queued as the job's result, finishes the detach: the model gets
+// the placeholder and then the result, not a timeout as well.
+func TestSteer_AMarkerOnAnExpiredParkWithAQueuedAnswerFinishesTheDetach(t *testing.T) {
+	model := scripted(step{calls: []call{{"c1", "render", `{"scene":"a"}`}}}, step{text: "ok"})
+	h := makeRuntime(t, model)
+	var started, resumed []string
+	chat := renderAgent(h, 300*time.Millisecond, &started, &resumed, nil)
+	ran := h.run(t, chat, agentenkit.RunInput{Prompt: "render a"})
+	h.handleNext(t)
+	h.dropKind(agentenkit.JobExpiry)
+	// A segment claimed the park to detach it and died; the job's answer
+	// then met the marker and was queued as its result.
+	_, _ = h.kv.Set(h.ctx, agentenkit.HitlKey("c1"), `{"steered":"detach"}`, agentenkit.SetOptions{})
+	res, err := h.rt.HITL.Respond(h.ctx, agentenkit.RespondInput{ThreadID: ran.ThreadID, ToolCallID: "c1", Approved: true, Payload: map[string]any{"url": "https://cdn/a"}})
+	if err != nil || !res.Delivered {
+		t.Fatalf("the answer is queued: %v %+v", err, res)
+	}
+	time.Sleep(350 * time.Millisecond) // past the deadline before any segment ran
+	h.drain(t)
+
+	mustEqual(t, len(h.events(ran.ThreadID, "PARK_DETACHED")), 1, "detached")
+	tools := 0
+	for _, m := range h.storage.MessageRows(ran.ThreadID) {
+		if m.Role != agentenkit.RoleTool {
+			continue
+		}
+		tools++
+		b, _ := json.Marshal(m.Content)
+		mustEqual(t, strings.Contains(string(b), "timeout"), false, "no timeout result")
+	}
+	mustEqual(t, tools, 1, "one tool result: the placeholder")
+	delivered := h.events(ran.ThreadID, "PARK_RESULT_DELIVERED")
+	mustEqual(t, len(delivered), 1, "the result is taken")
+	mustEqual(t, payload(delivered[0])["status"], "finished", "as finished")
+	mustEqual(t, h.thread(t, ran.ThreadID).State, agentenkit.StateCompleted, "completed")
+}
+
+// Round 4: a job result read by a run whose agent has no such tool goes in
+// as the job answered it, not as "Unknown tool".
+func TestSteer_AJobResultReadWithoutItsToolGoesInAsAnswered(t *testing.T) {
+	model := scripted(step{calls: []call{{"c1", "render", `{"scene":"a"}`}}}, step{text: "running"}, step{text: "here it is"})
+	h := makeRuntime(t, model, func(c *agentenkit.AgentConfig) { c.HITLTTL = time.Hour })
+	var started, resumed []string
+	chat := renderAgent(h, 0, &started, &resumed, nil)
+	other := h.rt.CreateStreamTextAgent(agentenkit.StreamTextAgentSpec{Name: "other", Model: "gpt-4o"})
+	ran := h.run(t, chat, agentenkit.RunInput{Prompt: "render a"})
+	h.handleNext(t)
+	h.dropKind(agentenkit.JobExpiry)
+	h.steer(t, chat, agentenkit.SteerInput{ThreadID: ran.ThreadID, Prompt: "meanwhile"})
+	h.drain(t)
+	mustEqual(t, h.thread(t, ran.ThreadID).State, agentenkit.StateCompleted, "the first run ended")
+	res, err := h.rt.HITL.Respond(h.ctx, agentenkit.RespondInput{ThreadID: ran.ThreadID, ToolCallID: "c1", Approved: true, Payload: map[string]any{"url": "https://cdn/a"}})
+	if err != nil || !res.Delivered {
+		t.Fatalf("the answer is queued: %v %+v", err, res)
+	}
+	h.drain(t)
+	h.run(t, other, agentenkit.RunInput{ThreadID: ran.ThreadID, Prompt: "is it done?"})
+	h.drain(t)
+
+	mustStrings(t, resumed, nil, "the tool did not run: this agent has none")
+	found := false
+	for _, m := range h.storage.MessageRows(ran.ThreadID) {
+		b, _ := json.Marshal(m.Content)
+		if strings.Contains(string(b), `"park-result"`) {
+			found = true
+			mustEqual(t, strings.Contains(string(b), "https://cdn/a"), true, "the job's answer goes in")
+			mustEqual(t, strings.Contains(string(b), "Unknown tool"), false, "not an unknown tool error")
+		}
+	}
+	mustEqual(t, found, true, "the result was delivered")
 }

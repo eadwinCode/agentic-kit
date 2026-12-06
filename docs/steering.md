@@ -329,7 +329,8 @@ the run is idle or parked, the platform queues a small `wake` job so it looks.
 - **A job's result runs with the tools of the run that reads it.** The kit
   calls the tool once more to turn the result into a notice. It finds the tool
   by name among the tools of the agent whose run reads the inbox. If the thread
-  moved to an agent without that tool, the notice says `Unknown tool`.
+  moved to an agent without that tool, the tool is not called: the notice
+  carries the job's answer as it came.
 - **A run started by a wake has no partition key.** When a late message or a
   job's result starts a new run on its own, that run does not know the
   `PartitionKey` the first run was sent with.
