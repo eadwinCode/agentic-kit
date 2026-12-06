@@ -47,8 +47,10 @@ The token and cost caps are checked again after the summary call.
 Nested runs (subagents) compact too, the same way: when they start or
 re-enter, and between their steps. Each compacts its own stream, against its
 own model's window, and its summary is stored in that stream, so the parent's
-history never sees it. The summary call is billed to the parent run, and the
-`CONTEXT_COMPACTED` entry carries the nested run's `agentId`.
+history never sees it. The summary call is billed to the parent run, on the
+nested run's own bill line (its `agentId` and `agentName`), and the
+`CONTEXT_COMPACTED` entry carries its `agentId`. If the summary call fails, the
+nested run logs a warning and goes on with its whole history.
 
 When the kept tail opens on an assistant turn, the summary is sent as a user
 turn (starting "Summary of the conversation so far"), because Anthropic and
@@ -58,9 +60,11 @@ turn it stays a system message.
 When the kept tail has no user turn, the summary also keeps the latest user
 turn word for word (as `userTurn` in the stored summary), and sends it right
 after the summary text under "The user's latest request, word for word". So
-exact words, links and copy in the request are never lost to the summarizer's
+exact words, links and copy in the request are not lost to the summarizer's
 retelling, however many times the run compacts. A nested run keeps its brief
-the same way.
+the same way. Two limits: a user turn larger than the tail share is not kept
+(it is what made the prompt too big), and once a newer user turn follows, the
+kept one is no longer shown, since it is no longer the latest request.
 
 | Setting | Default | Meaning |
 | :--- | :--- | :--- |

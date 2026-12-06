@@ -18,7 +18,7 @@ import { withRunState, type AgentRunState } from './state.js';
 import { withToolRun } from './builtin/run.js';
 import { withToolTimeout } from './steplimit.js';
 import { markPromptCaching } from './cache.js';
-import { promptMessages, repairDanglingToolCalls } from './messages.js';
+import { promptHistory, promptMessages, repairDanglingToolCalls } from './messages.js';
 import { runLoop, type LoopOutcome, type RunLedger } from './loop.js';
 import { compactContext, compactionLine, historyTokens } from './context.js';
 
@@ -465,6 +465,7 @@ export async function runNestedAgent(
     const history = await compactContext(ports, threadId, modelKey, {
       ...opts,
       agentId: d.agentId,
+      agentName: d.name,
       ...(ctx.billingRunId ? { runId: ctx.billingRunId } : {}),
       ...(abortSignal ? { abortSignal } : {}),
       ledger: ctx.ledger,
@@ -474,7 +475,24 @@ export async function runNestedAgent(
     const messages = maybeCache(ports, repairDanglingToolCalls(promptMessages(history) as any[]));
     return { messages, tokens: historyTokens(history) };
   };
-  const { messages, tokens } = await compact({});
+  let start: { messages: any[]; tokens: number };
+  try {
+    start = await compact({});
+  } catch (err) {
+    // As between steps: a failed summary is not worth failing the child for.
+    // It goes on with its whole history, and the loop tries again once that
+    // has grown.
+    ((ports.log ?? console) as { warn?: (m: string, ...r: unknown[]) => void }).warn?.(
+      'nested run could not compact when it started; going on without it', {
+        threadId, agentId: d.agentId, err: err instanceof Error ? err.message : String(err),
+      });
+    const history = promptHistory(persisted);
+    start = {
+      messages: maybeCache(ports, repairDanglingToolCalls(promptMessages(history) as any[])),
+      tokens: historyTokens(history),
+    };
+  }
+  const { messages, tokens } = start;
   const { line, tail } = compactionLine(ports, modelKey);
   // A profile brings its own persona and step cap (§2.7); the descriptor
   // carries the name, so a re-entry after an approval finds the same one.

@@ -86,25 +86,30 @@ export function promptHistory<T extends { id: string; content: unknown }>(histor
 export const promptMessages = (messages: Array<{ role: string; content: unknown }>) =>
   messages.map((m, i) => {
     if (!summaryOf(m)) return promptMessage(m);
-    return summaryMessage(m, messages[i + 1]?.role !== 'user');
+    const asUser = messages[i + 1]?.role !== 'user';
+    // The kept user turn is the latest request only while no newer one
+    // follows; after that it is history, and the summary has it.
+    const keep = asUser && !messages.slice(i + 1).some((n) => n.role === 'user');
+    return summaryMessage(m, asUser, keep);
   });
 
-/** Renders a stored summary. As a user turn it is marked so the model reads
- *  it as a record of the past, not a new request. A user turn the summary
- *  keeps word for word follows its text: every part of it in a user turn, its
- *  text in a system message. */
-function summaryMessage(m: { role: string; content: unknown }, asUser: boolean): { role: string; content: unknown } {
+/** Renders a stored summary: a system message, or a user turn marked so the
+ *  model reads it as a record of the past, not a new request. `keep` adds the
+ *  user turn the summary keeps word for word, every part of it, after the
+ *  summary text. */
+function summaryMessage(
+  m: { role: string; content: unknown },
+  asUser: boolean,
+  keep: boolean,
+): { role: string; content: unknown } {
   const text = String(promptMessage(m).content);
-  const turn = summaryUserTurn(m);
+  if (!asUser) return { role: 'system', content: text };
+  const turn = keep ? summaryUserTurn(m) : undefined;
   const kept: any[] = turn === undefined
     ? []
     : typeof turn === 'string'
       ? [{ type: 'text', text: turn }]
       : Array.isArray(turn) ? turn : [];
-  if (!asUser) {
-    const keptText = kept.filter((p) => p?.type === 'text').map((p) => p.text).join('');
-    return { role: 'system', content: keptText ? text + USER_TURN_HEADING + keptText : text };
-  }
   return {
     role: 'user',
     content: [

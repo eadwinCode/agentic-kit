@@ -130,7 +130,10 @@ type CompactOptions struct {
 	Due bool
 	// AgentID is whose stream is compacted (§2.7). Empty is the main agent;
 	// a nested run compacts its own stream, and its summary is stored there.
-	AgentID string
+	// The summary call's usage row carries it, and AgentName, so a child's
+	// compaction is on the child's bill line.
+	AgentID   string
+	AgentName string
 }
 
 // CompactContext returns a history guaranteed to fit the model's budget.
@@ -220,10 +223,14 @@ func CompactContext(ctx context.Context, deps ports.RuntimePorts, threadID, mode
 	// A cut inside a run can put the run's own user turn into the summary.
 	// The model would then see only a retelling of the request, and exact
 	// words, links or copy can be lost. So when the kept tail has no user
-	// turn, the summary carries the latest one word for word.
+	// turn, the summary carries the latest one word for word. Only when it
+	// fits the tail share: a turn larger than that is what made the prompt
+	// too big, and keeping it would send the same prompt again.
 	var userTurn json.RawMessage
 	if !hasUserTurn(tail) {
-		userTurn = latestUserTurn(older)
+		if turn := latestUserTurn(older); turn != nil && estimateTokens(turn) <= tailBudget {
+			userTurn = turn
+		}
 	}
 	summary, err := deps.Storage.Messages.Append(ctx, threadID, ports.NewMessage{
 		Role: ports.RoleSystem, Content: contextSummary(text, coversUpTo, userTurn), AgentID: opts.AgentID,
@@ -431,8 +438,8 @@ func summaryCall(ctx context.Context, deps ports.RuntimePorts, threadID string, 
 		record = opts.Ledger.Record
 	}
 	record(ctx, deps, threadID, ports.NewUsage{
-		RunID: opts.RunID,
-		Kind:  ports.KindCompaction, Model: deps.Config.CompactionModel,
+		RunID: opts.RunID, AgentID: opts.AgentID, AgentName: opts.AgentName,
+		Kind: ports.KindCompaction, Model: deps.Config.CompactionModel,
 		ModelID:               resolved.WireID(deps.Config.CompactionModel),
 		Outcome:               ports.UsageFinished,
 		ProviderMetadata:      providerMeta(res.ProviderMetadata, res.Response),

@@ -3,6 +3,7 @@ package agentenkit_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -314,14 +315,56 @@ func TestCompaction_ANestedRunCompactsItsOwnStreamBetweenSteps(t *testing.T) {
 	if !promptHasText(params[len(params)-2].Messages, "Find the answer and report back.") {
 		t.Fatal("the child's last call lost its brief")
 	}
-	// Billed to the run, and announced for the child.
+	// Billed to the run, on the child's line, and announced for the child.
 	for _, r := range h.storage.UsageRows() {
 		if r.Kind == agentenkit.KindCompaction {
 			mustEqual(t, r.RunID, ran.RunID, "the summary call is billed to the run")
+			mustEqual(t, r.AgentID, childID, "on the child's line")
+			mustEqual(t, r.AgentName, "researcher", "with the child's name")
 		}
 	}
 	events := h.events(ran.ThreadID, "CONTEXT_COMPACTED")
 	if len(events) == 0 || !strings.Contains(string(promptJSON(events[0].Payload)), childID) {
 		t.Fatalf("no CONTEXT_COMPACTED for the child: %s", promptJSON(events))
+	}
+}
+
+func TestCompaction_TheKeptUserTurnIsShownOnlyWhileItIsTheLatest(t *testing.T) {
+	summary := ports.MessageDTO{ID: "s1", Role: ports.RoleSystem, Content: json.RawMessage(
+		`{"type":"CONTEXT_SUMMARY","text":"summary","coversUpTo":"u1","userTurn":"translate X"}`)}
+	call := ports.MessageDTO{ID: "a1", Role: ports.RoleAssistant, Content: core.TextContent("working")}
+	later := ports.MessageDTO{ID: "u2", Role: ports.RoleUser, Content: core.TextContent("now summarize Y")}
+
+	during := agentenkit.MessagesFromDTOs([]ports.MessageDTO{summary, call})
+	if !promptHasText(during[:1], "translate X") {
+		t.Fatal("while the run goes on, the summary turn quotes the request")
+	}
+	after := agentenkit.MessagesFromDTOs([]ports.MessageDTO{summary, call, later})
+	if promptHasText(after[:1], "translate X") || promptHasText(after[:1], "word for word") {
+		t.Fatal("once a newer request follows, the old one is not shown as the latest")
+	}
+}
+
+func TestCompaction_AUserTurnLargerThanTheTailIsNotKeptWordForWord(t *testing.T) {
+	h, _, _ := compactingRuntime(t)
+	deps := h.rt.Ports(nil)
+	th, _ := h.storage.Threads().Create(h.ctx, ports.ThreadInit{}, agentenkit.StorageContext{})
+	add := func(role ports.MessageRole, content json.RawMessage) {
+		if _, err := h.storage.Messages().Append(h.ctx, th.ID, ports.NewMessage{Role: role, Content: content}, agentenkit.StorageContext{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A pasted document past the 450-token tail: the reason a provider
+	// refuses the prompt. A forced compaction must not send it again.
+	add(ports.RoleUser, core.TextContent("read this "+strings.Repeat("d", 2_400)))
+	add(ports.RoleAssistant, core.PartsContent([]core.ContentPart{{Type: "tool-call", ToolCallID: "c1", ToolName: "lookup", Args: json.RawMessage(`{}`)}}))
+	add(ports.RoleTool, core.ToolResultContent("c1", "lookup", "found"))
+	out, err := agentenkit.CompactContext(h.ctx, deps, th.ID, "gpt-4o", core.CompactOptions{Force: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustEqual(t, out[1].Role, ports.RoleAssistant, "only the latest step is kept")
+	if strings.Contains(string(out[0].Content), "userTurn") {
+		t.Fatalf("the summary kept a turn past the tail share: %s", out[0].Content[:120])
 	}
 }

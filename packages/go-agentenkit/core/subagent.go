@@ -458,7 +458,7 @@ func RunNestedAgent(genCtx context.Context, sctx *SubagentCtx, d ports.NestedDes
 	// model can take far more than the window the app declares, so the
 	// provider would never refuse a prompt that grew past it.
 	compact := func(opts CompactOptions) ([]provider.Message, int, error) {
-		opts.AgentID, opts.RunID, opts.GenCtx, opts.Ledger = d.AgentID, sctx.BillingRunID, genCtx, sctx.Ledger
+		opts.AgentID, opts.AgentName, opts.RunID, opts.GenCtx, opts.Ledger = d.AgentID, d.Name, sctx.BillingRunID, genCtx, sctx.Ledger
 		history, err := CompactContext(io, deps, threadID, modelKey, opts)
 		if err != nil {
 			return nil, 0, err
@@ -473,7 +473,17 @@ func RunNestedAgent(genCtx context.Context, sctx *SubagentCtx, d ports.NestedDes
 	}
 	messages, tokens, err := compact(CompactOptions{})
 	if err != nil {
-		return nil, err
+		// As between steps: a failed summary is not worth failing the child
+		// for. It goes on with its whole history, and the loop tries again
+		// once that has grown.
+		Logger(deps).Warn("nested run could not compact when it started; going on without it",
+			"thread", threadID, "agent", d.AgentID, "err", err)
+		history := PromptHistory(persisted)
+		messages = RepairDanglingToolCalls(MessagesFromDTOs(history))
+		if deps.Config.PromptCaching {
+			messages = MarkPromptCaching(messages)
+		}
+		tokens = HistoryTokens(history)
 	}
 	_, line, tail := CompactionLine(deps, modelKey)
 	// A profile brings its own persona and step cap (§2.7); the descriptor

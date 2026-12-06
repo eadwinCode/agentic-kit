@@ -408,7 +408,11 @@ func MessagesFromDTOs(rows []ports.MessageDTO) []provider.Message {
 	out := make([]provider.Message, 0, len(rows))
 	for i, r := range rows {
 		if _, isSummary := summaryOf(r); isSummary {
-			out = append(out, summaryMessage(r, i+1 == len(rows) || rows[i+1].Role != ports.RoleUser))
+			asUser := i+1 == len(rows) || rows[i+1].Role != ports.RoleUser
+			// The kept user turn is the latest request only while no newer
+			// one follows; after that it is history, and the summary has it.
+			keep := asUser && !hasUserTurn(rows[i+1:])
+			out = append(out, summaryMessage(r, asUser, keep))
 			continue
 		}
 		out = append(out, MessageFromDTO(r))
@@ -416,11 +420,11 @@ func MessagesFromDTOs(rows []ports.MessageDTO) []provider.Message {
 	return out
 }
 
-// summaryMessage renders a stored summary. As a user turn it is marked so
-// the model reads it as a record of the past, not a new request. A user
-// turn the summary keeps word for word follows its text: every part of it
-// in a user turn, its text in a system message.
-func summaryMessage(r ports.MessageDTO, asUser bool) provider.Message {
+// summaryMessage renders a stored summary: a system message, or a user turn
+// marked so the model reads it as a record of the past, not a new request.
+// keep adds the user turn the summary keeps word for word, every part of
+// it, after the summary text.
+func summaryMessage(r ports.MessageDTO, asUser, keep bool) provider.Message {
 	summary := MessageFromDTO(r)
 	text := ""
 	for _, p := range summary.Content {
@@ -428,21 +432,12 @@ func summaryMessage(r ports.MessageDTO, asUser bool) provider.Message {
 			text += p.Text
 		}
 	}
-	var kept []provider.Part
-	if turn := summaryUserTurnContent(r); turn != nil {
-		kept = MessageFromDTO(ports.MessageDTO{Role: ports.RoleUser, Content: turn}).Content
-	}
 	if !asUser {
-		keptText := ""
-		for _, p := range kept {
-			if p.Type == provider.PartText {
-				keptText += p.Text
-			}
-		}
-		if keptText != "" {
-			text += userTurnHeading + keptText
-		}
 		return provider.Message{Role: provider.RoleSystem, Content: []provider.Part{{Type: provider.PartText, Text: text}}}
+	}
+	var kept []provider.Part
+	if turn := summaryUserTurnContent(r); keep && turn != nil {
+		kept = MessageFromDTO(ports.MessageDTO{Role: ports.RoleUser, Content: turn}).Content
 	}
 	parts := []provider.Part{{Type: provider.PartText, Text: summaryTurnPrefix + text}}
 	if len(kept) > 0 {

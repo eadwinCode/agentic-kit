@@ -94,8 +94,11 @@ export interface CompactOptions {
    *  tail is the usual share. */
   due?: boolean;
   /** Whose stream is compacted (§2.7). Absent or null is the main agent; a
-   *  nested run compacts its own stream, and its summary is stored there. */
+   *  nested run compacts its own stream, and its summary is stored there.
+   *  The summary call's usage row carries it, and `agentName`, so a child's
+   *  compaction is on the child's bill line. */
   agentId?: string | null;
+  agentName?: string;
 }
 
 // Returns a history array guaranteed to fit the model's budget. Compaction is
@@ -162,8 +165,11 @@ export async function compactContext(
   // A cut inside a run can put the run's own user turn into the summary. The
   // model would then see only a retelling of the request, and exact words,
   // links or copy can be lost. So when the kept tail has no user turn, the
-  // summary carries the latest one word for word.
-  const userTurn = tail.some((m) => m.role === 'user') ? undefined : latestUserTurn(older);
+  // summary carries the latest one word for word. Only when it fits the tail
+  // share: a turn larger than that is what made the prompt too big, and
+  // keeping it would send the same prompt again.
+  const latest = tail.some((m) => m.role === 'user') ? undefined : latestUserTurn(older);
+  const userTurn = latest !== undefined && estimateTokens(latest) <= tailBudget ? latest : undefined;
   const summary = await deps.storage.messages.append(threadId, {
     role: 'system',
     content: { type: 'CONTEXT_SUMMARY', text, coversUpTo, ...(userTurn !== undefined ? { userTurn } : {}) },
@@ -346,7 +352,8 @@ async function summaryCall(
   const meta = finalStep.providerMetadata;
   const usageRow: NewUsage = {
     ...(opts.runId ? { runId: opts.runId } : {}),
-    agentId: null,
+    agentId: opts.agentId ?? null,
+    ...(opts.agentName ? { agentName: opts.agentName } : {}),
     kind: 'compaction',
     step: 0,
     model: compactionModel,
