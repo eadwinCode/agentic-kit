@@ -17,7 +17,7 @@ import { resolveConfig } from '../src/core/types.js';
 /** A 1,800-token budget, compacting past 1,440, keeping a 450-token tail. The
  *  agent calls "fetch" `toolSteps` times, then answers; each fetch returns
  *  `resultChars` characters. */
-async function midRunRuntime(toolSteps: number, resultChars: number) {
+async function midRunRuntime(toolSteps: number, resultChars: number, summaryFails = false) {
   const prompts: any[][] = [];
   let summaryCalls = 0;
   const model = new MockLanguageModelV1({
@@ -43,6 +43,7 @@ async function midRunRuntime(toolSteps: number, resultChars: number) {
     modelId: 'mock-summarizer',
     doGenerate: async () => {
       summaryCalls += 1;
+      if (summaryFails) throw new Error('boom'); // every call fails, as a provider outage would
       return {
         text: 'summary',
         finishReason: 'stop',
@@ -154,5 +155,15 @@ describe('compaction between steps (§2.6)', () => {
     expect(r.compactions(ran.threadId)).toBeGreaterThan(0);
     expect(r.compactions(ran.threadId)).toBeLessThanOrEqual(3);
     expect(r.warnings).toContain('prompt still past the compaction line after compacting between steps');
+  });
+
+  it('a failed summary between steps does not fail the run', async () => {
+    const r = await midRunRuntime(8, 1_200, true);
+    const ran = await r.run('look it all up');
+
+    expect(r.storage.threads.store.get(ran.threadId)!.state).toBe('COMPLETED');
+    expect(r.prompts.length).toBe(9); // every step ran
+    expect(r.summaryCalls()).toBeGreaterThan(0);
+    expect(r.warnings).toContain('compaction between steps failed; going on without it');
   });
 });

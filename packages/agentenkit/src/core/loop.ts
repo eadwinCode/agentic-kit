@@ -633,26 +633,31 @@ export async function runLoop(
       }
     };
     const checkTokens = deps.checkTokenBudgetExhausted ?? defaultCheckTokenBudgetExhausted;
-    if (await exhausted('token budget', () => checkTokens({
-      ...check,
-      super: defaultCheckTokenBudgetExhausted,
-      tokensUsed: ledger.tokensUsed,
-      ...(input.tokenBudget ? { tokenBudget: input.tokenBudget } : {}),
-    }))) {
-      tokenExhausted = true;
-      break;
-    }
     const checkCost = deps.checkCostBudgetExhausted ?? defaultCheckCostBudgetExhausted;
-    if (await exhausted('cost budget', () => checkCost({
-      ...check,
-      super: defaultCheckCostBudgetExhausted,
-      costMicros: ledger.costMicros,
-      ...(ledger.currency ? { currency: ledger.currency } : {}),
-      ...(input.costBudgetMicros ? { costBudgetMicros: input.costBudgetMicros } : {}),
-    }))) {
-      costExhausted = true;
-      break;
-    }
+    // Runs both checks and marks the one that stops the run.
+    const capHit = async () => {
+      if (await exhausted('token budget', () => checkTokens({
+        ...check,
+        super: defaultCheckTokenBudgetExhausted,
+        tokensUsed: ledger.tokensUsed,
+        ...(input.tokenBudget ? { tokenBudget: input.tokenBudget } : {}),
+      }))) {
+        tokenExhausted = true;
+        return true;
+      }
+      if (await exhausted('cost budget', () => checkCost({
+        ...check,
+        super: defaultCheckCostBudgetExhausted,
+        costMicros: ledger.costMicros,
+        ...(ledger.currency ? { currency: ledger.currency } : {}),
+        ...(input.costBudgetMicros ? { costBudgetMicros: input.costBudgetMicros } : {}),
+      }))) {
+        costExhausted = true;
+        return true;
+      }
+      return false;
+    };
+    if (await capHit()) break;
 
     // 'tool-calls' → the SDK executed the step's tools; the loop feeds the
     // results back. Anything else ('stop', 'length', …) ends the run.
@@ -667,12 +672,27 @@ export async function runLoop(
         compacted = await c.compact();
       } catch (err) {
         if (input.abortSignal.aborted) break; // a stop during the summary call
-        throw err;
+        // The prompt is past the line, not past the window, so the next step
+        // can still go as it is. A failed summary is not worth failing the run
+        // for; the next try waits a while.
+        ((deps.log ?? console) as { warn?: (m: string, ...r: unknown[]) => void }).warn?.(
+          'compaction between steps failed; going on without it', {
+            threadId, runId: input.runId, err: err instanceof Error ? err.message : String(err),
+          });
+        compactAt = promptTokens + c.tail;
+        continue;
       }
+      if (input.abortSignal.aborted) break;
       // In place: the caller holds this array.
       input.messages.splice(0, input.messages.length, ...compacted.messages);
       promptTokens = compacted.tokens;
       compactAt = c.line;
+      // The last step's input count was for the old, larger prompt: a cut-off
+      // next call must not be billed at that size.
+      lastInput = 0;
+      // The summary call was billed to the run: it may have used up what the
+      // caps allowed.
+      if (await capHit()) break;
       if (compacted.tokens > c.line) {
         // What is left is the latest step or two, and they alone are past the
         // line. The call goes as it is and the provider decides; the next try

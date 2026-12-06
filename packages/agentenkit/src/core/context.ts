@@ -133,8 +133,13 @@ export async function compactContext(
   tailStart = stepStartAtOrAfter(history, tailStart);
   if (opts.force) {
     // Forced (a refusal, or asked for): the tail share is what proved too
-    // much, so only the latest step stays verbatim.
-    tailStart = stepStartAtOrAfter(history, history.length);
+    // much. The latest user turn and what came after stay verbatim when they
+    // fit the tail share, so the user's own words are kept; otherwise only the
+    // latest step does.
+    tailStart = history.map((m) => m.role).lastIndexOf('user');
+    if (tailStart < 0 || historyTokens(history.slice(tailStart)) > tailBudget) {
+      tailStart = stepStartAtOrAfter(history, history.length);
+    }
   }
   const older = history.slice(0, tailStart);
   const tail = history.slice(tailStart);

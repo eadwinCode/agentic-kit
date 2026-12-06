@@ -40,7 +40,10 @@ It compacts rarely and in big pieces, down to the tail share, so the cached
 prompt prefix holds for many steps in between. When the latest steps alone are
 past the line, nothing more can be cut: a warning is logged, the call goes as
 it is, and the next try waits until the prompt has grown by another tail's
-worth. Nested runs do not compact between steps.
+worth. A summary call that fails between steps is logged and the run goes on
+without it, since the prompt is past the line but still inside the window.
+The token and cost caps are checked again after the summary call. Nested runs
+do not compact between steps.
 
 When the kept tail opens on an assistant turn, the summary is sent as a user
 turn (starting "Summary of the conversation so far"), because Anthropic and
@@ -81,8 +84,9 @@ usage.context; // { usedTokens, budgetTokens, compactAtTokens, messages }
 
 The estimate is rough, so a provider can still refuse a prompt the platform
 thought would fit ("prompt is too long", `context_length_exceeded`, …). The
-run does not fail on it: the thread is compacted at once, keeping only the
-latest step verbatim, and the run goes on from the steps it already
+run does not fail on it: the thread is compacted at once, keeping the latest
+user turn and what came after verbatim if that fits the tail share (else only
+the latest step), and the run goes on from the steps it already
 saved. This happens once per segment; a second refusal fails the step like
 any other error. `isContextOverflow(err)` (Go: `core.IsContextOverflow`) is
 the check.
@@ -90,8 +94,9 @@ the check.
 ### Compacting on request
 
 `compactThread` (Go: `CompactThread`) summarizes a thread now, whatever its
-size, for a `/compact` command. Only the latest step stays as it is (between
-runs, that is the last answer). It
+size, for a `/compact` command. The latest user turn and what came after stay
+as they are when they fit the tail share; otherwise only the latest step does.
+It
 is refused while a run is queued or running, and the summary call is recorded
 without a run.
 

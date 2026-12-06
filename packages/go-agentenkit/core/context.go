@@ -170,8 +170,19 @@ func CompactContext(ctx context.Context, deps ports.RuntimePorts, threadID, mode
 	tailStart = stepStartAtOrAfter(history, tailStart)
 	if opts.Force {
 		// Forced (a refusal, or asked for): the tail share is what proved
-		// too much, so only the latest step stays verbatim.
-		tailStart = stepStartAtOrAfter(history, len(history))
+		// too much. The latest user turn and what came after stay verbatim
+		// when they fit the tail share, so the user's own words are kept;
+		// otherwise only the latest step does.
+		tailStart = len(history)
+		for i := len(history) - 1; i >= 0; i-- {
+			if history[i].Role == ports.RoleUser {
+				tailStart = i
+				break
+			}
+		}
+		if tailStart == len(history) || HistoryTokens(history[tailStart:]) > tailBudget {
+			tailStart = stepStartAtOrAfter(history, len(history))
+		}
 	}
 	older := history[:tailStart]
 	tail := history[tailStart:]

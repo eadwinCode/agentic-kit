@@ -25,6 +25,7 @@ import (
 type countingSummarizer struct {
 	mu    sync.Mutex
 	calls int
+	fail  bool // every call fails, as a provider outage would
 }
 
 func (m *countingSummarizer) ModelID() string { return "mock-summarizer" }
@@ -32,7 +33,11 @@ func (m *countingSummarizer) ModelID() string { return "mock-summarizer" }
 func (m *countingSummarizer) DoGenerate(context.Context, provider.GenerateParams) (*provider.GenerateResult, error) {
 	m.mu.Lock()
 	m.calls++
+	fail := m.fail
 	m.mu.Unlock()
+	if fail {
+		return nil, errBoom
+	}
 	return &provider.GenerateResult{Text: "summary", FinishReason: provider.FinishStop,
 		Usage: provider.Usage{InputTokens: 100, OutputTokens: 10}}, nil
 }
@@ -202,6 +207,22 @@ func TestCompaction_AStepLargerThanTheTailDoesNotLoop(t *testing.T) {
 		t.Fatalf("%d compactions for 3 tool steps: want at most one per step", n)
 	}
 	if !strings.Contains(logs.String(), "prompt still past the compaction line") {
+		t.Fatalf("no warning logged; logs:\n%s", logs.String())
+	}
+}
+
+func TestCompaction_AFailedSummaryBetweenStepsDoesNotFailTheRun(t *testing.T) {
+	h, chat, summarizer, logs := midRunRuntime(t, 8, 1_200)
+	summarizer.fail = true
+	ran := h.run(t, chat, agentenkit.RunInput{Prompt: "look it all up"})
+	h.handleNext(t)
+
+	mustEqual(t, h.thread(t, ran.ThreadID).State, ports.StateCompleted, "the run finishes")
+	mustEqual(t, h.model.Calls(), 9, "every step ran")
+	if summarizer.Calls() == 0 {
+		t.Fatal("no summary was tried")
+	}
+	if !strings.Contains(logs.String(), "compaction between steps failed") {
 		t.Fatalf("no warning logged; logs:\n%s", logs.String())
 	}
 }

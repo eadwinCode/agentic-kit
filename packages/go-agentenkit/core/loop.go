@@ -807,27 +807,34 @@ func RunLoop(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 		if checkTokens == nil {
 			checkTokens = DefaultCheckTokenBudgetExhausted
 		}
-		if budgetExhausted(ctx, deps, "token budget", input.BillingRunID, func() (bool, error) {
-			return checkTokens(ctx, ports.TokenBudgetCheck{
-				BudgetCheck: check, TokensUsed: ledger.TokensUsed(), TokenBudget: input.TokenBudget,
-				Super: DefaultCheckTokenBudgetExhausted,
-			})
-		}) {
-			out.TokenExhausted = true
-			break
-		}
 		checkCost := deps.CheckCostBudgetExhausted
 		if checkCost == nil {
 			checkCost = DefaultCheckCostBudgetExhausted
 		}
-		spent, currency := ledger.Spent()
-		if budgetExhausted(ctx, deps, "cost budget", input.BillingRunID, func() (bool, error) {
-			return checkCost(ctx, ports.CostBudgetCheck{
-				BudgetCheck: check, CostMicros: spent, Currency: currency, CostBudgetMicros: input.CostBudgetMicros,
-				Super: DefaultCheckCostBudgetExhausted,
-			})
-		}) {
-			out.CostExhausted = true
+		// capHit runs both checks and marks the one that stops the run.
+		capHit := func() bool {
+			if budgetExhausted(ctx, deps, "token budget", input.BillingRunID, func() (bool, error) {
+				return checkTokens(ctx, ports.TokenBudgetCheck{
+					BudgetCheck: check, TokensUsed: ledger.TokensUsed(), TokenBudget: input.TokenBudget,
+					Super: DefaultCheckTokenBudgetExhausted,
+				})
+			}) {
+				out.TokenExhausted = true
+				return true
+			}
+			spent, currency := ledger.Spent()
+			if budgetExhausted(ctx, deps, "cost budget", input.BillingRunID, func() (bool, error) {
+				return checkCost(ctx, ports.CostBudgetCheck{
+					BudgetCheck: check, CostMicros: spent, Currency: currency, CostBudgetMicros: input.CostBudgetMicros,
+					Super: DefaultCheckCostBudgetExhausted,
+				})
+			}) {
+				out.CostExhausted = true
+				return true
+			}
+			return false
+		}
+		if capHit() {
 			break
 		}
 
@@ -843,13 +850,27 @@ func RunLoop(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 				return out, ErrRunLockLost // the summary is a write too
 			}
 			compacted, tokens, err := c.Compact(ctx)
+			if aborted() {
+				break // a stop during the summary call
+			}
 			if err != nil {
-				if aborted() {
-					break // a stop during the summary call
-				}
-				return out, err
+				// The prompt is past the line, not past the window, so the
+				// next step can still go as it is. A failed summary is not
+				// worth failing the run for; the next try waits a while.
+				Logger(deps).Warn("compaction between steps failed; going on without it",
+					"thread", threadID, "run", input.RunID, "err", err)
+				compactAt = promptTokens + c.Tail
+				continue
 			}
 			messages, promptTokens, compactAt = compacted, tokens, c.Line
+			// The last step's input count was for the old, larger prompt: a
+			// cut-off next call must not be billed at that size.
+			lastInput = 0
+			// The summary call was billed to the run: it may have used up
+			// what the caps allowed.
+			if capHit() {
+				break
+			}
 			if tokens > c.Line {
 				// What is left is the latest step or two, and they alone are
 				// past the line. The call goes as it is and the provider
