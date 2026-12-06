@@ -6,7 +6,10 @@ import { MockLanguageModelV1 } from './v1-mock.js';
 import { setupAgentCore } from '../src/runtime.js';
 import { MemoryAdminStore } from '../src/admin/memory.js';
 import { MemoryBus, MemoryKv, MemoryQueue, MemoryStorage } from '../src/adapters/memory.js';
-import { historyTokens } from '../src/core/context.js';
+import { compactContext, historyTokens } from '../src/core/context.js';
+import { promptMessages } from '../src/core/messages.js';
+import { bindStorage } from '../src/core/state.js';
+import type { RuntimePorts } from '../src/ports/runtime.js';
 import { resolveConfig } from '../src/core/types.js';
 
 // A thread also compacts between the steps of one run, not only when a run
@@ -17,23 +20,30 @@ import { resolveConfig } from '../src/core/types.js';
 /** A 1,800-token budget, compacting past 1,440, keeping a 450-token tail. The
  *  agent calls "fetch" `toolSteps` times, then answers; each fetch returns
  *  `resultChars` characters. */
-async function midRunRuntime(toolSteps: number, resultChars: number, summaryFails = false) {
+async function midRunRuntime(toolSteps: number, resultChars: number, summaryFails = false, nested = false) {
   const prompts: any[][] = [];
   let summaryCalls = 0;
+  const usage = { promptTokens: 10, completionTokens: 5 };
   const model = new MockLanguageModelV1({
     provider: 'mock',
     modelId: 'mock-scripted',
     doStream: async ({ prompt }: any) => {
       prompts.push(prompt);
-      const i = prompts.length;
-      const chunks: LanguageModelV1StreamPart[] = i <= toolSteps
+      // Nested: the parent spawns one child first, and finishes last.
+      const i = prompts.length - (nested ? 1 : 0);
+      const chunks: LanguageModelV1StreamPart[] = nested && i === 0
+        ? [
+            { type: 'tool-call', toolCallType: 'function', toolCallId: 's1', toolName: 'spawnSubagent', args: JSON.stringify({ name: 'researcher', instructions: CHILD_BRIEF }) },
+            { type: 'finish', finishReason: 'tool-calls', usage },
+          ]
+        : i <= toolSteps
         ? [
             { type: 'tool-call', toolCallType: 'function', toolCallId: `c${i}`, toolName: 'fetch', args: '{}' },
-            { type: 'finish', finishReason: 'tool-calls', usage: { promptTokens: 10, completionTokens: 5 } },
+            { type: 'finish', finishReason: 'tool-calls', usage },
           ]
         : [
             { type: 'text-delta', textDelta: 'done' },
-            { type: 'finish', finishReason: 'stop', usage: { promptTokens: 10, completionTokens: 5 } },
+            { type: 'finish', finishReason: 'stop', usage },
           ];
       return { stream: simulateReadableStream({ chunks }), rawCall: { rawPrompt: null, rawSettings: {} } };
     },
@@ -66,37 +76,50 @@ async function midRunRuntime(toolSteps: number, resultChars: number, summaryFail
     instance: () => (name === 'summarizer' ? summarizer : model),
     contextWindow: 128_000,
   });
-  const runtime = await setupAgentCore({
-    storage, queue, bus: new MemoryBus(), kv: new MemoryKv(), admin: new MemoryAdminStore(),
-    config, resolveModel, log,
-  });
+  const bus = new MemoryBus();
+  const kv = new MemoryKv();
+  const admin = new MemoryAdminStore();
+  const runtime = await setupAgentCore({ storage, queue, bus, kv, admin, config, resolveModel, log });
+  const ports: RuntimePorts = { storage: bindStorage(storage, { state: {} }), queue, bus, kv, admin, config, resolveModel, log };
   let n = 0;
-  const chat = runtime.createStreamTextAgent({
-    name: 'chat',
-    model: 'gpt-4o',
-    tools: {
-      fetch: tool({
-        description: 'fetch',
-        inputSchema: z.object({}),
-        execute: async () => {
-          n += 1;
-          return `result-${n} ${'r'.repeat(resultChars)}`;
-        },
-      }),
-    },
-  });
+  const tools = {
+    fetch: tool({
+      description: 'fetch',
+      inputSchema: z.object({}),
+      execute: async () => {
+        n += 1;
+        return `result-${n} ${'r'.repeat(resultChars)}`;
+      },
+    }),
+  };
+  const chat = runtime.createStreamTextAgent(
+    nested
+      ? { name: 'chat', model: 'gpt-4o', subagents: { tools } }
+      : { name: 'chat', model: 'gpt-4o', tools },
+  );
   const run = async (prompt: string) => {
     const ran = await chat.run({ prompt });
     await runtime.worker.handleJob(queue.items.shift()!);
     return ran;
   };
   return {
-    storage, prompts, warnings, run,
+    storage, ports, prompts, warnings, run,
     summaryCalls: () => summaryCalls,
     compactions: (threadId: string) =>
       storage.events.store.get(threadId)!.filter((e) => e.type === 'CONTEXT_COMPACTED').length,
   };
 }
+
+/** A request whose exact words matter: a link and copy text. */
+const USER_WORDS = 'look it all up at https://example.com/menu?id=42 and use this copy as is: Fresh Bread Daily, since 1987';
+const CHILD_BRIEF = 'Find the answer and report back.';
+
+/** Whether any text part of a prompt holds `text`. */
+const promptHasText = (prompt: any[], text: string) =>
+  prompt.some((m) =>
+    typeof m.content === 'string'
+      ? m.content.includes(text)
+      : (m.content ?? []).some((p: any) => p?.type === 'text' && String(p.text).includes(text)));
 
 /** Sizes a prompt the way compaction sizes the stored history. */
 const promptTokens = (prompt: any[]) => historyTokens(prompt);
@@ -106,7 +129,7 @@ describe('compaction between steps (§2.6)', () => {
     // Each fetch result is about 300 tokens: eight of them are far past the
     // line, and the run starts well under it.
     const r = await midRunRuntime(8, 1_200);
-    const ran = await r.run('look it all up');
+    const ran = await r.run(USER_WORDS);
 
     expect(r.storage.threads.store.get(ran.threadId)!.state).toBe('COMPLETED');
     expect(r.prompts.length).toBe(9); // every step ran
@@ -130,7 +153,11 @@ describe('compaction between steps (§2.6)', () => {
     const after = r.prompts.find((p) => JSON.stringify(p).includes('Summary of the conversation so far'))!;
     expect(after[0].role).toBe('user');
     expect(after[1].role).toBe('assistant');
-    expect(JSON.stringify(after)).not.toContain('look it all up'); // the run's own turn went into the summary
+    // The run's own user turn went into the summary, but the summary keeps it
+    // word for word, and so does every later call.
+    expect(promptHasText(after, USER_WORDS)).toBe(true);
+    expect(promptHasText(r.prompts.at(-1)!, USER_WORDS)).toBe(true);
+    expect(promptHasText(after.slice(0, 1), "The user's latest request, word for word")).toBe(true);
 
     // Billed to the run, and announced.
     const rows = r.storage.usage.recorded.filter((u) => u.kind === 'compaction');
@@ -155,6 +182,63 @@ describe('compaction between steps (§2.6)', () => {
     expect(r.compactions(ran.threadId)).toBeGreaterThan(0);
     expect(r.compactions(ran.threadId)).toBeLessThanOrEqual(3);
     expect(r.warnings).toContain('prompt still past the compaction line after compacting between steps');
+  });
+
+  it('a nested run compacts its own stream between steps', async () => {
+    // The parent spawns one child. The child calls "fetch" eight times, each
+    // result about 300 tokens, then answers; the parent then finishes.
+    const r = await midRunRuntime(8, 1_200, false, true);
+    const ran = await r.run('research this');
+
+    expect(r.storage.threads.store.get(ran.threadId)!.state).toBe('COMPLETED');
+    expect(r.prompts.length).toBe(11); // every step ran
+    r.prompts.forEach((p) => expect(promptTokens(p)).toBeLessThanOrEqual(1_440));
+
+    // The summary is in the child's stream, not the parent's.
+    const msgs = r.storage.messages.store.get(ran.threadId)!;
+    const isSummary = (m: any) => m.content?.type === 'CONTEXT_SUMMARY';
+    const childId = msgs.find((m) => m.agentId)!.agentId!;
+    expect(msgs.filter((m) => m.agentId === childId && isSummary(m)).length).toBeGreaterThan(0);
+    expect(msgs.filter((m) => !m.agentId && isSummary(m)).length).toBe(0);
+
+    // The child's brief is kept word for word after the cut.
+    expect(promptHasText(r.prompts.at(-2)!, CHILD_BRIEF)).toBe(true);
+    // Billed to the run, and announced for the child.
+    // Billed to the run, on the child's line.
+    r.storage.usage.recorded.filter((u) => u.kind === 'compaction').forEach((u) => {
+      expect(u.runId).toBe(ran.runId);
+      expect(u.agentId).toBe(childId);
+      expect(u.agentName).toBe('researcher');
+    });
+    const events = r.storage.events.store.get(ran.threadId)!.filter((e) => e.type === 'CONTEXT_COMPACTED');
+    expect(events.length).toBeGreaterThan(0);
+    expect((events[0]!.payload as any).agentId).toBe(childId);
+  });
+
+  it('the kept user turn is shown only while it is the latest', () => {
+    const summary = { role: 'system', content: { type: 'CONTEXT_SUMMARY', text: 'summary', coversUpTo: 'u1', userTurn: 'translate X' } };
+    const call = { role: 'assistant', content: 'working' };
+    const later = { role: 'user', content: 'now summarize Y' };
+    // While the run goes on, the summary turn quotes the request.
+    expect(promptHasText(promptMessages([summary, call]).slice(0, 1), 'translate X')).toBe(true);
+    // Once a newer request follows, the old one is not shown as the latest.
+    const after = promptMessages([summary, call, later]).slice(0, 1);
+    expect(promptHasText(after, 'translate X')).toBe(false);
+    expect(promptHasText(after, 'word for word')).toBe(false);
+  });
+
+  it('a user turn larger than the tail is not kept word for word', async () => {
+    const r = await midRunRuntime(0, 0);
+    const th = await r.storage.threads.create({});
+    const add = (role: string, content: unknown) => r.storage.messages.append(th.id, { role: role as any, content });
+    // A pasted document past the 450-token tail: the reason a provider refuses
+    // the prompt. A forced compaction must not send it again.
+    await add('user', `read this ${'d'.repeat(2_400)}`);
+    await add('assistant', [{ type: 'tool-call', toolCallId: 'c1', toolName: 'lookup', args: {} }]);
+    await add('tool', [{ type: 'tool-result', toolCallId: 'c1', toolName: 'lookup', result: 'found' }]);
+    const out = await compactContext(r.ports, th.id, 'gpt-4o', { force: true });
+    expect(out[1]!.role).toBe('assistant'); // only the latest step is kept
+    expect((out[0]!.content as any).userTurn).toBeUndefined();
   });
 
   it('a failed summary between steps does not fail the run', async () => {

@@ -4,7 +4,7 @@ import type { ContextUsage, MessageDTO, NewUsage } from './types.js';
 import { publish } from './publish.js';
 import { fillTokens, providerMeta, recordCall, type RunLedger } from './usage.js';
 import { wireId } from './types.js';
-import { promptHistory, summaryOf } from './messages.js';
+import { promptHistory, summaryOf, summaryUserTurn } from './messages.js';
 
 /** Universal context ceiling across all models (§2.6) */
 export const CONTEXT_TOKEN_CEILING = 265_000;
@@ -93,6 +93,12 @@ export interface CompactOptions {
    *  between a run's steps), so the size is not measured again. The kept
    *  tail is the usual share. */
   due?: boolean;
+  /** Whose stream is compacted (§2.7). Absent or null is the main agent; a
+   *  nested run compacts its own stream, and its summary is stored there.
+   *  The summary call's usage row carries it, and `agentName`, so a child's
+   *  compaction is on the child's bill line. */
+  agentId?: string | null;
+  agentName?: string;
 }
 
 // Returns a history array guaranteed to fit the model's budget. Compaction is
@@ -109,9 +115,10 @@ export async function compactContext(
   opts: CompactOptions = {},
 ): Promise<MessageDTO[]> {
   const { budget, line, tail: tailBudget } = compactionLine(deps, model);
-  // Scoped to the main agent: unscoped, delegated turns would be compacted
-  // into — and then fed back through — the parent's prompt (§2.7)
-  const history = promptHistory(await deps.storage.messages.list(threadId, { agentId: null }));
+  // Scoped to one agent's stream: unscoped, delegated turns would be
+  // compacted into — and then fed back through — the parent's prompt (§2.7)
+  const agentId = opts.agentId ?? null;
+  const history = promptHistory(await deps.storage.messages.list(threadId, { agentId }));
 
   const total = historyTokens(history);
   if (!opts.force && !opts.due && total <= line) return history;
@@ -155,11 +162,23 @@ export async function compactContext(
   // summary and the turns since, never the whole history again.
   const lines = older.map((m) => `${m.role}: ${JSON.stringify(m.content)}\n`);
   const text = await summarizeLines(deps, threadId, opts, lines);
+  // A cut inside a run can put the run's own user turn into the summary. The
+  // model would then see only a retelling of the request, and exact words,
+  // links or copy can be lost. So when the kept tail has no user turn, the
+  // summary carries the latest one word for word. Only when it fits the tail
+  // share: a turn larger than that is what made the prompt too big, and
+  // keeping it would send the same prompt again.
+  const latest = tail.some((m) => m.role === 'user') ? undefined : latestUserTurn(older);
+  const userTurn = latest !== undefined && estimateTokens(latest) <= tailBudget ? latest : undefined;
   const summary = await deps.storage.messages.append(threadId, {
     role: 'system',
-    content: { type: 'CONTEXT_SUMMARY', text, coversUpTo },
+    content: { type: 'CONTEXT_SUMMARY', text, coversUpTo, ...(userTurn !== undefined ? { userTurn } : {}) },
+    ...(agentId ? { agentId } : {}),
   });
-  await publish(deps, threadId, 'CONTEXT_COMPACTED', { summarizedMessages: older.length });
+  await publish(deps, threadId, 'CONTEXT_COMPACTED', {
+    summarizedMessages: older.length,
+    ...(agentId ? { agentId } : {}),
+  });
 
   const out = [summary, ...tail];
   // Still over the window: a tail turn alone is larger than it. The next
@@ -178,6 +197,18 @@ function stepStartAtOrAfter(history: MessageDTO[], start: number): number {
     if (isStepStart(history[i]!)) return i;
   }
   return history.length;
+}
+
+/** The content of the newest user turn in a history: a user message, or
+ *  failing that the one an earlier summary carried. */
+function latestUserTurn(history: MessageDTO[]): unknown {
+  for (let i = history.length - 1; i >= 0; i -= 1) {
+    const m = history[i]!;
+    if (m.role === 'user') return m.content;
+    const kept = summaryUserTurn(m);
+    if (kept !== undefined) return kept;
+  }
+  return undefined;
 }
 
 /** Whether a tail may open on this message. A user turn may. So may an
@@ -321,7 +352,8 @@ async function summaryCall(
   const meta = finalStep.providerMetadata;
   const usageRow: NewUsage = {
     ...(opts.runId ? { runId: opts.runId } : {}),
-    agentId: null,
+    agentId: opts.agentId ?? null,
+    ...(opts.agentName ? { agentName: opts.agentName } : {}),
     kind: 'compaction',
     step: 0,
     model: compactionModel,

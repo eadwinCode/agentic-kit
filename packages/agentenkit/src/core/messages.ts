@@ -85,14 +85,53 @@ export function promptHistory<T extends { id: string; content: unknown }>(histor
  *  the model's own turn. */
 export const promptMessages = (messages: Array<{ role: string; content: unknown }>) =>
   messages.map((m, i) => {
-    const out = promptMessage(m);
-    if (!summaryOf(m) || messages[i + 1]?.role === 'user') return out;
-    return { role: 'user', content: SUMMARY_TURN_PREFIX + String(out.content) };
+    if (!summaryOf(m)) return promptMessage(m);
+    const asUser = messages[i + 1]?.role !== 'user';
+    // The kept user turn is the latest request only while no newer one
+    // follows; after that it is history, and the summary has it.
+    const keep = asUser && !messages.slice(i + 1).some((n) => n.role === 'user');
+    return summaryMessage(m, asUser, keep);
   });
 
+/** Renders a stored summary: a system message, or a user turn marked so the
+ *  model reads it as a record of the past, not a new request. `keep` adds the
+ *  user turn the summary keeps word for word, every part of it, after the
+ *  summary text. */
+function summaryMessage(
+  m: { role: string; content: unknown },
+  asUser: boolean,
+  keep: boolean,
+): { role: string; content: unknown } {
+  const text = String(promptMessage(m).content);
+  if (!asUser) return { role: 'system', content: text };
+  const turn = keep ? summaryUserTurn(m) : undefined;
+  const kept: any[] = turn === undefined
+    ? []
+    : typeof turn === 'string'
+      ? [{ type: 'text', text: turn }]
+      : Array.isArray(turn) ? turn : [];
+  return {
+    role: 'user',
+    content: [
+      { type: 'text', text: SUMMARY_TURN_PREFIX + text },
+      ...(kept.length > 0 ? [{ type: 'text', text: USER_TURN_HEADING }, ...kept] : []),
+    ],
+  };
+}
+
+/** The user turn a summary keeps word for word, as it was stored; undefined
+ *  when it is not a summary or keeps none. */
+export function summaryUserTurn(m: { content: unknown }): unknown {
+  if (!summaryOf(m)) return undefined;
+  const turn = (m.content as { userTurn?: unknown }).userTurn;
+  return turn === null ? undefined : turn;
+}
+
 /** Opens a summary sent as a user turn, so the model reads it as a record of
- *  the past, not a new request. The Go package uses the same words. */
+ *  the past, not a new request; and introduces the user turn it keeps word for
+ *  word. The Go package uses the same words. */
 const SUMMARY_TURN_PREFIX = 'Summary of the conversation so far (earlier turns were compacted into it):\n\n';
+const USER_TURN_HEADING = "\n\nThe user's latest request, word for word:\n\n";
 
 export const DANGLING_CALL_RESULT = {
   cancelled: true,

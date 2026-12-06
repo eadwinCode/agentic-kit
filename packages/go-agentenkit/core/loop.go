@@ -454,7 +454,7 @@ type LoopInput struct {
 	State             ports.AgentRunState
 	CacheSystemPrompt bool
 	// Compaction keeps the prompt under the compaction line between steps
-	// (§2.6). Nil never compacts inside the loop (a nested run).
+	// (§2.6). Nil never compacts inside the loop.
 	Compaction *StepCompaction
 }
 

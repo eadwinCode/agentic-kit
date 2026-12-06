@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/zendev-sh/goai"
+	"github.com/zendev-sh/goai/provider"
 
 	"github.com/eadwinCode/agentic-kit/packages/go-agentenkit/ports"
 )
@@ -452,12 +453,39 @@ func RunNestedAgent(genCtx context.Context, sctx *SubagentCtx, d ports.NestedDes
 	if kind == "" {
 		kind = ports.KindStreamText
 	}
-	messages := RepairDanglingToolCalls(MessagesFromDTOs(persisted))
-	if deps.Config.PromptCaching {
-		// Stamped like the parent's (§2.6). A nested run re-sends its whole
-		// brief and history on every step, exactly the shape caching is for.
-		messages = MarkPromptCaching(messages)
+	// A nested run compacts its own stream (§2.6, §2.7) the way the main
+	// agent does: when it starts or re-enters, and between its steps. Its
+	// model can take far more than the window the app declares, so the
+	// provider would never refuse a prompt that grew past it.
+	compact := func(opts CompactOptions) ([]provider.Message, int, error) {
+		opts.AgentID, opts.AgentName, opts.RunID, opts.GenCtx, opts.Ledger = d.AgentID, d.Name, sctx.BillingRunID, genCtx, sctx.Ledger
+		history, err := CompactContext(io, deps, threadID, modelKey, opts)
+		if err != nil {
+			return nil, 0, err
+		}
+		messages := RepairDanglingToolCalls(MessagesFromDTOs(history))
+		if deps.Config.PromptCaching {
+			// Stamped like the parent's (§2.6). A nested run re-sends its whole
+			// brief and history on every step, exactly the shape caching is for.
+			messages = MarkPromptCaching(messages)
+		}
+		return messages, HistoryTokens(history), nil
 	}
+	messages, tokens, err := compact(CompactOptions{})
+	if err != nil {
+		// As between steps: a failed summary is not worth failing the child
+		// for. It goes on with its whole history, and the loop tries again
+		// once that has grown.
+		Logger(deps).Warn("nested run could not compact when it started; going on without it",
+			"thread", threadID, "agent", d.AgentID, "err", err)
+		history := PromptHistory(persisted)
+		messages = RepairDanglingToolCalls(MessagesFromDTOs(history))
+		if deps.Config.PromptCaching {
+			messages = MarkPromptCaching(messages)
+		}
+		tokens = HistoryTokens(history)
+	}
+	_, line, tail := CompactionLine(deps, modelKey)
 	// A profile brings its own persona and step cap (§2.7); the descriptor
 	// carries the name, so a re-entry after an approval finds the same one.
 	system := fmt.Sprintf("You are the %q subagent. Complete the task, then stop.", d.Name)
@@ -504,6 +532,12 @@ func RunNestedAgent(genCtx context.Context, sctx *SubagentCtx, d ports.NestedDes
 			_, _ = Publish(io, deps, threadID, "SUBAGENT_CHUNK", map[string]any{
 				"agentId": d.AgentID, "chunk": p,
 			})
+		},
+		Compaction: &StepCompaction{
+			Tokens: tokens, Line: line, Tail: tail,
+			Compact: func(context.Context) ([]provider.Message, int, error) {
+				return compact(CompactOptions{Due: true})
+			},
 		},
 	}, sctx.Ledger)
 	if err != nil {

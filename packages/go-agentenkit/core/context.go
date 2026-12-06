@@ -128,6 +128,12 @@ type CompactOptions struct {
 	// check between a run's steps), so the size is not measured again. The
 	// kept tail is the usual share.
 	Due bool
+	// AgentID is whose stream is compacted (§2.7). Empty is the main agent;
+	// a nested run compacts its own stream, and its summary is stored there.
+	// The summary call's usage row carries it, and AgentName, so a child's
+	// compaction is on the child's bill line.
+	AgentID   string
+	AgentName string
 }
 
 // CompactContext returns a history guaranteed to fit the model's budget.
@@ -139,9 +145,13 @@ type CompactOptions struct {
 // compacts once each time it grows past the trigger, not on every run.
 func CompactContext(ctx context.Context, deps ports.RuntimePorts, threadID, model string, opts CompactOptions) ([]ports.MessageDTO, error) {
 	budget, line, tailBudget := CompactionLine(deps, model)
-	// Scoped to the main agent: unscoped, delegated turns would be compacted
-	// into, and then fed back through, the parent's prompt (§2.7)
-	stored, err := deps.Storage.Messages.List(ctx, threadID, ports.MainAgent)
+	// Scoped to one agent's stream: unscoped, delegated turns would be
+	// compacted into, and then fed back through, the parent's prompt (§2.7)
+	scope := ports.MainAgent
+	if opts.AgentID != "" {
+		scope = ports.AgentScope(opts.AgentID)
+	}
+	stored, err := deps.Storage.Messages.List(ctx, threadID, scope)
 	if err != nil {
 		return nil, err
 	}
@@ -210,13 +220,29 @@ func CompactContext(ctx context.Context, deps ports.RuntimePorts, threadID, mode
 	if err != nil {
 		return nil, err
 	}
+	// A cut inside a run can put the run's own user turn into the summary.
+	// The model would then see only a retelling of the request, and exact
+	// words, links or copy can be lost. So when the kept tail has no user
+	// turn, the summary carries the latest one word for word. Only when it
+	// fits the tail share: a turn larger than that is what made the prompt
+	// too big, and keeping it would send the same prompt again.
+	var userTurn json.RawMessage
+	if !hasUserTurn(tail) {
+		if turn := latestUserTurn(older); turn != nil && estimateTokens(turn) <= tailBudget {
+			userTurn = turn
+		}
+	}
 	summary, err := deps.Storage.Messages.Append(ctx, threadID, ports.NewMessage{
-		Role: ports.RoleSystem, Content: ContextSummaryContent(text, coversUpTo),
+		Role: ports.RoleSystem, Content: contextSummary(text, coversUpTo, userTurn), AgentID: opts.AgentID,
 	})
 	if err != nil {
 		return nil, err
 	}
-	if _, err := Publish(ctx, deps, threadID, "CONTEXT_COMPACTED", map[string]any{"summarizedMessages": len(older)}); err != nil {
+	compacted := map[string]any{"summarizedMessages": len(older)}
+	if opts.AgentID != "" {
+		compacted["agentId"] = opts.AgentID
+	}
+	if _, err := Publish(ctx, deps, threadID, "CONTEXT_COMPACTED", compacted); err != nil {
 		return nil, err
 	}
 	out := make([]ports.MessageDTO, 0, 1+len(tail))
@@ -252,6 +278,30 @@ func stepStartAtOrAfter(history []ports.MessageDTO, start int) int {
 		}
 	}
 	return len(history)
+}
+
+// hasUserTurn reports whether a history holds a user turn.
+func hasUserTurn(history []ports.MessageDTO) bool {
+	for _, m := range history {
+		if m.Role == ports.RoleUser {
+			return true
+		}
+	}
+	return false
+}
+
+// latestUserTurn is the content of the newest user turn in a history: a user
+// message, or failing that the one an earlier summary carried. Nil if none.
+func latestUserTurn(history []ports.MessageDTO) json.RawMessage {
+	for i := len(history) - 1; i >= 0; i-- {
+		if history[i].Role == ports.RoleUser {
+			return history[i].Content
+		}
+		if turn := summaryUserTurnContent(history[i]); turn != nil {
+			return turn
+		}
+	}
+	return nil
 }
 
 // isStepStart reports whether a tail may open on this message. A user turn
@@ -388,8 +438,8 @@ func summaryCall(ctx context.Context, deps ports.RuntimePorts, threadID string, 
 		record = opts.Ledger.Record
 	}
 	record(ctx, deps, threadID, ports.NewUsage{
-		RunID: opts.RunID,
-		Kind:  ports.KindCompaction, Model: deps.Config.CompactionModel,
+		RunID: opts.RunID, AgentID: opts.AgentID, AgentName: opts.AgentName,
+		Kind: ports.KindCompaction, Model: deps.Config.CompactionModel,
 		ModelID:               resolved.WireID(deps.Config.CompactionModel),
 		Outcome:               ports.UsageFinished,
 		ProviderMetadata:      providerMeta(res.ProviderMetadata, res.Response),
