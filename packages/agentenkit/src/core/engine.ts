@@ -20,7 +20,7 @@ import {
 } from './hitl.js';
 import { ACTIVE_STATES, publish, publishEvent, runStatePayload, transition, withPublishEvent } from './publish.js';
 import { closeNested, nestedRawTools, RunSlots, runNestedAgent, spawnSubagentTool, type SubagentCtx } from './subagent.js';
-import { attemptsKey, COUNTER_TTL_SECONDS, counterScope, redriveKey, runIdKey } from './keys.js';
+import { attemptsKey, COUNTER_TTL_SECONDS, counterScope, redriveKey, resumeCheckKey, runIdKey } from './keys.js';
 import { withRunState, type AgentRunState } from './state.js';
 import { TOOL_RUN, withToolRun, type ToolRun } from './builtin/run.js';
 import { callWithSandboxHook, releaseRunSandbox } from './builtin/sandbox.js';
@@ -1167,10 +1167,11 @@ export async function failLostRun(
  *
  *  - the same job, delivered twice by the queue (same run, same dispatch): a
  *    duplicate of work already running. Drop it.
- *  - another delivery of the same run — a retry, an approval's answer or its
- *    expiry (§2.5) — arriving while the current holder winds down. It has
- *    work to do once the lock clears, so it comes back. Dropping it would
- *    leave the thread waiting (or RUNNING) with nobody working on it.
+ *  - a park's answer or its expiry (§2.5) for the same run: never waits for
+ *    the lock. The holder takes it from here (see `dropResumeForHolder`).
+ *  - another delivery of the same run — a retry — arriving while the current
+ *    holder winds down. It has work to do once the lock clears, so it comes
+ *    back. Dropping it would leave the thread RUNNING with nobody on it.
  *  - an OLDER run that has not finished tearing down: this job never ran.
  *    Dropping it strands the message the user just sent, so it comes back.
  *
@@ -1197,6 +1198,9 @@ async function redriveOnLockConflict(
   }
   if (held && holder.runId === input.runId) {
     if (holder.dispatchId !== null && holder.dispatchId === input.dispatchId) return; // the same job, twice
+    if ((input.kind === 'resume' || input.kind === 'expiry') && durable && !isTerminal(durable.state)) {
+      return dropResumeForHolder(deps, agent, input, durable.state);
+    }
     if (!durable || durable.state === 'WAITING_FOR_INPUT') {
       // fall through to the redrive below
     } else if (isTerminal(durable.state)) {
@@ -1236,6 +1240,107 @@ async function redriveOnLockConflict(
   await failRun(deps, agent, input.threadId, input.runId, 'the run lock never cleared');
 }
 
+/** A park's answer or deadline (a resume or an expiry job) that finds its own
+ *  run holding the lock (§2.5). It never waits for the lock, so it can never
+ *  run out of tries and fail a live run:
+ *
+ *  - The thread is RUNNING (or QUEUED): the park was already resumed by the
+ *    delivery that holds the lock, with every answer. Answers live in the
+ *    kv, not on the job, so nothing is left for this one.
+ *  - The thread is WAITING: the holder is the parking segment winding down,
+ *    or another resume. Either way it looks at the parks again once it has
+ *    let go of the lock (`resumeIfReady`), and resumes them if they are all
+ *    settled by then.
+ *
+ *  On a WAITING thread, a holder that never takes that look could miss the
+ *  park: one that dies first, one that loses its lock, or a segment run
+ *  outside `executeWithPolicy`. So one delayed check comes back after a
+ *  lease, by when a dead holder's lock has lapsed. If a live holder still has
+ *  it, the check is dropped the same way and arms the next one. A burst of
+ *  these resumes arms one check (`resumeCheckKey`). A RUNNING thread arms
+ *  none: there is nothing left to pick up, and reclaim already covers a
+ *  holder that dies. */
+async function dropResumeForHolder(
+  deps: RuntimePorts,
+  agent: RegisteredAgent,
+  input: ExecuteInput,
+  state: ExecutionState,
+): Promise<void> {
+  const log = deps.log ?? console;
+  ((log as { info?: (m: string, ...r: unknown[]) => void }).info)?.(
+    "resume dropped: this run's own worker holds the lock and takes it from here",
+    { threadId: input.threadId, runId: input.runId, kind: input.kind, state },
+  );
+  if (state !== 'WAITING_FOR_INPUT') return;
+  // The flag lasts most of a lease, so a burst arms one check. The check comes
+  // at least a second after the flag is gone, so it can always arm the next
+  // one, however short the lease.
+  const { flagSeconds, delaySeconds } = resumeCheckTimes(deps.config.runLockLeaseSeconds);
+  try {
+    const armed = await deps.kv.set(resumeCheckKey(input.runId!), '1', { exSeconds: flagSeconds, onlyIfNotExists: true });
+    if (!armed) return;
+    // Housekeeping, like a park's expiry: its delay is not time spent waiting
+    // in line, so it must not count against maxQueueWaitMs.
+    const { enqueuedAt: _, ...check } = jobOf(agent, input, 'resume');
+    try {
+      await enqueueJob(deps, check, { delaySeconds, priority: PRIORITY_LOW });
+    } catch (err) {
+      await deps.kv.del(resumeCheckKey(input.runId!)).catch(() => undefined);
+      throw err;
+    }
+  } catch (err) {
+    // The check is a backup: failing to arm it must not fail or retry this
+    // job. The holder's look, the park's expiry and reclaim remain.
+    ((log as { warn?: (m: string, ...r: unknown[]) => void }).warn ?? log.error).call(log, 'delayed resume check not armed', {
+      threadId: input.threadId, runId: input.runId, err: String(err),
+    });
+  }
+}
+
+/** How long the resume-check flag lives, and how long the check waits: the
+ *  flag lasts three quarters of a lease, the check comes a lease later, and
+ *  always at least a second after the flag is gone. */
+function resumeCheckTimes(leaseSeconds: number) {
+  const flagSeconds = Math.max(1, Math.floor((leaseSeconds * 3) / 4));
+  return { flagSeconds, delaySeconds: Math.max(leaseSeconds, flagSeconds + 1) };
+}
+
+/** Runs `resumeIfReady` once a segment no longer holds the lock. It is
+ *  best-effort: if it fails, the segment still ran, and the delayed check,
+ *  the park's expiry or reclaim picks the park up. It never throws, so it
+ *  can never reach the retry path. */
+async function lookAfterLock(deps: RuntimePorts, agent: RegisteredAgent, input: ExecuteInput): Promise<void> {
+  await resumeIfReady(deps, agent, input).catch((err) => {
+    const log = deps.log ?? console;
+    ((log as { warn?: (m: string, ...r: unknown[]) => void }).warn ?? log.error).call(log, 'look after the lock failed; a later check picks the park up', {
+      threadId: input.threadId, runId: input.runId, err: String(err),
+    });
+  });
+}
+
+/** The look a segment takes after it has let go of the run lock (§2.5). A
+ *  resume that met the lock while the segment held it was dropped, trusting
+ *  this look (see `dropResumeForHolder`). If the thread is still parked on
+ *  this run and every open park is answered or expired, a resume is queued.
+ *  It reads the hot state first, so a segment that did not end parked pays
+ *  one kv read. */
+async function resumeIfReady(deps: RuntimePorts, agent: RegisteredAgent, input: ExecuteInput): Promise<void> {
+  if (!input.runId) return;
+  if ((await deps.kv.get(`agent:state:${input.threadId}`)) !== 'WAITING_FOR_INPUT') return;
+  if ((await deps.kv.get(runIdKey(input.threadId))) !== input.runId) return;
+  const open = await loadOpenHitls(deps, input.threadId);
+  if (open.length === 0) return;
+  for (const p of open) {
+    if ((await verdictReady(deps, p)) === 'open') return;
+  }
+  const log = deps.log ?? console;
+  ((log as { info?: (m: string, ...r: unknown[]) => void }).info)?.(
+    'parks settled while the lock was held; resume queued',
+    { threadId: input.threadId, runId: input.runId },
+  );
+  await enqueueJob(deps, jobOf(agent, input, 'resume'));
+}
+
 /** How long the given try waits (`runRedriveDelaySeconds`, doubled on each
  *  try, capped at the lease), and how long the tries before it waited in all. */
 function redriveDelay(deps: RuntimePorts, tries: number) {
@@ -1270,13 +1375,22 @@ export async function executeWithPolicy(
     // Only a run THIS worker executed may reset the retry budget — a
     // lock-conflict no-op must never clear it while the owning worker runs (§2.8)
     if (outcome === 'executed') {
-      await deps.kv.del(attemptsKey(scope));
-      await deps.kv.del(redriveKey(scope));
+      // Both counters are cleared even if one fails, as in Go (errors.Join).
+      const cleared = await Promise.allSettled([deps.kv.del(attemptsKey(scope)), deps.kv.del(redriveKey(scope))]);
+      // The lock is free now: pick up any answer that landed while this
+      // segment held it, even if the counters were not cleared.
+      await lookAfterLock(deps, agent, input);
+      const failed = cleared.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+      if (failed) throw failed.reason;
       return;
     }
 
     // A newer run owns the thread: this job is a genuine no-op.
     if (outcome === 'stale') return;
+
+    // This segment is done with the lock too, so it looks the same way: it
+    // may have parked before the lock slipped.
+    if (outcome === 'lock-lost') await lookAfterLock(deps, agent, input);
 
     await redriveOnLockConflict(deps, agent, input, maxAttempts);
   } catch (err) {

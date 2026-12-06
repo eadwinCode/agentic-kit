@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/rand/v2"
 	"slices"
 	"sync/atomic"
@@ -1325,9 +1326,11 @@ func Finalize(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAge
 //
 //   - the same job, delivered twice by the queue (same run, same dispatch):
 //     a duplicate of work already running. Drop it, and say so.
-//   - another delivery of the same run: a retry, an approval's answer or its
-//     expiry (§2.5), arriving while the current holder winds down. It has
-//     work to do once the lock clears, so it comes back.
+//   - a park's answer or its expiry (§2.5) for the same run: never waits for
+//     the lock. The holder takes it from here (see dropResumeForHolder).
+//   - another delivery of the same run: a retry, arriving while the current
+//     holder winds down. It has work to do once the lock clears, so it
+//     comes back.
 //   - an OLDER run that has not finished tearing down: this job never ran.
 //     Dropping it strands the message the user just sent, so it comes back.
 //
@@ -1364,6 +1367,9 @@ func redriveOnLockConflict(ctx context.Context, deps ports.RuntimePorts, agent *
 		if holderDispatch != "" && holderDispatch == input.DispatchID {
 			log.Info("duplicate delivery dropped: this job is already running")
 			return nil
+		}
+		if (input.Kind == ports.JobResume || input.Kind == ports.JobExpiry) && durable != nil && !isTerminal(durable.State) {
+			return dropResumeForHolder(ctx, deps, agent, input, durable.State, log)
 		}
 		switch {
 		case durable == nil || durable.State == ports.StateWaitingForInput:
@@ -1409,6 +1415,100 @@ func redriveOnLockConflict(ctx context.Context, deps ports.RuntimePorts, agent *
 		return err
 	}
 	return failRun(ctx, deps, agent, input.ThreadID, input.RunID, "the run lock never cleared")
+}
+
+// dropResumeForHolder handles a park's answer or deadline (a resume or an
+// expiry job) that finds its own run holding the lock (§2.5). It never waits
+// for the lock, so it can never run out of tries and fail a live run:
+//
+//   - The thread is RUNNING (or QUEUED): the park was already resumed by the
+//     delivery that holds the lock, with every answer. Answers live in the
+//     kv, not on the job, so nothing is left for this one.
+//   - The thread is WAITING: the holder is the parking segment winding down,
+//     or another resume. Either way it looks at the parks again once it has
+//     let go of the lock (resumeIfReady), and resumes them if they are all
+//     settled by then.
+//
+// On a WAITING thread, a holder that never takes that look could miss the
+// park: one that dies first, one that loses its lock, or a segment run
+// outside ExecuteWithPolicy. So one delayed check comes back after a lease,
+// by when a dead holder's lock has lapsed. If a live holder still has it,
+// the check is dropped the same way and arms the next one. A burst of these
+// resumes arms one check (ResumeCheckKey). A RUNNING thread arms none: there
+// is nothing left to pick up, and reclaim already covers a holder that dies.
+func dropResumeForHolder(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgent, input ExecuteInput, state ports.ExecutionState, log *slog.Logger) error {
+	log.Info("resume dropped: this run's own worker holds the lock and takes it from here", "state", string(state))
+	if state != ports.StateWaitingForInput {
+		return nil
+	}
+	// The flag lasts most of a lease, so a burst arms one check. The check
+	// comes at least a second after the flag is gone, so it can always arm
+	// the next one, however short the lease. Whole seconds, as in TS.
+	flag, delay := resumeCheckTimes(deps.Config.RunLockLease)
+	armed, err := deps.Kv.Set(ctx, ResumeCheckKey(input.RunID), "1", ports.SetOptions{Expiry: flag, OnlyIfNotExists: true})
+	if err == nil && armed {
+		check := input.job(agent.Name, ports.JobResume)
+		// Housekeeping, like a park's expiry: its delay is not time spent
+		// waiting in line, so it must not count against MaxQueueWait.
+		check.EnqueuedAt = 0
+		if err = EnqueueJob(ctx, deps, check, &ports.EnqueueOptions{Delay: delay, Priority: ports.PriorityLow}); err != nil {
+			_ = deps.Kv.Del(ctx, ResumeCheckKey(input.RunID))
+		}
+	}
+	// The check is a backup: failing to arm it must not fail or redeliver
+	// this job. The holder's look, the park's expiry and reclaim remain.
+	if err != nil {
+		log.Warn("delayed resume check not armed", "err", err)
+	}
+	return nil
+}
+
+// resumeCheckTimes is how long the resume-check flag lives, and how long the
+// check waits: the flag lasts three quarters of a lease, the check comes a
+// lease later, and always at least a second after the flag is gone.
+func resumeCheckTimes(lease time.Duration) (flag, delay time.Duration) {
+	flag = max((lease * 3 / 4).Truncate(time.Second), time.Second)
+	return flag, max(lease, flag+time.Second)
+}
+
+// lookAfterLock runs resumeIfReady once a segment no longer holds the lock.
+// A shutdown must not skip it. It is best-effort: if it fails, the segment
+// still ran, and the delayed check, the park's expiry or reclaim picks the
+// park up.
+func lookAfterLock(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgent, input ExecuteInput) {
+	if err := resumeIfReady(context.WithoutCancel(ctx), deps, agent, input); err != nil {
+		Logger(deps).Warn("look after the lock failed; a later check picks the park up", "thread", input.ThreadID, "run", input.RunID, "err", err)
+	}
+}
+
+// resumeIfReady is the look a segment takes after it has let go of the run
+// lock (§2.5). A resume that met the lock while the segment held it was
+// dropped, trusting this look (see dropResumeForHolder). If the thread is
+// still parked on this run and every open park is answered or expired, a
+// resume is queued. It reads the hot state first, so a segment that did not
+// end parked pays one kv read.
+func resumeIfReady(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgent, input ExecuteInput) error {
+	if input.RunID == "" {
+		return nil
+	}
+	if state, _, err := deps.Kv.Get(ctx, StateKey(input.ThreadID)); err != nil || state != string(ports.StateWaitingForInput) {
+		return err
+	}
+	if current, err := CurrentRunID(ctx, deps, input.ThreadID); err != nil || current != input.RunID {
+		return err
+	}
+	open, err := LoadOpenHitls(ctx, deps, input.ThreadID)
+	if err != nil || len(open) == 0 {
+		return err
+	}
+	for _, p := range open {
+		st, err := verdictReady(ctx, deps, p)
+		if err != nil || st == "open" {
+			return err
+		}
+	}
+	Logger(deps).Info("parks settled while the lock was held; resume queued", "thread", input.ThreadID, "run", input.RunID)
+	return EnqueueJob(ctx, deps, input.job(agent.Name, ports.JobResume), nil)
 }
 
 // redriveDelay is how long the given try waits (RunRedriveDelay, doubled on
@@ -1462,13 +1562,19 @@ func ExecuteWithPolicy(ctx context.Context, deps ports.RuntimePorts, agent *Regi
 		switch outcome {
 		case OutcomeExecuted:
 			// Only a run THIS worker executed may reset the retry budget (§2.8)
-			if err := deps.Kv.Del(ctx, AttemptsKey(scope)); err != nil {
-				return err
-			}
-			return deps.Kv.Del(ctx, RedriveKey(scope))
+			delErr := errors.Join(deps.Kv.Del(ctx, AttemptsKey(scope)), deps.Kv.Del(ctx, RedriveKey(scope)))
+			// The lock is free now: pick up any answer that landed while
+			// this segment held it, even if the counters were not cleared.
+			lookAfterLock(ctx, deps, agent, input)
+			return delErr
 		case OutcomeStale:
 			return nil // a newer run owns the thread: this job is a genuine no-op
 		default:
+			if outcome == OutcomeLockLost {
+				// This segment is done with the lock too, so it looks the
+				// same way: it may have parked before the lock slipped.
+				lookAfterLock(ctx, deps, agent, input)
+			}
 			return redriveOnLockConflict(ctx, deps, agent, input, maxAttempts)
 		}
 	}
