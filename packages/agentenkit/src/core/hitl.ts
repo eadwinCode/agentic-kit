@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import type { RuntimePorts } from '../ports/runtime.js';
 import type { RespondInput, RespondResult } from '../ports/runtime.js';
-import type { AgentEvent, NestedDescriptor, ProviderOptions, ResumeInfo } from './types.js';
+import type { AgentEvent, CallRisk, NestedDescriptor, ProviderOptions, ResumeInfo } from './types.js';
 import type { AgentRunState } from './state.js';
 import { publish, publishEvent, runStatePayload, transition } from './publish.js';
+import { APPROVAL_GATE, approvalGate, riskOf, type RiskSettings } from './approval.js';
 import { currentRunId, setInboxHint } from './keys.js';
 import { reclaimIfOrphaned } from './reclaim.js';
 import { enqueueJob } from './lease.js';
@@ -93,6 +94,9 @@ export interface ParkRequest {
   /** The result the call gets when it is detached. Absent, a note that says
    *  the job is still running (see DEFAULT_PLACEHOLDER). */
   placeholder?: unknown;
+  /** The call's risk and kind, for an approval: it rides the INPUT_REQUIRED
+   *  event, so a UI can show how much is at stake. */
+  risk?: CallRisk;
 }
 
 /** What a detached call gets as its result when the tool gave no
@@ -152,6 +156,8 @@ export interface ParkInput {
   detachable?: boolean;
   /** See ParkRequest.placeholder. */
   placeholder?: unknown;
+  /** See ParkRequest.risk. */
+  risk?: CallRisk;
 }
 
 /** Holds the parks a segment raised until the step that raised them is saved
@@ -227,30 +233,53 @@ export function withHitl(
         ...(request.ttlMs !== undefined ? { ttlMs: request.ttlMs } : {}),
         ...(request.detachable ? { detachable: true } : {}),
         ...(request.placeholder !== undefined ? { placeholder: request.placeholder } : {}),
+        ...(request.risk ? { risk: request.risk } : {}),
       };
       // Written once the step is saved; with no box, at once.
       if (ctx.parks) ctx.parks.add(p);
       else await parkForApproval(deps, p);
       return { [HITL_PARKED]: toolCallId };
     };
-    if ((t as any)?.requiresConfirmation) {
-      out[name] = {
-        ...t,
-        execute: (args: unknown, opts: { toolCallId?: string; abortSignal?: AbortSignal }) =>
-          park(opts?.toolCallId ?? randomUUID(), args, { reason: REASON_APPROVAL }, opts?.abortSignal),
+    const gate = approvalGate(deps, threadId, name, ctx);
+    // gated asks the gate first: a call it holds back parks as an approval,
+    // one it lets through runs. Every call carries the gate in its options,
+    // so a tool that asks for approval itself (askFor) decides the same way.
+    const gated = (run?: (args: unknown, opts: any) => Promise<unknown>) =>
+      async (args: unknown, opts: { toolCallId?: string; abortSignal?: AbortSignal }) => {
+        const toolCallId = opts?.toolCallId ?? randomUUID();
+        let r: CallRisk;
+        let ask: boolean;
+        try {
+          r = await riskOf(t as RiskSettings, args);
+          // Nothing to run: it waits, and the gate is not asked, so no auto
+          // approval is written for a call that waits.
+          ask = !run || (await gate(args, r, toolCallId));
+        } catch (err) {
+          // An error here is the call's, like the tool's own (see below):
+          // the model sees it as the call's result, as in Go.
+          if (err instanceof RunStoppedError || opts?.abortSignal?.aborted) throw err;
+          const message = err instanceof Error ? err.message : String(err);
+          ctx.toolErrors?.set(toolCallId, message);
+          return `error: ${message}`;
+        }
+        if (ask || !run) return park(toolCallId, args, { reason: REASON_APPROVAL, risk: r }, opts?.abortSignal);
+        return run(args, { ...opts, toolCallId, [APPROVAL_GATE]: gate });
       };
-      continue;
-    }
     const execute = (t as any)?.execute as
       | ((args: unknown, opts: any) => Promise<unknown>)
       | undefined;
+    if ((t as any)?.requiresConfirmation && !execute) {
+      // Nothing to run here: it always waits.
+      out[name] = { ...t, execute: gated() };
+      continue;
+    }
     if (!execute) {
       out[name] = t;
       continue;
     }
     out[name] = {
       ...t,
-      execute: async (args: unknown, opts: { toolCallId?: string; approval?: unknown }) => {
+      execute: gated(async (args: unknown, opts: { toolCallId?: string; approval?: unknown }) => {
         try {
           // Around the tool's own work, so the hook sees its real error, and
           // an error from the hook is handled below like the tool's own.
@@ -282,7 +311,7 @@ export function withHitl(
           }
           return park(opts?.toolCallId ?? randomUUID(), err.request.payload ?? null, err.request, (opts as any)?.abortSignal);
         }
-      },
+      }),
     };
   }
   return out;
@@ -334,6 +363,7 @@ export async function parkForApproval(deps: RuntimePorts, i: ParkInput): Promise
     expiresAt,
     ...(i.detachable ? { detachable: true } : {}),
     ...(i.placeholder !== undefined ? { placeholder: i.placeholder } : {}),
+    ...(i.risk ? { risk: i.risk.risk, kind: i.risk.kind } : {}),
   });
   // The park names its run and when the run started, like every other
   // STATE_CHANGE, so a client keeps its timer without refetching history.
@@ -573,7 +603,6 @@ export async function respond(deps: RuntimePorts, input: RespondInput): Promise<
     if (marker === 'skip') return { delivered: false, error: NO_MATCH };
     return { delivered: false, error: ALREADY_ANSWERED };
   }
-  await hitlResponseNotice(deps, input);
 
   // Resume the run segment through the queue — same dispatch path as the
   // original run, rebuilt from the ticket persisted in the event payload.
@@ -617,23 +646,37 @@ export async function respond(deps: RuntimePorts, input: RespondInput): Promise<
     await deps.kv.del(hitlKey(input.toolCallId)).catch(() => undefined);
     throw new Error(`resume dispatch: ${err instanceof Error ? err.message : String(err)}`);
   }
+  await recordAnswer(deps, input, runId);
   await withdrawExpiry(deps, input.threadId, input.toolCallId);
-
   return { delivered: true };
 }
 
 const NO_MATCH = 'No matching pending input request';
 const ALREADY_ANSWERED = 'This request was already answered';
 
-/** Bus-only fast-path notice (seq 0 = never persisted) for live UIs (§2.5). */
-async function hitlResponseNotice(deps: RuntimePorts, input: RespondInput): Promise<void> {
-  await deps.bus.publish(input.threadId, {
-    threadId: input.threadId,
-    seq: 0,
-    type: 'HITL_RESPONSE',
-    payload: { toolCallId: input.toolCallId, approved: input.approved },
-    createdAt: new Date(),
-  } as AgentEvent);
+/** Save HITL_RESPONSE in the thread record, as an entry of `runId` (the
+ *  parked run), and send it to live tabs. It is written only once the
+ *  answer is sure to stand (the resume, or the result, is queued), and
+ *  before anything else that may fail. Saved, it
+ *  is part of the run's record entries a snapshot replays, so a tab that
+ *  reloads drops the park's card, as a live tab did. A notice, it was lost
+ *  on reload, and every answered park of the run came back as waiting. Best
+ *  effort: the answer is already taken, and the tool result the run writes
+ *  next settles the park as well. A crash between the queue and this write
+ *  leaves no entry: until the run takes the answer (for sibling parks, once
+ *  the last of them is answered), a reload shows the park as waiting, and an
+ *  answer to it is refused as already given. Written first instead, a failed
+ *  queue would leave an answer on a park that is still open, which is worse. */
+async function recordAnswer(deps: RuntimePorts, input: RespondInput, runId: string | undefined): Promise<void> {
+  await publish(
+    deps, input.threadId, 'HITL_RESPONSE',
+    { toolCallId: input.toolCallId, approved: input.approved },
+    runId,
+  ).catch((err) => {
+    ((deps.log ?? console) as { warn?: (m: string, ...r: unknown[]) => void }).warn?.(
+      'answer not recorded', { threadId: input.threadId, toolCallId: input.toolCallId, err },
+    );
+  });
 }
 
 /** The park's own deadline is answered for: its row is withdrawn rather than
@@ -680,7 +723,8 @@ async function answerDetached(deps: RuntimePorts, input: RespondInput, park: Pen
     await deps.kv.del(hitlDetachedKey(input.toolCallId)).catch(() => {});
     throw err;
   }
-  await hitlResponseNotice(deps, input);
+  // The answer belongs to the run that made the park, which may be over.
+  await recordAnswer(deps, input, park.resume?.runId);
   await withdrawExpiry(deps, input.threadId, input.toolCallId);
   // The thread's current run takes it. The park's ticket only fits that run
   // when the park is its own.

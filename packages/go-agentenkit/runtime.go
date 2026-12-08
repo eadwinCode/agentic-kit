@@ -276,6 +276,18 @@ func (h *HITLAPI) Respond(ctx context.Context, input RespondInput) (RespondResul
 	return core.Respond(ctx, scoped, input)
 }
 
+// SetMode sets a thread's approval mode (see ApprovalMode). The next tool
+// call follows it, in a run that is going too; parks already waiting stay
+// as they are. Scoped by the input's state (§2.10).
+func (h *HITLAPI) SetMode(ctx context.Context, input SetApprovalModeInput) error {
+	return core.SetApprovalMode(ctx, h.c.scope(input.State, ""), input)
+}
+
+// Mode is a thread's approval mode now.
+func (h *HITLAPI) Mode(ctx context.Context, threadID string, state AgentRunState) (ApprovalMode, error) {
+	return core.ThreadApprovalMode(ctx, h.c.scope(state, ""), threadID)
+}
+
 // ReclaimIfOrphaned re-dispatches a thread whose approvals all expired.
 func (h *HITLAPI) ReclaimIfOrphaned(ctx context.Context, threadID string, state AgentRunState) (bool, error) {
 	return core.ReclaimIfOrphaned(ctx, h.c.scope(state, ""), threadID)

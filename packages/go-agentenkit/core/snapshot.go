@@ -153,6 +153,9 @@ func ThreadSnapshotOf(ctx context.Context, deps ports.RuntimePorts, threadID, af
 	if snap.Stream, err = SnapshotStreamOf(ctx, deps, threadID); err != nil {
 		return nil, err
 	}
+	if snap.ApprovalMode, err = ThreadApprovalMode(ctx, deps, threadID); err != nil {
+		return nil, err
+	}
 	return snap, nil
 }
 

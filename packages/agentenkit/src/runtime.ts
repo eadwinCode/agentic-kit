@@ -1,3 +1,5 @@
+import { setApprovalMode, threadApprovalMode } from './core/approval.js';
+import type { ApprovalMode } from './core/types.js';
 import type { AgentEvent } from './core/types.js';
 import { resolveConfig } from './core/types.js';
 import type {
@@ -205,6 +207,9 @@ export async function setupAgentCore(opts: RuntimeOptions): Promise<AgentCore> {
       },
       reclaimIfOrphaned: (threadId: string, state?: AgentRunState) =>
         reclaimIfOrphaned(scope(state), threadId),
+      setMode: (input: { threadId: string; mode: ApprovalMode; state?: AgentRunState }) =>
+        setApprovalMode(scope(input.state), input),
+      mode: (threadId: string, state?: AgentRunState) => threadApprovalMode(scope(state), threadId),
     },
 
     events: {

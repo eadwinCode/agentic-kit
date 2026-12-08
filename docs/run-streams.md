@@ -90,7 +90,7 @@ else.
 `Storage.events` now keeps only these platform types: `INPUT_REQUIRED`,
 `INPUT_EXPIRED`, `HITL_RESPONSE`, `RUN_REFUSED` (at pickup only), `TOKEN_BUDGET_EXHAUSTED`,
 `COST_BUDGET_EXHAUSTED`, `CONTEXT_COMPACTED`, `MESSAGES_DROPPED`,
-`RUN_STARTED`, `RUN_ENDED` — plus your own events published with
+`RUN_STARTED`, `RUN_ENDED`, `APPROVAL_MODE_SET`, `TOOL_AUTO_APPROVED` — plus your own events published with
 `{ durable: true }`.
 
 Everything else the platform used to store (`CHUNK`, `STEP_COMMITTED`,

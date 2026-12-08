@@ -130,7 +130,8 @@ Common stream events (the shapes follow [AG-UI](https://docs.ag-ui.com)):
 
 Common record entries: `INPUT_REQUIRED`, `INPUT_EXPIRED`, `HITL_RESPONSE`,
 `RUN_REFUSED` (at pickup only), `TOKEN_BUDGET_EXHAUSTED`, `COST_BUDGET_EXHAUSTED`,
-`CONTEXT_COMPACTED`, `MESSAGES_DROPPED`, `RUN_STARTED`, `RUN_ENDED`.
+`CONTEXT_COMPACTED`, `MESSAGES_DROPPED`, `RUN_STARTED`, `RUN_ENDED`,
+`APPROVAL_MODE_SET`, `TOOL_AUTO_APPROVED`.
 `STATE_CHANGE` is still sent live on the bus, but it is not stored.
 
 ### Your own events

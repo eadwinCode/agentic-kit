@@ -16,6 +16,9 @@ export type AgentRunConfigLike = Partial<AgentRunConfig> & {
   steerStatus?: number;
   /** What the steer cancel route returns. */
   cancelSteerResult?: Record<string, unknown>;
+  /** What the approval-mode route answers; `{ ok: true }` by default. A
+   *  function gets the request body and answers when it likes. */
+  approvalModeResult?: Record<string, unknown> | ((body: any) => Promise<Record<string, unknown>>);
 };
 
 export interface FakeStream {
@@ -41,7 +44,7 @@ const defaultSnapshot: ThreadSnapshot = {
  *  network or EventSource is involved — the transport being injectable is the
  *  same property that makes the hook testable. */
 export function harness(over: AgentRunConfigLike = {}) {
-  const { snapshot, historyStatus, runResult, runStatus, runHeaders, steerResult, steerStatus, cancelSteerResult, ...config } = over;
+  const { snapshot, historyStatus, runResult, runStatus, runHeaders, steerResult, steerStatus, cancelSteerResult, approvalModeResult, ...config } = over;
   const calls: Array<{ url: string; init?: RequestInit }> = [];
   const streams: FakeStream[] = [];
 
@@ -69,6 +72,14 @@ export function harness(over: AgentRunConfigLike = {}) {
       });
     }
     if (url.includes('threads')) return json({ threads: [] });
+    if (url.includes('approval-mode')) {
+      if (typeof approvalModeResult === 'function') {
+        return approvalModeResult(JSON.parse(String(init?.body ?? '{}')))
+          .then((res) => json(res, res.accepted === false ? 409 : 200));
+      }
+      const res = approvalModeResult ?? { ok: true };
+      return json(res, res.accepted === false ? 409 : 200);
+    }
     // Before `run`: neither steer route has "run" in it, but keep them first.
     if (url.includes('steer/cancel')) {
       const res = cancelSteerResult ?? { accepted: true };

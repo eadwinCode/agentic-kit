@@ -1,3 +1,4 @@
+import { threadApprovalMode } from './approval.js';
 import type { RuntimePorts, ThreadSnapshot } from '../ports/runtime.js';
 import { currentRunId } from './keys.js';
 import { ACTIVE_STATES } from './publish.js';
@@ -110,7 +111,8 @@ export async function threadSnapshot(
     (e) => (!!runId && e.runId === runId) || (JOB_ENTRIES.has(e.type) && jobs.has(toolCallIdOf(e))),
   );
   const stream = await snapshotStream(deps, threadId);
-  return { thread, messages, runs, lastEventSeq, activeEvents, stream };
+  const approvalMode = await threadApprovalMode(deps, threadId);
+  return { thread, messages, runs, lastEventSeq, activeEvents, stream, approvalMode };
 }
 
 /** A background job's own record entries, before a run takes its result. */

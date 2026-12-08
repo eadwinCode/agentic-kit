@@ -710,7 +710,71 @@ export interface AgentConfig {
    *  ended. `'wait'` (the default): it waits in the inbox and goes with the
    *  user's next message. `'wake'`: it starts a new run on its own. */
   detachedResults: 'wait' | 'wake';
+  /** A thread's approval mode until someone sets one (see `hitl.setMode`).
+   *  Default `'manual'`: every call above low risk waits for a person, as
+   *  before modes existed. */
+  approvalMode: ApprovalMode;
+  /** Asked about each call above low risk before the mode is. Unset leaves
+   *  every call to the mode. */
+  approvalPolicy?: ApprovalPolicy;
 }
+
+/** How much harm one tool call can do. `low` changes nothing (a read, a
+ *  search) and never waits. `medium` changes something that can be put back
+ *  (an edit, a draft). `high` cannot be undone, or reaches outside (a delete,
+ *  an email, a payment, a shell command): it waits for a person in every
+ *  mode. */
+export type Risk = 'low' | 'medium' | 'high';
+
+/** What sort of change a call makes. Only `'accept_edits'` reads it. */
+export type ToolKind = 'read' | 'edit' | 'other';
+
+/** One call's risk and kind. */
+export interface CallRisk {
+  risk: Risk;
+  kind: ToolKind;
+}
+
+/** Which calls run without a person approving them first. Low risk always
+ *  runs and high risk always waits; the mode decides medium. `'manual'`:
+ *  every medium call waits. `'accept_edits'`: a medium edit runs, any other
+ *  medium call waits. `'auto'`: every medium call runs. */
+export type ApprovalMode = 'manual' | 'accept_edits' | 'auto';
+
+export const APPROVAL_MODES: readonly ApprovalMode[] = ['manual', 'accept_edits', 'auto'];
+
+export function isApprovalMode(m: unknown): m is ApprovalMode {
+  return typeof m === 'string' && (APPROVAL_MODES as readonly string[]).includes(m);
+}
+
+/** Whether the mode lets a call with this risk run without a person. An
+ *  unknown risk is read as high. */
+export function modeAllows(mode: ApprovalMode, r: CallRisk): boolean {
+  if (r.risk === 'low') return true;
+  if (r.risk === 'medium') return mode === 'auto' || (mode === 'accept_edits' && r.kind === 'edit');
+  return false;
+}
+
+/** A call that may wait for approval, as `approvalPolicy` sees it. */
+export interface ApprovalCall extends CallRisk {
+  threadId: string;
+  toolCallId: string;
+  toolName: string;
+  /** The nested run that made the call; absent for the main agent. */
+  agentId?: string;
+  input: unknown;
+  /** The thread's mode right now. */
+  mode: ApprovalMode;
+}
+
+/** `approvalPolicy`'s answer: `'run'` runs the call without asking, whatever
+ *  its risk (the app's choice to make); `'ask'` makes it wait, whatever the
+ *  mode; `undefined` leaves it to the mode. */
+export type ApprovalVerdict = 'run' | 'ask' | undefined;
+
+/** An app's own rule for which calls wait, for cases a risk level cannot say
+ *  ("deletes under /tmp are fine"). */
+export type ApprovalPolicy = (call: ApprovalCall) => ApprovalVerdict | Promise<ApprovalVerdict>;
 
 /** What `billingPreCheck` receives: the thread about to run, the run's state
  *  (§2.10), and a way to publish on the thread before the refusal reaches the
@@ -781,6 +845,7 @@ export const DEFAULT_CONFIG: AgentConfig = {
   sandboxStateDir: '.agentenkit',
   steerInboxMax: 20,
   detachedResults: 'wait',
+  approvalMode: 'manual',
 };
 
 export function resolveConfig(partial?: Partial<AgentConfig>): AgentConfig {
@@ -822,6 +887,9 @@ export function resolveConfig(partial?: Partial<AgentConfig>): AgentConfig {
   }
   if (config.detachedResults !== 'wait' && config.detachedResults !== 'wake') {
     throw new Error(`Invalid config: detachedResults (${JSON.stringify(config.detachedResults)}) must be "wait" or "wake"`);
+  }
+  if (!isApprovalMode(config.approvalMode)) {
+    throw new Error(`Invalid config: approvalMode (${JSON.stringify(config.approvalMode)}) must be "manual", "accept_edits" or "auto"`);
   }
   if (!config.sandboxStateDir) config.sandboxStateDir = DEFAULT_CONFIG.sandboxStateDir;
   for (const key of ['stepTimeoutMs', 'segmentTimeoutMs', 'maxQueueWaitMs', 'maxQueueDepth', 'streamFlushMs'] as const) {

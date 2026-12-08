@@ -17,6 +17,102 @@ const sendEmail = markRequiresConfirmation(
 );
 ```
 
+## Approval modes
+
+Marking every risky tool by hand is all or nothing. Approval modes let the
+user choose, per thread, how much runs without asking.
+
+Each tool call has a **risk** and a **kind**:
+
+| Risk | Means | Examples |
+| :--- | :--- | :--- |
+| `low` | changes nothing | read a file, search |
+| `medium` | changes something that can be put back | edit a file, save a draft |
+| `high` | cannot be undone, or reaches outside | delete, send an email, pay, run a shell command |
+
+The kind is `read`, `edit` or `other`. Only `accept_edits` reads it.
+
+The thread's **mode** decides which calls wait for a person:
+
+| Mode | Low | Medium edit | Medium other | High |
+| :--- | :--- | :--- | :--- | :--- |
+| `manual` (default) | runs | waits | waits | waits |
+| `accept_edits` | runs | runs | waits | waits |
+| `auto` | runs | runs | runs | waits |
+
+High always waits, in every mode.
+
+Give a tool its risk with `markRisk`. A tool with a risk above low needs no
+`markRequiresConfirmation`: the mode decides.
+
+```ts
+import { markRisk } from 'agentenkit';
+
+const editFile = markRisk(tool({ /* … */ }), 'medium', 'edit');
+const deleteFile = markRisk(tool({ /* … */ }), 'high');
+// The risk can depend on the input: a view is low, a delete high.
+const files = markRisk(tool({ /* … */ }), (input) =>
+  input.op === 'rm' ? { risk: 'high' } : { risk: 'low', kind: 'read' });
+```
+
+In Go: `agentenkit.MarkRisk(t, agentenkit.RiskMedium, agentenkit.KindEdit)`,
+or set `Tool.RiskOf` for a risk per call.
+
+A tool with no risk keeps its old behaviour: one marked with
+`markRequiresConfirmation` is `high`, so it waits in every mode; any other
+tool is `low` and runs. With the default mode, `manual`, nothing changes for
+an app that does not use modes.
+
+The built-in sandbox tools follow the mode too: `bash` is high, a
+`text_editor` change is a medium edit, a view is low. An `approval` rule you
+pass to one of them still wins over the mode.
+
+### Setting the mode
+
+```ts
+await runtime.hitl.setMode({ threadId, mode: 'auto' });
+await runtime.hitl.mode(threadId); // → 'auto'
+```
+
+- The next tool call follows the new mode, in a run that is going too.
+- Parks already waiting stay as they are: a new mode approves nothing on its
+  own. Answer them as usual.
+- `approvalMode` on `run(...)` sets the mode before the run is queued, so a
+  new chat can start in a mode it has no thread for yet.
+- `config.approvalMode` is the mode of a thread nobody set one for.
+- The model can never change the mode: it is not a tool.
+- Nested runs follow the thread's mode.
+
+The mode is saved in the thread record as `APPROVAL_MODE_SET`; the latest one
+wins. The snapshot carries the current one as `approvalMode`.
+
+### What ran without asking
+
+A call above low risk that was let through without a person leaves one
+`TOOL_AUTO_APPROVED` entry: `{ toolCallId, toolName, risk, kind, mode, by,
+agentId? }`, where `by` is `mode` or `policy`. A UI can show "approved by
+auto mode" on that call, and you can check later what ran unattended. The
+entry is written when the call is let through, before it runs: it says
+nobody was asked, not that the call finished. Its tool result says how it
+went. A retried step writes no second entry. A
+waiting call's `INPUT_REQUIRED` carries its `risk` and `kind`, so a card can
+show how much is at stake.
+
+### Your own rule
+
+`config.approvalPolicy` is asked about each call above low risk before the
+mode is. Return `'run'`, `'ask'`, or nothing to leave it to the mode:
+
+```ts
+approvalPolicy: (call) =>
+  call.toolName === 'delete_file' && String(call.input?.path).startsWith('/tmp/') ? 'run' : undefined,
+```
+
+`'run'` may run even a high-risk call: that is your app's choice to make.
+The policy is never asked about a low-risk call, and never about a tool
+with no `execute` (it always waits). If the policy throws, the call fails
+with that error, and the model sees it as the call's result.
+
 ## What a park actually is
 
 **A durable state transition that holds no process.**
@@ -58,6 +154,11 @@ or the thread moved on. A park that [stepped aside](#a-park-that-steps-aside)
 can still be answered after the run moved on. Show it as "too late", not as an error. The first answer
 wins: a second one, from another tab or a retry, gets `This request was already
 answered` and never replaces the first.
+
+An answer is saved in the thread record as `HITL_RESPONSE`, an entry of the
+run, once the run is set to take it. A client that reloads mid-run replays the
+run's entries from the snapshot, so a park that was answered stays closed and
+only the parks that still wait come back.
 
 On approval the tool runs and the run resumes **where it stopped** — the step is
 not replayed. The answer is kept until the tool's result is saved, and the
@@ -225,7 +326,9 @@ With [`use-agentenkit`](./react.md) it is two fields and a call:
 ```
 
 The hook drops the card immediately and lets the server confirm, so a slow
-network does not leave a button looking unpressed.
+network does not leave a button looking unpressed. After a reload,
+`pendingInputs` holds only the parks that still wait: one with a saved answer,
+an expiry, a detach or a saved tool result does not come back.
 
 ## Testing it
 

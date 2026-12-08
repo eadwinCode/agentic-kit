@@ -27,6 +27,8 @@ export interface AgentRoutes {
   steer: string;
   /** POST { threadId, messageId } — take back a message that still waits */
   cancelSteer: string;
+  /** POST { threadId, mode } — set the thread's approval mode */
+  approvalMode: string;
   /** GET, server-sent events. Resumes from `cursor` ("<seq> <streamId>
    *  <offset>"); `since` is the record seq alone, for an older server.
    *  `lastMessageId` lets a catch-up carry only the messages after it. */
@@ -47,6 +49,7 @@ export const defaultRoutes: AgentRoutes = {
   respond: '/api/agent/respond',
   steer: '/api/agent/steer',
   cancelSteer: '/api/agent/steer/cancel',
+  approvalMode: '/api/agent/approval-mode',
   stream: '/api/agent/stream',
   history: '/api/agent/history',
   usage: '/api/agent/usage',
@@ -87,6 +90,8 @@ export interface ActivityLabels {
   runRefused: string;
   stopFailed: string;
   responseFailed: string;
+  /** `setApprovalMode` could not reach the server, or it refused. */
+  approvalModeFailed: string;
   loadFailed: string;
   /** `steer()` was called with no open thread. */
   steerNoThread: string;
@@ -122,6 +127,7 @@ export const defaultLabels: ActivityLabels = {
   runRefused: 'Run refused',
   stopFailed: 'Could not stop run',
   responseFailed: 'Could not send response',
+  approvalModeFailed: 'Could not change the approval mode',
   loadFailed: 'Could not load conversation',
   steerNoThread: 'There is no run to send this to',
   steerFailed: 'Could not send message',

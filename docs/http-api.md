@@ -14,6 +14,7 @@ Router; the shape is the same anywhere.
 | Start a run | `POST /api/agent/run` | `agent.run(...)` |
 | Stop a run | `POST /api/agent/control` | `agent.stop(threadId)` |
 | Answer an approval | `POST /api/agent/respond` | `runtime.hitl.respond(...)` |
+| Set the approval mode | `POST /api/agent/approval-mode` | `runtime.hitl.setMode(...)` |
 | Steer a run | `POST /api/agent/steer` | `agent.steer(...)` |
 | Take back a steer | `POST /api/agent/steer/cancel` | `agent.cancelSteer(...)` |
 | Hydrate a client | `GET /api/agent/history` | `runtime.getThreadSnapshot(...)` |

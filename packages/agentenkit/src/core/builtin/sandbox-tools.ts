@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { SandboxFileNotFoundError, type FileEntry, type Sandbox } from '../../ports/sandbox.js';
 import { parkForInput } from '../hitl.js';
+import { askFor } from '../approval.js';
+import type { CallRisk } from '../types.js';
 import { publishEvent } from '../publish.js';
 import { recordToolUsage, toolUseRow, type ToolRun } from './run.js';
 import { withThreadSandbox, type ThreadSandbox } from './sandbox.js';
@@ -40,7 +42,8 @@ export interface BashOptions {
   timeoutMs?: number;
   /** Commands allowed in one run. Default: no limit. */
   maxUses?: number;
-  /** Default `true`: every command waits for approval. */
+  /** Default: the thread's approval mode, with bash as a high risk: every
+   *  command waits, unless the app's `approvalPolicy` runs it. */
   approval?: ApprovalRule<BashInput>;
 }
 
@@ -54,7 +57,8 @@ export interface CodeExecutionOptions {
 
 export interface TextEditorOptions {
   maxUses?: number;
-  /** Default: changes wait for approval, `view` does not. */
+  /** Default: the thread's approval mode. A change is a medium edit (it
+   *  waits in `'manual'` only); a view never waits. */
   approval?: ApprovalRule<TextEditorInput>;
 }
 
@@ -97,12 +101,28 @@ async function overLimit(run: ToolRun, tool: string, maxUses: number | undefined
   return (await run.deps.kv.incrWithExpiry(`agent:tool:uses:${scope}:${tool}`, ttl)) > maxUses;
 }
 
-/** Ask for approval when the rule says so and this call is not already
- *  the approved one coming back. */
-async function needsApproval<I>(rule: ApprovalRule<I>, input: I, opts: { approval?: unknown }): Promise<boolean> {
+/** Ask for approval when the app's rule says so, or with no rule, when the
+ *  thread's approval mode says so for a call with this risk (see askFor).
+ *  The approved call coming back never asks. */
+async function needsApproval<I>(
+  rule: ApprovalRule<I> | undefined,
+  input: I,
+  opts: { approval?: unknown },
+  risk: CallRisk | null,
+): Promise<boolean> {
   if (opts.approval) return false;
+  if (rule === undefined) return risk ? askFor(opts, input, risk) : false;
   return typeof rule === 'function' ? Boolean(await rule(input)) : rule;
 }
+
+// The sandbox tools' risks. A shell command can do anything, so bash is high
+// and waits in every mode; an editor change is a medium edit; a view is low.
+// code_execution runs sealed, so it never asks unless the app says so, and
+// then it is medium. The Go runtime has the same.
+const BASH_RISK: CallRisk = { risk: 'high', kind: 'other' };
+const EDIT_RISK: CallRisk = { risk: 'medium', kind: 'edit' };
+const VIEW_RISK: CallRisk = { risk: 'low', kind: 'read' };
+const RUN_CODE_RISK: CallRisk = { risk: 'medium', kind: 'other' };
 
 /** Text over `max` UTF-16 units keeps its start and its end, with a line
  *  saying how much was cut from the middle: the start says what ran, the end
@@ -190,7 +210,9 @@ export async function runBash(
   const command = typeof input.command === 'string' ? input.command : '';
   const restart = input.restart === true;
   if (!command.trim() && !restart) return failed('bash: command is required');
-  if (await needsApproval(options.approval ?? true, input, opts)) throw parkForInput({ payload: input });
+  if (await needsApproval(options.approval, input, opts, BASH_RISK)) {
+    throw parkForInput({ payload: input, risk: BASH_RISK });
+  }
   if (await overLimit(run, 'bash', options.maxUses)) return failed(`bash: this run has used its ${options.maxUses} commands`);
   const live = liveOutput(run, 'bash', opts.toolCallId);
   try {
@@ -250,7 +272,9 @@ export async function runCodeExecution(
   const language = input.language ?? 'python';
   const runner = RUNNERS[language];
   if (!runner) return failed(`code_execution: language must be python or javascript, not ${JSON.stringify(language)}`);
-  if (await needsApproval(options.approval ?? false, input, opts)) throw parkForInput({ payload: input });
+  if (await needsApproval(options.approval ?? false, input, opts, null)) {
+    throw parkForInput({ payload: input, risk: RUN_CODE_RISK });
+  }
   if (await overLimit(run, 'code_execution', options.maxUses)) {
     return failed(`code_execution: this run has used its ${options.maxUses} runs`);
   }
@@ -467,8 +491,10 @@ export async function runTextEditor(
     return failed('text_editor: command must be view, create, str_replace, insert or undo_edit');
   }
   if (typeof input.path !== 'string' || !input.path.trim()) return failed('text_editor: path is required');
-  const rule = options.approval ?? ((i: TextEditorInput) => EDITS.has(i.command ?? ''));
-  if (await needsApproval(rule, input, opts)) throw parkForInput({ payload: input });
+  const isEdit = EDITS.has(input.command ?? '');
+  if (await needsApproval(options.approval, input, opts, isEdit ? EDIT_RISK : null)) {
+    throw parkForInput({ payload: input, risk: isEdit ? EDIT_RISK : VIEW_RISK });
+  }
   if (await overLimit(run, 'text_editor', options.maxUses)) {
     return failed(`text_editor: this run has used its ${options.maxUses} edits and views`);
   }

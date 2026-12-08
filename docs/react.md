@@ -88,7 +88,8 @@ messages in place — no second request, no reload. See
 **Actions**
 
 `run`, `steer`, `cancelQueued`, `dismissReturned`, `stop`, `respondToInput`,
-`newThread`, `selectThread`, `deleteThread`, `loadThreads`, `loadUsage`.
+`setApprovalMode`, `newThread`, `selectThread`, `deleteThread`, `loadThreads`,
+`loadUsage`.
 
 `run()` is refused while a run is queued, running or waiting on an approval,
 and while an earlier send is still on its way: a second send would wipe the
@@ -112,6 +113,15 @@ spots the marker a tool leaves while it waits for a person.
 The turn a send adds right away is swapped for the real one by an id the hook
 sends with it (`clientMessageId`, echoed on `MESSAGE_APPENDED`), never by
 matching its text.
+
+`approvalMode` is the thread's [approval mode](./human-in-the-loop.md#approval-modes)
+(`manual`, `accept_edits` or `auto`), kept in step with every tab.
+`setApprovalMode(mode)` shows the new mode at once and posts it to the
+`approvalMode` route; if the server refuses, the mode goes back and `error`
+says why. On a new chat, `approvalMode` is `null` (the server's default) until
+one is picked; a mode picked then is sent with the first message. Each item in
+`pendingInputs` carries the call's `risk` and `kind`, so a card can show how
+much is at stake.
 
 `stop()` and `respondToInput()` return `true` when the server confirms the
 action, and `false` on refusal or a transport failure. Failures appear in
@@ -229,6 +239,7 @@ See [Run steering](./steering.md) for the server side and the events.
 | `respond` | POST | `/api/agent/respond` |
 | `steer` | POST | `/api/agent/steer` |
 | `cancelSteer` | POST | `/api/agent/steer/cancel` |
+| `approvalMode` | POST | `/api/agent/approval-mode` — body `{ threadId, mode }` |
 | `stream` | GET (SSE) | `/api/agent/stream` — params `{ threadId, since, cursor, lastMessageId }` |
 | `history` | GET | `/api/agent/history` |
 | `usage` | GET | `/api/agent/usage` |
