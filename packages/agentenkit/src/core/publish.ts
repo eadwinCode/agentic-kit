@@ -27,6 +27,9 @@ export const RECORD_EVENT_TYPES: ReadonlySet<string> = new Set([
   'PARK_DETACHED',
   'PARK_RESULT_QUEUED',
   'PARK_RESULT_DELIVERED',
+  // Approval modes: a thread's mode, and what ran without a person.
+  'APPROVAL_MODE_SET',
+  'TOOL_AUTO_APPROVED',
 ]);
 
 /** The run an entry belongs to: the one given, else the one its payload
@@ -147,6 +150,8 @@ export const RESERVED_EVENT_TYPES: ReadonlySet<string> = new Set([
   'PARK_RESULT_QUEUED',
   'PARK_RESULT_DELIVERED',
   'STEP_INTERRUPTED',
+  'APPROVAL_MODE_SET',
+  'TOOL_AUTO_APPROVED',
 ]);
 
 export interface PublishEventOptions {

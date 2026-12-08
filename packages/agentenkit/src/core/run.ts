@@ -1,3 +1,5 @@
+import { writeApprovalMode } from './approval.js';
+import { isApprovalMode } from './types.js';
 import type { RuntimePorts, RunInput, RunResult } from '../ports/runtime.js';
 import { QueueFullError, UnsupportedError } from '../ports/queue.js';
 import type { RegisteredAgent } from './agent.js';
@@ -47,6 +49,18 @@ export async function run(
     };
   }
 
+  // Checked before a new chat gets its thread, so a bad mode leaves none.
+  // Null and '' mean "not set", as in Go.
+  const approvalMode = (input.approvalMode as unknown) === null || (input.approvalMode as unknown) === ''
+    ? undefined
+    : input.approvalMode;
+  if (approvalMode !== undefined && !isApprovalMode(approvalMode)) {
+    return {
+      accepted: false, threadId: input.threadId ?? '', reason: 'bad_input',
+      error: 'approvalMode must be "manual", "accept_edits" or "auto"',
+    };
+  }
+
   let threadId = input.threadId;
   if (!threadId) {
     const created = await deps.storage.threads.create({ model });
@@ -64,6 +78,10 @@ export async function run(
     // The caller asked for the prompt to go to the active run instead. An
     // edit cannot: it would rewrite turns the run is working from.
     if (input.ifActive && !input.editMessageId) {
+      // The mode first: written after the steer, a failed write would answer
+      // an error for a prompt that is already queued, and a retry would
+      // queue it twice.
+      if (approvalMode) await writeApprovalMode(deps, threadId, approvalMode);
       const steered = await steer(deps, agent, {
         threadId, prompt: input.prompt, mode: input.ifActive,
         ...(input.attachments ? { attachments: input.attachments } : {}),
@@ -254,6 +272,9 @@ export async function run(
       })
       .catch(() => undefined);
 
+    // A mode sent with the run is the thread's from now on. Written before
+    // the job exists, so the run's first call already follows it.
+    if (approvalMode) await writeApprovalMode(deps, threadId, approvalMode);
     if (!await dispatchActive(deps, threadId, runId)) {
       return { accepted: false, threadId, runId, error: 'Run was stopped before dispatch' };
     }

@@ -21,6 +21,7 @@ func (a *app) routes(static string) http.Handler {
 	mux.HandleFunc("POST /api/agent/run", a.run)
 	mux.HandleFunc("POST /api/agent/control", a.stop)
 	mux.HandleFunc("POST /api/agent/respond", a.respond)
+	mux.HandleFunc("POST /api/agent/approval-mode", a.setApprovalMode)
 	mux.HandleFunc("POST /api/agent/steer", a.steer)
 	mux.HandleFunc("POST /api/agent/steer/cancel", a.cancelSteer)
 	mux.HandleFunc("GET /api/agent/stream", a.stream)
@@ -78,6 +79,8 @@ func (a *app) run(w http.ResponseWriter, r *http.Request) {
 		State         agentenkit.AgentRunState `json:"state"`
 		// The client's own name for the turn, echoed on MESSAGE_APPENDED.
 		ClientMessageID string `json:"clientMessageId"`
+		// A mode picked on a new chat, sent with its first message.
+		ApprovalMode agentenkit.ApprovalMode `json:"approvalMode"`
 	}
 	if err := decode(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"accepted": false, "error": err.Error()})
@@ -98,6 +101,7 @@ func (a *app) run(w http.ResponseWriter, r *http.Request) {
 		// The run state (§2.10): reaches every storage call, tool and nested run.
 		State:           body.State,
 		ClientMessageID: body.ClientMessageID,
+		ApprovalMode:    body.ApprovalMode,
 	})
 	if err != nil {
 		fail(w, err)
@@ -146,6 +150,21 @@ func (a *app) respond(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusConflict
 	}
 	writeJSON(w, status, res)
+}
+
+// setApprovalMode sets which calls run without a person: manual,
+// accept_edits or auto. The next tool call follows it.
+func (a *app) setApprovalMode(w http.ResponseWriter, r *http.Request) {
+	var body agentenkit.SetApprovalModeInput
+	if err := decode(r, &body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"accepted": false, "error": err.Error()})
+		return
+	}
+	if err := a.rt.HITL.SetMode(r.Context(), body); err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"accepted": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"accepted": true, "mode": body.Mode})
 }
 
 // steer sends a message to the run that is going: queued for the next step,

@@ -65,6 +65,10 @@ func run(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgent, i
 	if input.IfActive != "" && input.IfActive != ports.SteerModeQueue && input.IfActive != ports.SteerModeInterrupt {
 		return ports.RunResult{Accepted: false, ThreadID: input.ThreadID, Error: `IfActive must be "", "queue" or "interrupt"`, Reason: ports.RefusedBadInput}, nil
 	}
+	// Checked before a new chat gets its thread, so a bad mode leaves none.
+	if input.ApprovalMode != "" && !input.ApprovalMode.Valid() {
+		return ports.RunResult{Accepted: false, ThreadID: input.ThreadID, Error: approvalModeError, Reason: ports.RefusedBadInput}, nil
+	}
 	// Model resolution order (§3.1): run input → spec default → DefaultModel
 	model := input.Model
 	if model == "" {
@@ -110,6 +114,14 @@ func run(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgent, i
 		// An edit cannot be steered: it rewrites turns the run is using.
 		if input.IfActive == "" || input.EditMessageID != "" {
 			return refuseFor(ports.RefusedActiveRun, "Thread has an active run")
+		}
+		// The mode first: written after the steer, a failed write would
+		// answer an error for a prompt that is already queued, and a retry
+		// would queue it twice.
+		if input.ApprovalMode != "" {
+			if err := setApprovalMode(ctx, deps, threadID, input.ApprovalMode); err != nil {
+				return ports.RunResult{}, err
+			}
 		}
 		steered, err := Steer(ctx, deps, agent, ports.SteerInput{
 			ThreadID: threadID, Prompt: input.Prompt, Attachments: input.Attachments, Mode: input.IfActive,
@@ -320,6 +332,13 @@ func run(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgent, i
 	// never fail a run, so this is best-effort.
 	_ = deps.Admin.Threads().Upsert(ctx, ports.NewAdminThread{ID: threadID, State: ports.StateQueued, Model: model, StartedWith: start})
 
+	// A mode sent with the run is the thread's from now on. Written before
+	// the job exists, so the run's first call already follows it.
+	if input.ApprovalMode != "" {
+		if err := setApprovalMode(ctx, deps, threadID, input.ApprovalMode); err != nil {
+			return ports.RunResult{}, err
+		}
+	}
 	if active, err := dispatchActive(ctx, deps, threadID, runID); err != nil {
 		return ports.RunResult{}, err
 	} else if !active {

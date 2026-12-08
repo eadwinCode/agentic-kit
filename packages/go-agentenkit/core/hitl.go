@@ -107,6 +107,9 @@ type ParkRequest struct {
 	// Placeholder is the result the model sees for a detached call. Nil
 	// keeps a default that says the job is still running.
 	Placeholder any
+	// Risk is the call's risk and kind, for an approval: it rides the
+	// INPUT_REQUIRED event, so a UI can show how much is at stake.
+	Risk *ports.CallRisk
 }
 
 // ParkForInput is what a tool returns to park itself:
@@ -151,6 +154,8 @@ type ParkInput struct {
 	Nested *ports.NestedDescriptor
 	// Resume is the dispatch ticket persisted in the INPUT_REQUIRED payload.
 	Resume ports.ResumeInfo
+	// Risk is the call's risk and kind, when it is an approval.
+	Risk *ports.CallRisk
 }
 
 // HitlCtx is what WithHitl needs to know about the stream it wraps.
@@ -234,7 +239,7 @@ func WithHitl(deps ports.RuntimePorts, threadID string, tools []ports.Tool, hc H
 			p := ParkInput{
 				ThreadID: threadID, ToolCallID: toolCallID, ToolName: name, Args: args,
 				AgentID: hc.AgentID, Frames: hc.Frames, Nested: hc.Nested, Resume: hc.Resume,
-				Reason: req.Reason, TTL: req.TTL, Detachable: req.Detachable,
+				Reason: req.Reason, TTL: req.TTL, Detachable: req.Detachable, Risk: req.Risk,
 			}
 			if req.Placeholder != nil {
 				p.Placeholder = MarshalPayload(req.Placeholder)
@@ -255,12 +260,39 @@ func WithHitl(deps ports.RuntimePorts, threadID string, tools []ports.Tool, hc H
 			}
 			return ParkedResult(toolCallID), nil
 		}
-		if t.RequiresConfirmation {
-			wrapped.Execute = func(ctx context.Context, input json.RawMessage) (string, error) {
-				return park(ctx, toolCallIDOr(ctx), input, ParkRequest{Reason: ReasonApproval})
+		gate := newApprovalGate(deps, threadID, name, hc)
+		// gated asks the gate first: a call it holds back parks as an
+		// approval, one it lets through runs. Every call carries the gate,
+		// so a tool that asks for approval itself (AskFor) decides the same
+		// way.
+		gated := func(run func(ctx context.Context, input json.RawMessage) (string, error)) func(ctx context.Context, input json.RawMessage) (string, error) {
+			return func(ctx context.Context, input json.RawMessage) (string, error) {
+				ctx = contextWithApprovalGate(ctx, gate)
+				// An error here is the call's, like the tool's own: the
+				// model sees it as the call's result.
+				r, err := riskOf(ctx, t, input)
+				if err != nil {
+					return "", err
+				}
+				// Nothing to run: it waits, and the gate is not asked, so
+				// no auto approval is written for a call that waits.
+				ask := run == nil
+				if !ask {
+					if ask, err = gate(ctx, input, r); err != nil {
+						return "", err
+					}
+				}
+				if ask {
+					return park(ctx, toolCallIDOr(ctx), input, ParkRequest{Reason: ReasonApproval, Risk: &r})
+				}
+				return run(ctx, input)
 			}
+		}
+		if t.RequiresConfirmation && execute == nil {
+			// Nothing to run here: it always waits.
+			wrapped.Execute = gated(nil)
 		} else if execute != nil {
-			wrapped.Execute = func(ctx context.Context, input json.RawMessage) (string, error) {
+			wrapped.Execute = gated(func(ctx context.Context, input json.RawMessage) (string, error) {
 				output, err := execute(ctx, input)
 				req, parked := AsParkRequest(err)
 				if !parked {
@@ -272,7 +304,7 @@ func WithHitl(deps ports.RuntimePorts, threadID string, tools []ports.Tool, hc H
 					return "", fmt.Errorf("tool %s parked again on resume; a resumed call must return", name)
 				}
 				return park(ctx, toolCallIDOr(ctx), MarshalPayload(req.Payload), req)
-			}
+			})
 		}
 		out = append(out, wrapped)
 	}
@@ -304,6 +336,9 @@ type inputRequiredPayload struct {
 	// Detachable and Placeholder are the tool's own (see ParkRequest).
 	Detachable  bool            `json:"detachable,omitempty"`
 	Placeholder json.RawMessage `json:"placeholder,omitempty"`
+	// Risk and Kind are the call's, for an approval (see ports.CallRisk).
+	Risk ports.Risk     `json:"risk,omitempty"`
+	Kind ports.ToolKind `json:"kind,omitempty"`
 }
 
 // ParkForApproval is the §2.5 suspension as a durable state transition. NO
@@ -355,11 +390,15 @@ func ParkForApproval(ctx context.Context, deps ports.RuntimePorts, i ParkInput) 
 		ttl = deps.Config.HITLTTL
 	}
 	expiresAt := time.Now().Add(ttl)
-	if _, err := Publish(ctx, deps, i.ThreadID, "INPUT_REQUIRED", inputRequiredPayload{
+	payload := inputRequiredPayload{
 		ToolCallID: i.ToolCallID, ToolName: i.ToolName, AgentID: nullable(i.AgentID),
 		Arguments: args, InputSchema: nil, Frames: frames, Nested: i.Nested, Resume: &resume,
 		Reason: reason, ExpiresAt: &expiresAt, Detachable: i.Detachable, Placeholder: i.Placeholder,
-	}); err != nil {
+	}
+	if i.Risk != nil {
+		payload.Risk, payload.Kind = i.Risk.Risk, i.Risk.Kind
+	}
+	if _, err := Publish(ctx, deps, i.ThreadID, "INPUT_REQUIRED", payload); err != nil {
 		return err
 	}
 	// The park names its run and when the run started, like every other
@@ -608,11 +647,6 @@ func Respond(ctx context.Context, deps ports.RuntimePorts, input ports.RespondIn
 		}
 		return ports.RespondResult{Delivered: false, Error: "This request was already answered"}, nil
 	}
-	// Bus-only fast-path notice (seq 0 = never persisted) for live UIs (§2.5)
-	_ = PublishNotice(ctx, deps, input.ThreadID, "HITL_RESPONSE", map[string]any{
-		"toolCallId": input.ToolCallID, "approved": input.Approved,
-	})
-
 	// Resume the run segment through the queue, rebuilt from the ticket
 	// persisted in the event payload. A legacy park without a ticket falls
 	// back to the default handle. REUSE the parked run's id, never mint a new
@@ -646,8 +680,31 @@ func Respond(ctx context.Context, deps ports.RuntimePorts, input ports.RespondIn
 	}
 	// The park's own deadline is answered for: its row is withdrawn rather
 	// than left to be delivered as a no-op. Best-effort, like the row itself.
+	recordAnswer(ctx, deps, input, runID)
 	if err := deps.Queue.Cancel(ctx, expiryJobKey(input.ToolCallID)); err != nil {
 		Logger(deps).Warn("park expiry row not withdrawn", "thread", input.ThreadID, "toolCall", input.ToolCallID, "err", err)
 	}
 	return ports.RespondResult{Delivered: true}, nil
+}
+
+// recordAnswer saves HITL_RESPONSE in the thread record, as an entry of
+// runID (the parked run), and sends it to live tabs. It is written only once
+// the answer is sure to stand (the resume, or the result, is queued), and
+// before anything else that may fail. It does not stop with the request: a
+// client that hangs up after its answer was taken still gets it saved. Saved,
+// it is part of the run's record entries a snapshot replays, so a tab that
+// reloads drops the park's card, as a live tab did. A notice, it was lost on
+// reload, and every answered park of the run came back as waiting. Best
+// effort: the answer is already taken, and the tool result the run writes
+// next settles the park as well. A crash between the queue and this write
+// leaves no entry: until the run takes the answer (for sibling parks, once
+// the last of them is answered), a reload shows the park as waiting, and an
+// answer to it is refused as already given. Written first instead, a failed
+// queue would leave an answer on a park that is still open, which is worse.
+func recordAnswer(ctx context.Context, deps ports.RuntimePorts, input ports.RespondInput, runID string) {
+	if _, err := PublishFor(context.WithoutCancel(ctx), deps, input.ThreadID, runID, "HITL_RESPONSE", map[string]any{
+		"toolCallId": input.ToolCallID, "approved": input.Approved,
+	}); err != nil {
+		Logger(deps).Warn("answer not recorded", "thread", input.ThreadID, "toolCall", input.ToolCallID, "err", err)
+	}
 }

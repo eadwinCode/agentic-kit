@@ -46,7 +46,11 @@ import type {
   ThreadSnapshot,
   ThreadUsage,
   WireStreamItem,
+  ApprovalMode,
+  Risk,
+  ToolKind,
 } from './types.js';
+import { APPROVAL_MODES } from './types.js';
 
 export interface UseAgentThreadOptions extends AgentRunConfig {
   /** Open this thread instead of whatever persistence remembers. */
@@ -88,6 +92,10 @@ export interface UseAgentThread {
   /** Tools that stepped aside so the run could go on (detached parks). A job
    *  stays here until the run has taken its result. */
   backgroundJobs: BackgroundJob[];
+  /** The thread's approval mode: which calls run without a person (see
+   *  ApprovalMode). Null on a new chat until it is known: the server's
+   *  default applies, unless `setApprovalMode` picks one first. */
+  approvalMode: ApprovalMode | null;
   loadThreads: () => Promise<void>;
   loadUsage: (threadId?: string) => Promise<void>;
   newThread: () => void;
@@ -110,6 +118,11 @@ export interface UseAgentThread {
   /** False on refusal or transport failure; activity.detail explains why. */
   stop: () => Promise<boolean>;
   respondToInput: (toolCallId: string, approved: boolean, payload?: unknown) => Promise<boolean>;
+  /** Set the thread's approval mode. It shows at once; the next tool call
+   *  follows it, in a run that is going too. Parks already waiting stay as
+   *  they are. On a new chat it is sent with the first message. False when
+   *  the server refused it (`error` says why), and the mode goes back. */
+  setApprovalMode: (mode: ApprovalMode) => Promise<boolean>;
 }
 
 export interface SteerOptions {
@@ -252,8 +265,17 @@ const PLATFORM_TYPES: ReadonlySet<string> = new Set([
   'SUBAGENT_CHUNK', 'SUBAGENT_COMPLETED', 'SUBAGENT_FAILED', 'TEXT_RESULT', 'THREAD_DELETED', 'HEARTBEAT',
   'RUN_REFUSED', 'TOKEN_BUDGET_EXHAUSTED', 'COST_BUDGET_EXHAUSTED', 'RUN_STARTED', 'RUN_ENDED',
   'RECORD_CHANGED', 'SNAPSHOT', 'MESSAGE_QUEUED', 'MESSAGE_STEERED', 'MESSAGE_UNQUEUED', 'PARK_DETACHED',
-  'PARK_RESULT_QUEUED', 'PARK_RESULT_DELIVERED', 'STEP_INTERRUPTED',
+  'PARK_RESULT_QUEUED', 'PARK_RESULT_DELIVERED', 'STEP_INTERRUPTED', 'APPROVAL_MODE_SET', 'TOOL_AUTO_APPROVED',
 ]);
+
+function isApprovalMode(m: unknown): m is ApprovalMode {
+  return typeof m === 'string' && (APPROVAL_MODES as readonly string[]).includes(m);
+}
+const isRisk = (r: unknown): r is Risk => r === 'low' || r === 'medium' || r === 'high';
+const isToolKind = (k: unknown): k is ToolKind => k === 'read' || k === 'edit' || k === 'other';
+
+/** Record entries that close a park: its answer, its expiry, its detach. */
+const SETTLES_PARK: ReadonlySet<string> = new Set(['HITL_RESPONSE', 'INPUT_EXPIRED', 'PARK_DETACHED']);
 
 /** A fresh id for a message this client sends. The server echoes it back,
  *  so the real message can replace exactly this client's own copy. */
@@ -293,6 +315,12 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
   // A parent step can park several nested runs at once, so the run waits on a
   // SET of approvals — the thread resumes when the last one is answered.
   const [pendingInputs, setPendingInputs] = useState<PendingInput[]>([]);
+  const [approvalMode, setApprovalModeState] = useState<ApprovalMode | null>(null);
+  const approvalModeRef = useRef<ApprovalMode | null>(null);
+  approvalModeRef.current = approvalMode;
+  /** A mode picked on a new chat, before it has a thread: sent with the
+   *  first message. */
+  const pendingMode = useRef<ApprovalMode | null>(null);
   const [subagents, setSubagents] = useState<SubagentView[]>([]);
   const [threads, setThreads] = useState<ThreadListItem[]>([]);
   const [threadsLoading, setThreadsLoading] = useState(resolved.loadThreadsOnMount);
@@ -315,6 +343,10 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
   /** What each park asked, by tool call id, so a job that steps aside can
    *  keep its arguments and reason. */
   const parkInfo = useRef<Map<string, { arguments: unknown; reason: string }>>(new Map());
+  /** While a snapshot is replayed: the parks it already shows as settled.
+   *  Their INPUT_REQUIRED replays (from the record and from the run stream)
+   *  must not show a card again. */
+  const settledParks = useRef<Set<string> | null>(null);
   /** Bumped to read the thread again and open a new stream after the old one
    *  closed for good. */
   const [reloadKey, setReloadKey] = useState(0);
@@ -508,6 +540,9 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
     setThreadId(undefined);
     setAgentState('IDLE');
     setActivity(stateActivity('IDLE', cfgRef.current.labels));
+    // A new chat starts on the server's default mode until one is picked.
+    setApprovalModeState(null);
+    pendingMode.current = null;
     cfgRef.current.persistence?.clear();
   }, [clearThreadState, setActivity]);
 
@@ -692,6 +727,12 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
           break;
         }
 
+        // The thread's approval mode changed, here or in another tab.
+        case 'APPROVAL_MODE_SET': {
+          if (isApprovalMode(p.mode)) setApprovalModeState(p.mode);
+          break;
+        }
+
         // An approval was answered, here or in another tab: its card goes.
         case 'HITL_RESPONSE': {
           setPendingInputs((prev) => prev.filter((r) => r.toolCallId !== p.toolCallId));
@@ -762,6 +803,12 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
 
         case 'INPUT_REQUIRED': {
           const reason: string = p.reason ?? 'approval';
+          if (typeof p.toolCallId === 'string') {
+            parkInfo.current.set(p.toolCallId, { arguments: p.arguments, reason });
+          }
+          // A replay of a park that was already answered, expired or let go
+          // of: it waits on nothing, so it shows nothing.
+          if (settledParks.current?.has(p.toolCallId)) break;
           setAgentState('WAITING_FOR_INPUT');
           setActivity({
             phase: 'waiting-input',
@@ -783,12 +830,11 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
                     reason,
                     ...(p.expiresAt ? { expiresAt: p.expiresAt } : {}),
                     ...(p.detachable === true ? { detachable: true } : {}),
+                    ...(isRisk(p.risk) ? { risk: p.risk } : {}),
+                    ...(isToolKind(p.kind) ? { kind: p.kind } : {}),
                   },
                 ],
           );
-          if (typeof p.toolCallId === 'string') {
-            parkInfo.current.set(p.toolCallId, { arguments: p.arguments, reason });
-          }
           // The child that asked is suspended, not working.
           if (p.agentId) {
             setSubagents((prev) =>
@@ -1085,6 +1131,8 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
       for (const view of byAgent.values()) if (view.text) view.text += '\n';
       setSubagents([...byAgent.values()]);
       setPendingInputs([]);
+      setApprovalModeState(isApprovalMode(snapshot.approvalMode) ? snapshot.approvalMode : null);
+      pendingMode.current = null;
       // The queue and the jobs are rebuilt from the record entries below:
       // the active run's, and those of jobs whose result is not taken yet. A message this client is still sending is kept: the server
       // has not answered for it yet. Returned messages stay until the app
@@ -1107,19 +1155,48 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
       // cursor, so the cursor starts before them; after, it is the
       // snapshot's.
       lastSeqRef.current = -1;
-      for (const event of snapshot.activeEvents) applyEvent(event);
-      // The run stream's items the messages do not have yet, then the
-      // stream's own offset: a live read picks up after it.
-      streamRef.current = { seen: new Set() };
-      if (snapshot.stream) {
-        for (const item of snapshot.stream.items) applyStreamItem(snapshot.stream.streamId, item);
-        streamRef.current.streamId = snapshot.stream.streamId;
-        if (snapshot.stream.offset) streamRef.current.offset = snapshot.stream.offset;
+      // A park is settled once its answer, its expiry or its detach is in
+      // the record, or a saved tool result has its id. The record and the
+      // run stream both replay every park of the run, the settled ones too,
+      // so those must not come back as waiting. (The server's own list of
+      // open parks goes by the tool result and the expiry alone: it keeps an
+      // answered park until the run takes the answer.)
+      const settled = new Set(outcomes.keys());
+      for (const event of snapshot.activeEvents) {
+        const id = (event.payload as { toolCallId?: unknown } | null)?.toolCallId;
+        if (SETTLES_PARK.has(event.type) && typeof id === 'string') settled.add(id);
+      }
+      settledParks.current = settled;
+      try {
+        for (const event of snapshot.activeEvents) applyEvent(event);
+        // The run stream's items the messages do not have yet, then the
+        // stream's own offset: a live read picks up after it.
+        streamRef.current = { seen: new Set() };
+        if (snapshot.stream) {
+          for (const item of snapshot.stream.items) applyStreamItem(snapshot.stream.streamId, item);
+          streamRef.current.streamId = snapshot.stream.streamId;
+          if (snapshot.stream.offset) streamRef.current.offset = snapshot.stream.offset;
+        }
+      } finally {
+        settledParks.current = null;
       }
       flushDeltas();
       // A stream that already ended says nothing about now: its replayed
       // text must not leave the thread "Responding".
       if (snapshot.stream?.end) setActivity(stateActivity(snapshot.thread.state, cfg.labels));
+      // Every park was answered, but the run has not taken the answer yet:
+      // what a live tab shows right after the answer, not a wait with no card.
+      if (snapshot.thread.state === 'WAITING_FOR_INPUT') {
+        const parks = [
+          ...snapshot.activeEvents.filter((e) => e.type === 'INPUT_REQUIRED').map((e) => e.payload?.toolCallId),
+          ...(snapshot.stream?.items ?? []).filter((i) => i.type === 'INPUT_REQUIRED').map((i) => (i as { toolCallId?: unknown }).toolCallId),
+        ].filter((id): id is string => typeof id === 'string');
+        const answer = [...snapshot.activeEvents].reverse().find((e) => e.type === 'HITL_RESPONSE');
+        if (parks.length > 0 && parks.every((id) => settled.has(id)) && answer) {
+          const approved = (answer.payload as { approved?: unknown } | null)?.approved !== false;
+          setActivity({ phase: 'thinking', label: approved ? cfg.labels.approvalSent : cfg.labels.requestDenied });
+        }
+      }
       lastSeqRef.current = Math.max(lastSeqRef.current, snapshot.lastEventSeq);
     },
     [applyEvent, applyStreamItem, flushDeltas, loadUsage, setActivity, updateQueued],
@@ -1433,6 +1510,8 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
           editMessageId,
           attachments,
           clientMessageId,
+          // A mode picked on a new chat goes with its first message.
+          ...(!threadRef.current && pendingMode.current ? { approvalMode: pendingMode.current } : {}),
           ...rest,
         });
         // The status first: an error page is not JSON, and its parse error
@@ -1517,6 +1596,37 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
     [postJson, setActivity],
   );
 
+  const setApprovalMode = useCallback(
+    async (mode: ApprovalMode) => {
+      const cfg = cfgRef.current;
+      const thread = threadRef.current;
+      if (!thread) {
+        pendingMode.current = mode;
+        setApprovalModeState(mode);
+        return true;
+      }
+      const before = approvalModeRef.current;
+      setApprovalModeState(mode);
+      approvalModeRef.current = mode;
+      try {
+        const response = await postJson(cfg.baseUrl + cfg.routes.approvalMode, { threadId: thread, mode });
+        await checkControlResponse(response, 'accepted', cfg.labels.approvalModeFailed);
+        return true;
+      } catch (err) {
+        if (threadRef.current === thread) {
+          // A newer pick, or the mode another tab set, stays.
+          if (approvalModeRef.current === mode) {
+            setApprovalModeState(before);
+            approvalModeRef.current = before;
+          }
+          setError(err instanceof Error ? err.message : cfg.labels.approvalModeFailed);
+        }
+        return false;
+      }
+    },
+    [postJson],
+  );
+
   return {
     threadId,
     entries,
@@ -1534,6 +1644,7 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
     queuedMessages,
     returnedMessages,
     backgroundJobs,
+    approvalMode,
     loadThreads,
     loadUsage,
     newThread,
@@ -1545,6 +1656,7 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
     dismissReturned,
     stop,
     respondToInput,
+    setApprovalMode,
   };
 }
 

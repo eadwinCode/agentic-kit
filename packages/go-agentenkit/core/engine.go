@@ -33,6 +33,13 @@ func MarkRequiresConfirmation(t ports.Tool) ports.Tool {
 	return t
 }
 
+// MarkRisk gives a tool its risk and kind (see ports.Tool.Risk): which
+// approval modes run its calls without asking.
+func MarkRisk(t ports.Tool, risk ports.Risk, kind ports.ToolKind) ports.Tool {
+	t.Risk, t.Kind = risk, kind
+	return t
+}
+
 // WithToolTimeout gives a tool its own time limit inside a step (see
 // Tool.Timeout), for a tool that needs longer than StepTimeout.
 func WithToolTimeout(t ports.Tool, d time.Duration) ports.Tool {

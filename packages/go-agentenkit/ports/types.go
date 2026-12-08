@@ -761,6 +761,16 @@ func (m ResolvedModel) WireID(key string) string {
 type Tool struct {
 	goai.Tool
 	RequiresConfirmation bool
+	// Risk is how much harm a call can do, and so which approval modes run
+	// it without asking (see ApprovalMode). Empty: RiskHigh for a tool that
+	// RequiresConfirmation, RiskLow for any other. A tool that sets a risk
+	// above low needs no RequiresConfirmation: the mode decides.
+	Risk Risk
+	// Kind is what sort of change a call makes; empty is KindOther.
+	Kind ToolKind
+	// RiskOf, when set, gives each call its own risk and kind from its
+	// input, in place of Risk and Kind: a view is low, a delete high.
+	RiskOf func(ctx context.Context, input json.RawMessage) (CallRisk, error)
 	// Timeout is this tool's own time limit inside a step. While a call to
 	// it runs, the step has at least this long, even when StepTimeout is
 	// shorter; a call past it ends the step the way a step past StepTimeout
@@ -1026,6 +1036,13 @@ type AgentConfig struct {
 	// goes with the user's next message. DetachedResultsWake: it starts a
 	// new run on its own.
 	DetachedResults string
+	// ApprovalMode is a thread's approval mode until someone sets one (see
+	// HITLAPI.SetMode). Empty means ApprovalManual: every call above low
+	// risk waits for a person, as before modes existed.
+	ApprovalMode ApprovalMode
+	// ApprovalPolicy, when set, is asked about each call above low risk
+	// before the mode is. Nil leaves every call to the mode.
+	ApprovalPolicy ApprovalPolicy
 }
 
 // What a detached park's result does when its run has ended. See
@@ -1034,6 +1051,96 @@ const (
 	DetachedResultsWait = "wait"
 	DetachedResultsWake = "wake"
 )
+
+// Risk is how much harm one tool call can do.
+type Risk string
+
+const (
+	// RiskLow changes nothing: a read, a search. It never waits.
+	RiskLow Risk = "low"
+	// RiskMedium changes something that can be put back: an edit, a draft.
+	RiskMedium Risk = "medium"
+	// RiskHigh cannot be undone, or reaches outside: a delete, an email, a
+	// payment, a shell command. It waits for a person in every mode.
+	RiskHigh Risk = "high"
+)
+
+// ToolKind says what sort of change a call makes. Only ApprovalAcceptEdits
+// reads it.
+type ToolKind string
+
+const (
+	KindRead  ToolKind = "read"
+	KindEdit  ToolKind = "edit"
+	KindOther ToolKind = "other"
+)
+
+// CallRisk is one call's risk and kind.
+type CallRisk struct {
+	Risk Risk     `json:"risk"`
+	Kind ToolKind `json:"kind"`
+}
+
+// ApprovalMode says which calls run without a person approving them first.
+// Low risk always runs and high risk always waits; the mode decides medium.
+type ApprovalMode string
+
+const (
+	// ApprovalManual: every medium call waits.
+	ApprovalManual ApprovalMode = "manual"
+	// ApprovalAcceptEdits: a medium edit runs; any other medium call waits.
+	ApprovalAcceptEdits ApprovalMode = "accept_edits"
+	// ApprovalAuto: every medium call runs.
+	ApprovalAuto ApprovalMode = "auto"
+)
+
+// Valid reports whether m is one of the three modes.
+func (m ApprovalMode) Valid() bool {
+	return m == ApprovalManual || m == ApprovalAcceptEdits || m == ApprovalAuto
+}
+
+// Allows reports whether the mode lets a call with this risk run without a
+// person. An unknown risk is read as high.
+func (m ApprovalMode) Allows(r CallRisk) bool {
+	switch r.Risk {
+	case RiskLow:
+		return true
+	case RiskMedium:
+		return m == ApprovalAuto || (m == ApprovalAcceptEdits && r.Kind == KindEdit)
+	}
+	return false
+}
+
+// ApprovalCall is a call that may wait for approval, as ApprovalPolicy sees
+// it.
+type ApprovalCall struct {
+	ThreadID   string
+	ToolCallID string
+	ToolName   string
+	// AgentID is the nested run that made the call; empty for the main agent.
+	AgentID string
+	Input   json.RawMessage
+	CallRisk
+	// Mode is the thread's mode right now.
+	Mode ApprovalMode
+}
+
+// ApprovalVerdict is ApprovalPolicy's answer.
+type ApprovalVerdict string
+
+const (
+	// VerdictMode leaves the call to the mode.
+	VerdictMode ApprovalVerdict = ""
+	// VerdictRun runs the call without asking, whatever its risk.
+	VerdictRun ApprovalVerdict = "run"
+	// VerdictAsk makes the call wait for a person, whatever the mode.
+	VerdictAsk ApprovalVerdict = "ask"
+)
+
+// ApprovalPolicy is an app's own rule for which calls wait, for cases a
+// risk level cannot say ("deletes under /tmp are fine"). It may return
+// VerdictRun for a high-risk call: that is the app's choice to make.
+type ApprovalPolicy func(ctx context.Context, call ApprovalCall) (ApprovalVerdict, error)
 
 // mergeConfig fills c's never-zero fields from d.
 func mergeConfig(c, d AgentConfig) AgentConfig {
@@ -1081,6 +1188,9 @@ func mergeConfig(c, d AgentConfig) AgentConfig {
 		c.CompactionModel = d.CompactionModel
 	}
 	orInt(&c.SteerInboxMax, d.SteerInboxMax)
+	if c.ApprovalMode == "" {
+		c.ApprovalMode = d.ApprovalMode
+	}
 	if c.DetachedResults == "" {
 		c.DetachedResults = d.DetachedResults
 	}
@@ -1122,6 +1232,7 @@ func DefaultConfig() AgentConfig {
 		StreamFlushEvents:          32,
 		SteerInboxMax:              20,
 		DetachedResults:            DetachedResultsWait,
+		ApprovalMode:               ApprovalManual,
 	}
 }
 
@@ -1186,6 +1297,9 @@ func ResolveConfig(partial *AgentConfig) (AgentConfig, error) {
 	}
 	if config.DetachedResults != DetachedResultsWait && config.DetachedResults != DetachedResultsWake {
 		return config, fmt.Errorf("invalid config: DetachedResults (%q) must be %q or %q", config.DetachedResults, DetachedResultsWait, DetachedResultsWake)
+	}
+	if !config.ApprovalMode.Valid() {
+		return config, fmt.Errorf("invalid config: ApprovalMode (%q) must be %q, %q or %q", config.ApprovalMode, ApprovalManual, ApprovalAcceptEdits, ApprovalAuto)
 	}
 	return config, nil
 }

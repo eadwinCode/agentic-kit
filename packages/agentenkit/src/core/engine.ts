@@ -1,3 +1,4 @@
+import type { CallRisk, Risk, ToolKind } from './types.js';
 import type { RunFinishInfo, RuntimePorts } from '../ports/runtime.js';
 import type { ExecutionState, JobKind, ProviderOptions, ResumeInfo, RunPatch, UsageTotals } from './types.js';
 import { wireId } from './types.js';
@@ -75,6 +76,18 @@ function firstCap(...levels: Array<number | undefined>): number | undefined {
  *  (§2.5) instead of executing directly. Purely a marker — see withHitl. */
 export function markRequiresConfirmation<T extends object>(t: T): T {
   return Object.assign(t, { requiresConfirmation: true });
+}
+
+/** Give a tool its risk and kind: which approval modes run its calls
+ *  without asking (see ApprovalMode). A tool with a risk above low needs no
+ *  `markRequiresConfirmation`: the mode decides. `riskOf` gives each call
+ *  its own risk from its input instead. */
+export function markRisk<T extends object>(
+  t: T,
+  risk: Risk | ((input: any) => Partial<CallRisk> | Promise<Partial<CallRisk>>),
+  kind: ToolKind = 'other',
+): T {
+  return Object.assign(t, typeof risk === 'function' ? { riskOf: risk } : { risk, kind });
 }
 
 /** Is this approval settled yet (§2.7)? Read-only on purpose: with several

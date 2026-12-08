@@ -2,6 +2,7 @@ import type { ToolSet } from 'ai';
 import type {
   AgentEvent,
   AgentConfig,
+  ApprovalMode,
   AgentKind,
   ContextUsage,
   ExecutionState,
@@ -245,6 +246,10 @@ export interface RunInput {
   /** Cap this run's round trips below the config's `maxSteps`; a larger
    *  value is clamped to it. */
   maxSteps?: number;
+  /** Set the thread's approval mode before the run is queued, as
+   *  `hitl.setMode` does: a new chat can start in a mode it has no thread
+   *  for yet. Absent leaves the thread's mode as it is. */
+  approvalMode?: ApprovalMode;
   /** Images the user sent with the prompt. They are stored as image parts on
    *  the user message and reach the model natively. */
   attachments?: Attachment[];
@@ -469,6 +474,8 @@ export interface ThreadSnapshot {
   /** The run stream in flight, or one that just ended: what the messages
    *  do not have yet, and where a live read picks up. */
   stream: SnapshotStream | null;
+  /** The thread's approval mode now (see `hitl.setMode`). */
+  approvalMode: ApprovalMode;
 }
 
 /** Everything streamText accepts except the platform-owned keys (§3.1).
@@ -646,6 +653,12 @@ export interface AgentCore {
 
   hitl: {
     respond(input: RespondInput): Promise<RespondResult>;
+    /** Set a thread's approval mode (see ApprovalMode). The next tool call
+     *  follows it, in a run that is going too; parks already waiting stay
+     *  as they are. Throws for an unknown mode or thread. */
+    setMode(input: { threadId: string; mode: ApprovalMode; state?: AgentRunState }): Promise<void>;
+    /** A thread's approval mode now. */
+    mode(threadId: string, state?: AgentRunState): Promise<ApprovalMode>;
     reclaimIfOrphaned(threadId: string, state?: AgentRunState): Promise<boolean>;
   };
 

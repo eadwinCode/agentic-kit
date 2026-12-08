@@ -46,6 +46,7 @@ export {
 } from './format.js';
 export type { ToolCallOutcomes } from './format.js';
 export { formatCursor, streamItemEvents, type ThreadCursor } from './frames.js';
+export { APPROVAL_MODES } from './types.js';
 
 export type {
   AgentState,
@@ -59,6 +60,9 @@ export type {
   MessageRole,
   ParkResultStatus,
   PendingInput,
+  ApprovalMode,
+  Risk,
+  ToolKind,
   QueuedMessage,
   ReturnedMessage,
   RunResult,

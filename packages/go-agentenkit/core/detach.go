@@ -155,9 +155,12 @@ func answerDetached(ctx context.Context, deps ports.RuntimePorts, input ports.Re
 	if err := queueParkResult(ctx, deps, input.ThreadID, match, status, input.Approved, MarshalPayload(input.Payload)); err != nil {
 		return ports.RespondResult{}, err // a retry of the request can land it
 	}
-	_ = PublishNotice(ctx, deps, input.ThreadID, "HITL_RESPONSE", map[string]any{
-		"toolCallId": input.ToolCallID, "approved": input.Approved,
-	})
+	// The answer belongs to the run that made the park, which may be over.
+	parkRun := ""
+	if match.Resume != nil {
+		parkRun = match.Resume.RunID
+	}
+	recordAnswer(ctx, deps, input, parkRun)
 	if err := deps.Queue.Cancel(ctx, expiryJobKey(input.ToolCallID)); err != nil {
 		Logger(deps).Warn("park expiry row not withdrawn", "thread", input.ThreadID, "toolCall", input.ToolCallID, "err", err)
 	}

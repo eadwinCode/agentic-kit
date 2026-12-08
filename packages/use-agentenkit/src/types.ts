@@ -178,7 +178,25 @@ export interface PendingInput {
    *  while the run waits on it, the run goes on and the job's result comes
    *  later as a notice. See `backgroundJobs`. */
   detachable?: boolean;
+  /** How much harm the call can do, for an approval: `low`, `medium` or
+   *  `high`. Absent from a server older than approval modes. */
+  risk?: Risk;
+  /** What sort of change it makes: `read`, `edit` or `other`. */
+  kind?: ToolKind;
 }
+
+/** How much harm one tool call can do. */
+export type Risk = 'low' | 'medium' | 'high';
+/** What sort of change a call makes. */
+export type ToolKind = 'read' | 'edit' | 'other';
+
+/** Which calls run without a person approving them first. Low risk always
+ *  runs and high risk always waits; the mode decides medium. `manual`: every
+ *  medium call waits. `accept_edits`: a medium edit runs, any other medium
+ *  call waits. `auto`: every medium call runs. */
+export type ApprovalMode = 'manual' | 'accept_edits' | 'auto';
+
+export const APPROVAL_MODES: readonly ApprovalMode[] = ['manual', 'accept_edits', 'auto'];
 
 /** How a message sent during a run is handled. `queue` waits for the end of
  *  the current step. `interrupt` cuts the step that is running. */
@@ -322,6 +340,9 @@ export interface ThreadSnapshot {
   /** The run stream in flight, or one that just ended. Absent from a server
    *  older than run streams. */
   stream?: SnapshotStream | null;
+  /** The thread's approval mode. Absent from a server older than approval
+   *  modes. */
+  approvalMode?: ApprovalMode;
 }
 
 /** One frame of a thread's follow. */

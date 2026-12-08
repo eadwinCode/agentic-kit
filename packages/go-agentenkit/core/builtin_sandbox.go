@@ -38,13 +38,32 @@ var AskAlways ApprovalRule = func(context.Context, map[string]any) (bool, error)
 // AskNever runs every call without approval.
 var AskNever ApprovalRule = func(context.Context, map[string]any) (bool, error) { return false, nil }
 
+// AskByRisk leaves each call to the thread's approval mode and the app's
+// ApprovalPolicy, as a call with this risk (see AskFor).
+func AskByRisk(r ports.CallRisk) ApprovalRule {
+	return func(ctx context.Context, input map[string]any) (bool, error) { return AskFor(ctx, input, r) }
+}
+
+// The sandbox tools' risks. A shell command can do anything, so bash is
+// high and waits in every mode; an editor change is a medium edit; a view
+// is low. code_execution runs sealed, so it never asks unless the app says
+// so, and then it is medium.
+var (
+	bashRisk     = ports.CallRisk{Risk: ports.RiskHigh, Kind: ports.KindOther}
+	editRisk     = ports.CallRisk{Risk: ports.RiskMedium, Kind: ports.KindEdit}
+	viewRisk     = ports.CallRisk{Risk: ports.RiskLow, Kind: ports.KindRead}
+	runCodeRisk  = ports.CallRisk{Risk: ports.RiskMedium, Kind: ports.KindOther}
+	askForBashes = AskByRisk(bashRisk)
+)
+
 // BashOptions are the app's settings for bash.
 type BashOptions struct {
 	// Timeout is how long one command may run. Default 120 s.
 	Timeout time.Duration
 	// MaxUses is the commands allowed in one run. 0: no limit.
 	MaxUses int
-	// Approval defaults to AskAlways: every command waits for approval.
+	// Approval defaults to the thread's approval mode, with bash as a high
+	// risk: every command waits, unless the app's ApprovalPolicy runs it.
 	Approval ApprovalRule
 }
 
@@ -60,7 +79,8 @@ type CodeExecutionOptions struct {
 // TextEditorOptions are the app's settings for text_editor.
 type TextEditorOptions struct {
 	MaxUses int
-	// Approval defaults to asking for changes but not for view.
+	// Approval defaults to the thread's approval mode: a change is a
+	// medium edit (it waits in ApprovalManual only), a view never waits.
 	Approval ApprovalRule
 }
 
@@ -270,12 +290,12 @@ func RunBash(ctx context.Context, opts BashOptions, args map[string]any, run Too
 	if strings.TrimSpace(command) == "" && !restart {
 		return failed("bash: command is required")
 	}
-	ask, err := needsApproval(ctx, opts.Approval, AskAlways, args)
+	ask, err := needsApproval(ctx, opts.Approval, askForBashes, args)
 	if err != nil {
 		return "", err
 	}
 	if ask {
-		return "", ParkForInput(ParkRequest{Payload: args})
+		return "", ParkForInput(ParkRequest{Payload: args, Risk: &bashRisk})
 	}
 	if over, err := overLimit(ctx, run, "bash", opts.MaxUses); err != nil {
 		return "", err
@@ -357,7 +377,7 @@ func RunCodeExecution(ctx context.Context, opts CodeExecutionOptions, args map[s
 		return "", err
 	}
 	if ask {
-		return "", ParkForInput(ParkRequest{Payload: args})
+		return "", ParkForInput(ParkRequest{Payload: args, Risk: &runCodeRisk})
 	}
 	if over, err := overLimit(ctx, run, "code_execution", opts.MaxUses); err != nil {
 		return "", err
@@ -436,10 +456,26 @@ func RunCodeExecution(ctx context.Context, opts CodeExecutionOptions, args map[s
 
 var editCommands = map[string]bool{"create": true, "str_replace": true, "insert": true, "undo_edit": true}
 
-// askForChanges is text_editor's default: changes wait, view does not.
-var askForChanges ApprovalRule = func(_ context.Context, input map[string]any) (bool, error) {
+// askForChanges is text_editor's default: a change goes by the thread's
+// approval mode, as a medium edit; a view never waits.
+var askForChanges ApprovalRule = func(ctx context.Context, input map[string]any) (bool, error) {
+	if !editCommands[editorCommand(input)] {
+		return false, nil
+	}
+	return AskFor(ctx, input, editRisk)
+}
+
+func editorCommand(input map[string]any) string {
 	c, _ := input["command"].(string)
-	return editCommands[c], nil
+	return c
+}
+
+// editorRisk is one text_editor call's risk.
+func editorRisk(input map[string]any) *ports.CallRisk {
+	if editCommands[editorCommand(input)] {
+		return &editRisk
+	}
+	return &viewRisk
 }
 
 // madeFilesCommand lists the files newer than the run's start marker into
@@ -714,7 +750,7 @@ func RunTextEditor(ctx context.Context, opts TextEditorOptions, args map[string]
 		return "", err
 	}
 	if ask {
-		return "", ParkForInput(ParkRequest{Payload: args})
+		return "", ParkForInput(ParkRequest{Payload: args, Risk: editorRisk(args)})
 	}
 	if over, err := overLimit(ctx, run, "text_editor", opts.MaxUses); err != nil {
 		return "", err

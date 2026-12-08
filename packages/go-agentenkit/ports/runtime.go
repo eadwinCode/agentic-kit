@@ -208,6 +208,10 @@ type RunInput struct {
 	// MaxSteps caps this run's round trips below the config's MaxSteps. Zero
 	// keeps the config value; a larger value is clamped to it.
 	MaxSteps int
+	// ApprovalMode, when set, sets the thread's approval mode before the run
+	// is queued, as HITLAPI.SetMode does: a new chat can start in a mode it
+	// has no thread for yet. Empty leaves the thread's mode as it is.
+	ApprovalMode ApprovalMode
 	// Attachments are images the user sent with the prompt. They are stored
 	// as image parts on the user message and reach the model natively.
 	Attachments []Attachment
@@ -362,6 +366,14 @@ type RespondInput struct {
 	State AgentRunState
 }
 
+// SetApprovalModeInput sets a thread's approval mode.
+type SetApprovalModeInput struct {
+	ThreadID string
+	Mode     ApprovalMode
+	// State is for the storage calls setting the mode makes (§2.10).
+	State AgentRunState
+}
+
 // RespondResult is what Respond answers.
 type RespondResult struct {
 	Delivered bool   `json:"delivered"`
@@ -392,6 +404,8 @@ type ThreadSnapshot struct {
 	// Stream is the run stream in flight, or one that just ended: what the
 	// messages do not have yet, and where a live read picks up.
 	Stream *SnapshotStream `json:"stream"`
+	// ApprovalMode is the thread's approval mode now (see HITLAPI.SetMode).
+	ApprovalMode ApprovalMode `json:"approvalMode"`
 }
 
 // SnapshotStream is the run stream a snapshot carries: the segment in

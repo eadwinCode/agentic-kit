@@ -70,6 +70,14 @@ type (
 	StopResult            = ports.StopResult
 	DeleteThreadResult    = ports.DeleteThreadResult
 	RespondInput          = ports.RespondInput
+	SetApprovalModeInput  = ports.SetApprovalModeInput
+	Risk                  = ports.Risk
+	ToolKind              = ports.ToolKind
+	CallRisk              = ports.CallRisk
+	ApprovalMode          = ports.ApprovalMode
+	ApprovalCall          = ports.ApprovalCall
+	ApprovalVerdict       = ports.ApprovalVerdict
+	ApprovalPolicy        = ports.ApprovalPolicy
 	RespondResult         = ports.RespondResult
 	SteerInput            = ports.SteerInput
 	SteerResult           = ports.SteerResult
@@ -209,6 +217,21 @@ const (
 
 	DetachedResultsWait = ports.DetachedResultsWait
 	DetachedResultsWake = ports.DetachedResultsWake
+
+	RiskLow    = ports.RiskLow
+	RiskMedium = ports.RiskMedium
+	RiskHigh   = ports.RiskHigh
+	KindRead   = ports.KindRead
+	KindEdit   = ports.KindEdit
+	KindOther  = ports.KindOther
+
+	ApprovalManual      = ports.ApprovalManual
+	ApprovalAcceptEdits = ports.ApprovalAcceptEdits
+	ApprovalAuto        = ports.ApprovalAuto
+
+	VerdictMode = ports.VerdictMode
+	VerdictRun  = ports.VerdictRun
+	VerdictAsk  = ports.VerdictAsk
 )
 
 // Errors a queue answers with, so a host can tell them apart.
@@ -345,6 +368,9 @@ var (
 	RunLoop                  = core.RunLoop
 	IsParked                 = core.IsParked
 	MarkRequiresConfirmation = core.MarkRequiresConfirmation
+	MarkRisk                 = core.MarkRisk
+	AskFor                   = core.AskFor
+	AskByRisk                = core.AskByRisk
 	RequireConfirmation      = core.RequireConfirmation
 	WithToolTimeout          = core.WithToolTimeout
 

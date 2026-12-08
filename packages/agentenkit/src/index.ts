@@ -79,12 +79,26 @@ export {
   executeWithPolicy,
   finalize,
   markRequiresConfirmation,
+  markRisk,
   type ExecuteInput,
   type ExecuteOutcome,
   type FinalizeInput,
   type StepResult,
 } from './core/engine.js';
 export { agentTool, type ToolContext } from './core/tools.js';
+export { askFor, riskOf, type RiskSettings } from './core/approval.js';
+export {
+  APPROVAL_MODES,
+  isApprovalMode,
+  modeAllows,
+  type ApprovalCall,
+  type ApprovalMode,
+  type ApprovalPolicy,
+  type ApprovalVerdict,
+  type CallRisk,
+  type Risk,
+  type ToolKind,
+} from './core/types.js';
 export { withToolTimeout } from './core/steplimit.js';
 export { defaultCheckCostBudgetExhausted, defaultCheckTokenBudgetExhausted } from './core/budget.js';
 export {
