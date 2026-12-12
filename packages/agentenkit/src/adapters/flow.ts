@@ -8,7 +8,7 @@ import type { AgentCore } from '../ports/runtime.js';
 import type { EventBus } from '../ports/bus.js';
 import type { Kv } from '../ports/kv.js';
 import {
-  StreamClosedError, StreamGoneError, type RunStreams, type StreamEnd, type StreamEvent, type StreamItem,
+  StreamClosedError, StreamFullError, StreamGoneError, type RunStreams, type StreamEnd, type StreamEvent, type StreamItem,
   type StreamMeta, type StreamSnapshot,
 } from '../ports/streams.js';
 import { isStreamEnd } from '../core/stream-events.js';
@@ -771,10 +771,14 @@ export class FlowStreams implements RunStreams {
 }
 
 /** Flow's stream errors as the port's, by name: the adapter does not load
- *  `@clevix/flow` itself. */
+ *  `@clevix/flow` itself. A 413 is Flow's StreamFull, an append past the
+ *  stream's limit: the SDK has no error class for it, only the status. The
+ *  adapter keeps each append call well under Flow's size limit, so a 413
+ *  here is the stream's limit. */
 function mapStreamError(streamId: string, err: unknown): unknown {
-  const name = (err as { name?: string } | null)?.name;
+  const { name, status } = (err ?? {}) as { name?: string; status?: unknown };
   if (name === 'StreamGoneError') return new StreamGoneError(streamId);
   if (name === 'StreamClosedError') return new StreamClosedError(streamId);
+  if (name === 'StreamFullError' || status === 413) return new StreamFullError(streamId, { cause: err });
   return err;
 }

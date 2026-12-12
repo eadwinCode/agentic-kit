@@ -33,6 +33,16 @@ export class StreamClosedError extends Error {
   }
 }
 
+/** An append past the store's limit on one stream (Flow: 20,000 items or
+ *  32 MB). No later append to that stream can work, so the writer stops
+ *  appending and marks the stream's end incomplete. */
+export class StreamFullError extends Error {
+  constructor(readonly streamId: string, options?: { cause?: unknown }) {
+    super(`run stream ${streamId} is full`, options);
+    this.name = 'StreamFullError';
+  }
+}
+
 /** Short-lived logs, one per run segment. Delivery lives here, not state:
  *  a stream is closed when its segment ends and deleted after a grace
  *  window. What must outlive the run is in the messages and the thread
@@ -51,7 +61,8 @@ export interface RunStreams {
    *  even if it is never closed. */
   open(streamId: string, meta: StreamMeta, ttlMs: number): Promise<void>;
   /** Append in order; one offset per event. Throws StreamClosedError once
-   *  closed and StreamGoneError when the stream does not exist. */
+   *  closed, StreamGoneError when the stream does not exist, and
+   *  StreamFullError past the store's limit on one stream, if it has one. */
   append(streamId: string, events: StreamEvent[]): Promise<string[]>;
   /** The items after `after` (null: from the start), then live ones as they
    *  come. Ends after the end item, or when the signal aborts. Throws

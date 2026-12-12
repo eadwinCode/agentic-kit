@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,16 +37,21 @@ func nextFrame(t *testing.T, stream *core.FrameStream) core.FollowFrame {
 	return core.FollowFrame{}
 }
 
-// fullStreams refuses appends that would take a stream past limit items,
-// the way Flow answers 413 StreamFull. Close is never refused.
+// fullStreams refuses appends that would take a stream past limit items
+// with ports.ErrStreamFull, the way the Flow adapter reports Flow's 413
+// StreamFull. Close is never refused. With failAt set, that append (1 is
+// the first) fails once with some other error.
 type fullStreams struct {
 	*memory.RunStreams
-	limit int
+	limit  int
+	failAt int
 
 	mu       sync.Mutex
 	count    map[string]int
+	calls    int
 	refused  int
 	afterCut int // appends tried after the first refusal
+	dropped  int // items in the append that failAt failed
 }
 
 func newFullStreams(limit int) *fullStreams {
@@ -54,13 +60,19 @@ func newFullStreams(limit int) *fullStreams {
 
 func (f *fullStreams) Append(ctx context.Context, streamID string, events []ports.StreamEvent) ([]string, error) {
 	f.mu.Lock()
+	f.calls++
+	if f.calls == f.failAt {
+		f.dropped = len(events)
+		f.mu.Unlock()
+		return nil, errors.New("503 Service Unavailable")
+	}
 	if f.refused > 0 {
 		f.afterCut++
 	}
 	if f.count[streamID]+len(events) > f.limit {
 		f.refused++
 		f.mu.Unlock()
-		return nil, errors.New("413 StreamFull")
+		return nil, fmt.Errorf("%w: 413 StreamFull", ports.ErrStreamFull)
 	}
 	f.count[streamID] += len(events)
 	f.mu.Unlock()
@@ -127,6 +139,26 @@ func TestStreamLimit(t *testing.T) {
 		raw, err := ports.EncodeStreamEvent(got[len(got)-1].Event)
 		must(t, err)
 		mustEqual(t, strings.Contains(string(raw), "incomplete"), false, "no incomplete field")
+	})
+
+	t.Run("another append error drops that batch only, and the stream goes on whole at its end", func(t *testing.T) {
+		clean, cleanStreams := limitRuntime(t, lookupScript(), 1000)
+		cleanRan := clean.run(t, lookupAgent(clean), agentenkit.RunInput{Prompt: "hi"})
+		clean.handleNext(t)
+		want := len(streamItems(t, cleanStreams.RunStreams, cleanRan.RunID+":1"))
+
+		h, streams := limitRuntime(t, lookupScript(), 1000)
+		streams.failAt = 2 // the append after RUN_STARTED
+		ran := h.run(t, lookupAgent(h), agentenkit.RunInput{Prompt: "hi"})
+		h.handleNext(t)
+
+		got := streamItems(t, streams.RunStreams, ran.RunID+":1")
+		mustEqual(t, streams.dropped > 0, true, "an append failed")
+		mustEqual(t, len(got), want-streams.dropped, "only the failed batch is missing")
+		raw, _ := json.Marshal(got)
+		mustEqual(t, strings.Contains(string(raw), "the final answer"), true, "later appends went on")
+		end := got[len(got)-1].Event.(*ports.RunFinishedEvent)
+		mustEqual(t, end.Incomplete, false, "the stream is not cut, so its end is not marked")
 	})
 
 	t.Run("a client following a run past the limit still gets its final message", func(t *testing.T) {

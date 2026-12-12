@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'bun:test';
 import { Flow } from '@clevix/flow';
 import { FlowBus, FlowStreams, flowStreamId, flowThreadChannel } from '../src/adapters/flow.js';
+import { StreamFullError } from '../src/ports/streams.js';
 import { MemoryKv } from '../src/adapters/memory.js';
 import type { AgentEvent } from '../src/core/types.js';
 import type { StreamEvent } from '../src/core/stream-events.js';
@@ -72,6 +73,32 @@ describe('FlowBus, without an engine', () => {
     await sleep(100);
     expect(seqs).toEqual([1, 2]);
     unsubscribe();
+  });
+});
+
+describe('FlowStreams.append, without an engine', () => {
+  // What @clevix/flow throws for an engine error answer: the status rides on it.
+  const failing = (status: number) =>
+    new FlowStreams(
+      fakeFlow({
+        streams: {
+          append: async () => {
+            throw Object.assign(new Error(`stream append failed (${status}): no`), { status });
+          },
+        },
+      }),
+      { kv: new MemoryKv() },
+    );
+  const events: StreamEvent[] = [{ type: 'TEXT_MESSAGE_CONTENT', messageId: 'm', delta: 'hi' }];
+
+  it("Flow's 413 StreamFull is StreamFullError", async () => {
+    await expect(failing(413).append('r1:1', events)).rejects.toBeInstanceOf(StreamFullError);
+  });
+
+  it('another error is not StreamFullError', async () => {
+    const err = await failing(400).append('r1:1', events).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(StreamFullError);
   });
 });
 

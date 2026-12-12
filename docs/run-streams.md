@@ -45,14 +45,17 @@ latest stream from the record.
    are merged before they become events: text and reasoning deltas, and the
    argument deltas of one tool call, so a long tool call is a few items, not
    one per token. A failed append is logged, never thrown: the stream is
-   delivery, and the messages are saved either way. After one fails (a
-   store's item limit, say: Flow refuses a stream past 20,000 items), the
-   worker appends nothing more to that stream, so it never has a gap.
+   delivery, and the messages are saved either way. Most failures (a network
+   error, say) drop that one batch, and the next append goes on. A full
+   stream is different: Flow refuses a stream past 20,000 items or 32 MB, and
+   every later append would fail too. The store reports it as a stream-full
+   error (`StreamFullError` in TS, `ports.ErrStreamFull` in Go), and the
+   worker then appends nothing more to that stream, so it never has a gap.
 3. **Close.** When the segment ends, the worker writes one last item:
    `RUN_FINISHED` (status `finished`, `parked` or `stopped`) or `RUN_ERROR`
    (status `error`). A reader that sees it stops. If the worker died, the
-   stuck-run sweep closes the stream with `RUN_ERROR` status `lost`. When an
-   append failed, the end item has `incomplete: true` (and so does the
+   stuck-run sweep closes the stream with `RUN_ERROR` status `lost`. When the
+   stream was full, the end item has `incomplete: true` (and so does the
    record's `RUN_ENDED`): see [When the stream is cut](#when-the-stream-is-cut).
    The sweep's `lost` end always has it: a dead worker may have lost events.
 4. **Grace.** The stream is kept for `streamGraceMs` (10 minutes) after it
@@ -160,8 +163,8 @@ events it already holds (at or below its `lastEventSeq`) are not sent again.
 
 ### When the stream is cut
 
-An end item with `incomplete: true` means the stream is missing events: an
-append was refused, so the worker stopped writing to it. The saved thread is
+An end item with `incomplete: true` means the stream is missing events: it
+was full, so the worker stopped writing to it. The saved thread is
 whole. Right after that end item, the follow sends a `snapshot` frame with
 the messages after `lastMessageId`, so the client shows the final message
 live, with no reload. A client that reconnects with its cursor on that end

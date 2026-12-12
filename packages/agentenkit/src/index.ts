@@ -18,6 +18,7 @@ export {
 export type { Kv } from './ports/kv.js';
 export {
   StreamClosedError,
+  StreamFullError,
   StreamGoneError,
   type RunStreams,
   type StreamMeta,

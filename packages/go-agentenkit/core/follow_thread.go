@@ -133,8 +133,8 @@ func (s *FrameStream) Err() error {
 // cursor names is read on from its offset; a RUN_STARTED moves the read to
 // the new segment's stream; a stream that is gone becomes one SNAPSHOT
 // frame, after which the follow carries on from the snapshot's stream. A
-// stream whose end says it is incomplete (an append was refused, so events
-// are missing) is followed by a SNAPSHOT too, so the client gets the
+// stream whose end says it is incomplete (it was full, so events are
+// missing) is followed by a SNAPSHOT too, so the client gets the
 // segment's saved messages. Cancel ctx, or the follow outlives the client.
 func FollowThread(ctx context.Context, deps ports.RuntimePorts, threadID string, opts FollowThreadOptions) (*FrameStream, error) {
 	ctx, cancel := context.WithCancel(ctx)

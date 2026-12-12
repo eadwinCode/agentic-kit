@@ -176,8 +176,8 @@ export interface RunFinishedEvent {
   finishReason?: string;
   /** The final text of a one-shot agent. */
   text?: string;
-  /** The stream is missing events: an append was refused (the store's
-   *  limit, say), so the worker stopped writing to it. The saved thread is
+  /** The stream is missing events: it was full (StreamFullError), so the
+   *  worker stopped writing to it, or the worker died. The saved thread is
    *  whole; a reader takes a snapshot of it. */
   incomplete?: boolean;
 }

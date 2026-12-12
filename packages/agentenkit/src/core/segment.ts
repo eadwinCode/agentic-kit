@@ -1,5 +1,5 @@
 import type { RuntimePorts } from '../ports/runtime.js';
-import type { RunStreams } from '../ports/streams.js';
+import { StreamFullError, type RunStreams } from '../ports/streams.js';
 import { THREAD_KEY_TTL_SECONDS } from './keys.js';
 import { publish } from './publish.js';
 import { streamIdOf, type StreamEnd, type StreamEvent } from './stream-events.js';
@@ -12,11 +12,11 @@ import { streamIdOf, type StreamEnd, type StreamEvent } from './stream-events.js
  *  Events are appended together: they wait up to `streamFlushMs`, or until
  *  `streamFlushEvents` are waiting. A step end, a tool result, a park and a
  *  close go out at once. A failed append is logged, never thrown: the stream
- *  is delivery, and the run's messages are saved either way. After one fails
- *  (the store's limit, say), the segment writes nothing more but its end,
- *  and the end says the stream is incomplete, so a reader knows to read the
- *  saved thread instead (see followThread). A stream with a gap in it would
- *  look whole. The Go runtime does the same (core/segment.go). */
+ *  is delivery, and the run's messages are saved either way. Most failures
+ *  drop that batch only. A full stream (StreamFullError) can take no more,
+ *  so the segment writes nothing more but its end, and the end says the
+ *  stream is incomplete, so a reader knows to read the saved thread instead
+ *  (see followThread). The Go runtime does the same (core/segment.go). */
 
 /** The segment counter: each pickup of a run takes the next number, so a
  *  retry or a resume gets a stream of its own. */
@@ -106,8 +106,8 @@ export class SegmentStream {
   private timer?: ReturnType<typeof setTimeout>;
   private chain: Promise<void> = Promise.resolve();
   private ended = false;
-  /** Set once an append failed: nothing more is appended, and the end item
-   *  says the stream is incomplete. */
+  /** Set once the stream was full: nothing more is appended, and the end
+   *  item says the stream is incomplete. */
   private isCut = false;
   private readonly agents = new Map<string, Blocks>();
   private ids = 0;
@@ -127,7 +127,7 @@ export class SegmentStream {
     return this.ended;
   }
 
-  /** Whether an append failed, so the stream is missing events. */
+  /** Whether the stream was full, so it is missing events. */
   get cut(): boolean {
     return this.isCut;
   }
@@ -159,11 +159,15 @@ export class SegmentStream {
           await this.streams.append(this.streamId, batch);
         })
         .catch((err) => {
-          this.isCut = true;
-          (this.deps.log ?? console).error(
-            'run stream events not appended; the stream stops here and its end says it is incomplete',
-            { streamId: this.streamId, err },
-          );
+          const log = this.deps.log ?? console;
+          if (err instanceof StreamFullError) {
+            this.isCut = true;
+            log.error('run stream is full; the stream stops here and its end says it is incomplete', {
+              streamId: this.streamId, err,
+            });
+          } else {
+            log.error('run stream events not appended', { streamId: this.streamId, err });
+          }
         });
     }
     return this.chain;

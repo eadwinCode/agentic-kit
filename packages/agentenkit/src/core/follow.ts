@@ -290,7 +290,7 @@ export interface FollowThreadOptions {
  *  on from its offset; a RUN_STARTED moves the read to the new segment's
  *  stream; a stream that is gone becomes one SNAPSHOT frame, after which the
  *  follow carries on from the snapshot's stream. A stream whose end says it
- *  is incomplete (an append was refused, so events are missing) is followed
+ *  is incomplete (the stream was full, so events are missing) is followed
  *  by a SNAPSHOT too, so the client gets the segment's saved messages. */
 export async function* followThread(
   deps: RuntimePorts,

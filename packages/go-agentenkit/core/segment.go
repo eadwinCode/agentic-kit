@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"sync"
@@ -22,10 +23,11 @@ import (
 // until Config.StreamFlushEvents are waiting. A step end, a tool result, a
 // park and a close go out at once. A failed append is logged, never
 // returned: the stream is delivery, and the run's messages are saved either
-// way. After one fails (the store's limit, say), the segment writes nothing
+// way. Most failures drop that batch only. A full stream
+// (ports.ErrStreamFull) can take no more, so the segment writes nothing
 // more but its end, and the end says the stream is incomplete, so a reader
-// knows to read the saved thread instead (see FollowThread). A stream with a
-// gap in it would look whole. The TS runtime does the same (core/segment.ts).
+// knows to read the saved thread instead (see FollowThread). The TS runtime
+// does the same (core/segment.ts).
 
 // SegmentKey is the segment counter: each pickup of a run takes the next
 // number, so a retry or a resume gets a stream of its own.
@@ -210,16 +212,21 @@ func (s *SegmentStream) Flush(ctx context.Context) {
 	if len(batch) == 0 || cut {
 		return
 	}
-	if _, err := s.streams.Append(context.WithoutCancel(ctx), s.StreamID, batch); err != nil {
-		Logger(s.deps).Error("run stream events not appended; the stream stops here and its end says it is incomplete",
+	_, err := s.streams.Append(context.WithoutCancel(ctx), s.StreamID, batch)
+	switch {
+	case err == nil:
+	case errors.Is(err, ports.ErrStreamFull):
+		Logger(s.deps).Error("run stream is full; the stream stops here and its end says it is incomplete",
 			"stream", s.StreamID, "err", err)
 		s.mu.Lock()
 		s.cut = true
 		s.mu.Unlock()
+	default:
+		Logger(s.deps).Error("run stream events not appended", "stream", s.StreamID, "err", err)
 	}
 }
 
-// Cut reports whether an append failed, so the stream is missing events.
+// Cut reports whether the stream was full, so it is missing events.
 func (s *SegmentStream) Cut() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()

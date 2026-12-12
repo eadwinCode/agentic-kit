@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"iter"
+	"strings"
 	"time"
 
 	flow "github.com/eadwinCode/flow-sdk"
@@ -214,6 +216,17 @@ func mapStreamError(err error) error {
 		return ports.ErrStreamGone
 	case errors.Is(err, flow.ErrStreamClosed):
 		return ports.ErrStreamClosed
+	case isStreamFull(err):
+		return fmt.Errorf("%w: %w", ports.ErrStreamFull, err)
 	}
 	return err
+}
+
+// isStreamFull reports Flow's 413 StreamFull: an append past the stream's
+// limit. The SDK has no typed error for it, only the status in the error's
+// text ("flow: stream append failed (413): ..."). The adapter keeps each
+// append call well under Flow's size limit, so a 413 here is the stream's
+// limit.
+func isStreamFull(err error) bool {
+	return strings.Contains(err.Error(), " failed (413)")
 }

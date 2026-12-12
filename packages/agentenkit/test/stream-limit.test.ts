@@ -6,6 +6,7 @@ import { MockLanguageModelV1 } from './v1-mock.js';
 import { setupAgentCore } from '../src/runtime.js';
 import { MemoryAdminStore } from '../src/admin/memory.js';
 import { MemoryBus, MemoryKv, MemoryQueue, MemoryRunStreams, MemoryStorage } from '../src/adapters/memory.js';
+import { StreamFullError } from '../src/ports/streams.js';
 import type { FollowFrame } from '../src/core/follow.js';
 import { closeLostSegment, openSegment } from '../src/core/segment.js';
 import { ChunkBatcher } from '../src/core/stream.js';
@@ -18,24 +19,34 @@ import { resolveConfig } from '../src/core/types.js';
 // package runs the same cases under the same names (stream_limit_test.go,
 // core/chunk_batcher_test.go).
 
-/** Refuses appends that would take a stream past `limit` items, the way
- *  Flow answers 413 StreamFull. Close is never refused. */
+/** Refuses appends that would take a stream past `limit` items with
+ *  StreamFullError, the way the Flow adapter reports Flow's 413 StreamFull.
+ *  Close is never refused. With `failAt` set, that append (1 is the first)
+ *  fails once with some other error. */
 class FullStreams extends MemoryRunStreams {
   private count = new Map<string, number>();
+  private calls = 0;
+  failAt = 0;
   refused = 0;
   /** Appends tried after the first refusal. */
   afterCut = 0;
+  /** Items in the append that `failAt` failed. */
+  dropped = 0;
 
   constructor(private readonly limit: number) {
     super();
   }
 
   override async append(streamId: string, events: StreamEvent[]) {
+    if (++this.calls === this.failAt) {
+      this.dropped = events.length;
+      throw new Error('503 Service Unavailable');
+    }
     if (this.refused > 0) this.afterCut++;
     const n = (this.count.get(streamId) ?? 0) + events.length;
     if (n > this.limit) {
       this.refused++;
-      throw new Error('413 StreamFull');
+      throw new StreamFullError(streamId);
     }
     this.count.set(streamId, n);
     return super.append(streamId, events);
@@ -141,6 +152,25 @@ describe('stream limit', () => {
     await r.runtime.worker.handleJob(r.queue.items.shift()!);
     const got = await items(r.streams, `${ran.runId}:1`);
     expect(JSON.stringify(got.at(-1))).not.toContain('incomplete');
+  });
+
+  it('another append error drops that batch only, and the stream goes on whole at its end', async () => {
+    const clean = await limitRuntime(1000);
+    const cleanRan = await clean.chat.run({ prompt: 'hi' });
+    await clean.runtime.worker.handleJob(clean.queue.items.shift()!);
+    const want = (await items(clean.streams, `${cleanRan.runId}:1`)).length;
+
+    const r = await limitRuntime(1000);
+    r.streams.failAt = 2; // the append after RUN_STARTED
+    const ran = await r.chat.run({ prompt: 'hi' });
+    await r.runtime.worker.handleJob(r.queue.items.shift()!);
+
+    const got = await items(r.streams, `${ran.runId}:1`);
+    expect(r.streams.dropped).toBeGreaterThan(0); // an append failed
+    expect(got).toHaveLength(want - r.streams.dropped); // only the failed batch is missing
+    expect(JSON.stringify(got)).toContain('the final answer'); // later appends went on
+    expect(got.at(-1)).toMatchObject({ type: 'RUN_FINISHED' });
+    expect(JSON.stringify(got.at(-1))).not.toContain('incomplete'); // not cut, so the end is not marked
   });
 
   it('a client following a run past the limit still gets its final message', async () => {
