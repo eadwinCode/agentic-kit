@@ -306,22 +306,39 @@ export async function* followThread(
   const queue: FollowFrame[] = [];
   let wake: (() => void) | null = null;
   let failure: unknown;
-  const push = (frame: FollowFrame) => {
+  const deliver = (frame: FollowFrame) => {
     queue.push(frame);
     const w = wake;
     wake = null;
     w?.();
   };
+  /** While a cut stream's SNAPSHOT is being taken, other frames wait here,
+   *  so none lands between the end item and its snapshot, where the
+   *  snapshot would wipe it from the client's view (a frame of the next
+   *  segment, say). */
+  let holding = 0;
+  const held: FollowFrame[] = [];
+  const push = (frame: FollowFrame) => (holding > 0 ? held.push(frame) : deliver(frame));
 
-  /** Send a stream item. After an incomplete end, send a SNAPSHOT of the
-   *  thread: the stream is missing events, and the saved messages have them
-   *  all. The worker closes the stream only after the segment's messages and
-   *  state are saved, so the snapshot has them. */
+  /** Send the SNAPSHOT that follows an incomplete end: the stream is
+   *  missing events, and the saved messages have them all. The worker
+   *  closes the stream only after the segment's messages and state are
+   *  saved, so the snapshot has them. */
+  const pushCutSnapshot = async () => {
+    holding++;
+    try {
+      const snapshot = await threadSnapshot(deps, threadId, { afterMessageId: options.lastMessageId });
+      if (snapshot) (holding > 1 ? held.push.bind(held) : deliver)({ kind: 'snapshot', snapshot });
+    } finally {
+      if (--holding === 0) for (const frame of held.splice(0)) deliver(frame);
+    }
+  };
+
+  /** Send a stream item, and after an incomplete end, a SNAPSHOT of the
+   *  thread. */
   const pushItem = async (streamId: string, item: StreamItem) => {
     push({ kind: 'stream', streamId, item });
-    if (!isIncompleteEnd(item)) return;
-    const snapshot = await threadSnapshot(deps, threadId, { afterMessageId: options.lastMessageId });
-    if (snapshot) push({ kind: 'snapshot', snapshot });
+    if (isIncompleteEnd(item)) await pushCutSnapshot();
   };
 
   /** The stream being read, and the read's own stop. */
@@ -342,7 +359,7 @@ export async function* followThread(
       } catch (err) {
         if (!(err instanceof StreamGoneError)) {
           failure = err;
-          push(null as never); // wake the consumer to see the failure
+          deliver(null as never); // wake the consumer to see the failure
           return;
         }
         // Only a stream the client was already reading needs a catch-up:
@@ -366,10 +383,17 @@ export async function* followThread(
       // A cursor comes from the client: its stream is read only when it is
       // this thread's. Any other is treated as gone, so the client gets a
       // SNAPSHOT of its own thread and never another thread's events.
-      const own = cursor?.streamId
-        ? (await deps.streams.snapshot(cursor.streamId).catch(() => null))?.meta.threadId === threadId
-        : false;
-      if (cursor?.streamId && own) {
+      const current = cursor?.streamId ? await deps.streams.snapshot(cursor.streamId).catch(() => null) : null;
+      const own = current?.meta.threadId === threadId;
+      // The client is at a cut stream's end item already: it may have
+      // dropped before the SNAPSHOT that follows it.
+      const sawCutEnd = isIncompleteEnd(current?.end) && current?.items.at(-1)?.offset === cursor?.offset;
+      if (cursor?.streamId && own && sawCutEnd) {
+        void pushCutSnapshot().catch((err) => {
+          failure = err;
+          deliver(null as never);
+        });
+      } else if (cursor?.streamId && own) {
         readStream(cursor.streamId, cursor.offset ?? null, true);
       } else if (cursor?.streamId) {
         const snapshot = await threadSnapshot(deps, threadId, { afterMessageId: options.lastMessageId });
@@ -400,7 +424,7 @@ export async function* followThread(
         }
       } catch (err) {
         failure = err;
-        push(null as never);
+        deliver(null as never);
       }
     })();
 

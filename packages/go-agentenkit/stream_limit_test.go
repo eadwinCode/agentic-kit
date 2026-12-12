@@ -171,4 +171,35 @@ func TestStreamLimit(t *testing.T) {
 		raw, _ := json.Marshal(frames[len(frames)-1].Snapshot.Messages)
 		mustEqual(t, strings.Contains(string(raw), "the final answer"), true, "the SNAPSHOT has the final message")
 	})
+
+	t.Run("a client that dropped right after the cut end gets the SNAPSHOT on reconnect", func(t *testing.T) {
+		h, streams := limitRuntime(t, lookupScript(), 4)
+		ran := h.run(t, lookupAgent(h), agentenkit.RunInput{Prompt: "hi"})
+		h.handleNext(t)
+		items := streamItems(t, streams.RunStreams, ran.RunID+":1")
+
+		ctx, cancel := context.WithCancel(h.ctx)
+		defer cancel()
+		stream, err := h.rt.Events.Follow(ctx, ran.ThreadID, agentenkit.FollowStateOptions{
+			Cursor: "0 " + ran.RunID + ":1 " + items[len(items)-1].Offset, // the end item
+		})
+		must(t, err)
+		frames := readUntil(t, stream, func(f []core.FollowFrame) bool {
+			return len(f) > 0 && f[len(f)-1].Kind == core.FrameKindSnapshot
+		})
+		raw, _ := json.Marshal(frames[len(frames)-1].Snapshot.Messages)
+		mustEqual(t, strings.Contains(string(raw), "the final answer"), true, "the SNAPSHOT has the final message")
+	})
+
+	t.Run("a stream the sweep closes for a dead worker ends incomplete", func(t *testing.T) {
+		h, streams := limitRuntime(t, lookupScript(), 1000)
+		deps := h.rt.Ports(nil)
+		seg := core.OpenSegment(h.ctx, deps, "t1", "run1")
+		seg.Push(h.ctx, &ports.TextMessageStartEvent{MessageID: "m1", Role: "assistant"})
+		core.CloseLostSegment(h.ctx, deps, "t1", "run1", "worker died")
+		got := streamItems(t, streams.RunStreams, "run1:1")
+		end := got[len(got)-1].Event.(*ports.RunErrorEvent)
+		mustEqual(t, end.Status+"/"+end.Error, "lost/worker died", "the sweep's end")
+		mustEqual(t, end.Incomplete, true, "it may have lost events, so it says it is incomplete")
+	})
 }

@@ -120,9 +120,12 @@ func CloseLostSegment(ctx context.Context, deps ports.RuntimePorts, threadID, ru
 	if err != nil || snap == nil || snap.End != nil {
 		return // gone, or its worker closed it after all
 	}
-	_ = deps.Streams.Close(ctx, streamID, &ports.RunErrorEvent{Status: "lost", Error: reason}, deps.Config.StreamGrace)
+	// Incomplete: the worker died, so events it had not appended yet are
+	// lost, and it may have cut the stream before (it kept that in memory).
+	// A reader takes the saved thread instead.
+	_ = deps.Streams.Close(ctx, streamID, &ports.RunErrorEvent{Status: "lost", Error: reason, Incomplete: true}, deps.Config.StreamGrace)
 	_, _ = PublishFor(ctx, deps, threadID, runID, "RUN_ENDED", map[string]any{
-		"runId": runID, "streamId": streamID, "segment": n, "status": "lost", "error": reason,
+		"runId": runID, "streamId": streamID, "segment": n, "status": "lost", "error": reason, "incomplete": true,
 	})
 }
 
@@ -173,7 +176,7 @@ func (s *SegmentStream) Push(ctx context.Context, events ...ports.StreamEvent) {
 		return
 	}
 	s.mu.Lock()
-	if s.ended {
+	if s.ended || s.cut {
 		s.mu.Unlock()
 		return
 	}

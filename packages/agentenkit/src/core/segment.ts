@@ -92,10 +92,13 @@ export async function closeLostSegment(
   const streamId = streamIdOf(runId, segment);
   const snap = await deps.streams.snapshot(streamId).catch(() => null);
   if (!snap || snap.end) return; // gone, or its worker closed it after all
+  // Incomplete: the worker died, so events it had not appended yet are
+  // lost, and it may have cut the stream before (it kept that in memory). A
+  // reader takes the saved thread instead.
   await deps.streams
-    .close(streamId, { type: 'RUN_ERROR', status: 'lost', error }, deps.config.streamGraceMs)
+    .close(streamId, { type: 'RUN_ERROR', status: 'lost', error, incomplete: true }, deps.config.streamGraceMs)
     .catch(() => undefined);
-  await publish(deps, threadId, 'RUN_ENDED', { runId, streamId, segment, status: 'lost', error }, runId);
+  await publish(deps, threadId, 'RUN_ENDED', { runId, streamId, segment, status: 'lost', error, incomplete: true }, runId);
 }
 
 export class SegmentStream {
@@ -131,7 +134,7 @@ export class SegmentStream {
 
   /** Queue events; resolves once they are appended when any must go at once. */
   push(events: StreamEvent[]): Promise<void> {
-    if (this.ended || events.length === 0) return Promise.resolve();
+    if (this.ended || this.isCut || events.length === 0) return Promise.resolve();
     this.buf.push(...events);
     const { streamFlushMs, streamFlushEvents } = this.deps.config;
     if (streamFlushMs === 0 || this.buf.length >= streamFlushEvents || events.some(immediate)) {

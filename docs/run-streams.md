@@ -54,6 +54,7 @@ latest stream from the record.
    stuck-run sweep closes the stream with `RUN_ERROR` status `lost`. When an
    append failed, the end item has `incomplete: true` (and so does the
    record's `RUN_ENDED`): see [When the stream is cut](#when-the-stream-is-cut).
+   The sweep's `lost` end always has it: a dead worker may have lost events.
 4. **Grace.** The stream is kept for `streamGraceMs` (10 minutes) after it
    closes, so a tab that reconnects in that time picks up inside it.
 5. **Delete.** Then it is removed. A stream nothing ever closed is removed
@@ -162,7 +163,8 @@ An end item with `incomplete: true` means the stream is missing events: an
 append was refused, so the worker stopped writing to it. The saved thread is
 whole. Right after that end item, the follow sends a `snapshot` frame with
 the messages after `lastMessageId`, so the client shows the final message
-live, with no reload. The React hook needs nothing extra for this. A client
+live, with no reload. A client that reconnects with its cursor on that end
+item gets the snapshot too, in case it dropped before it. The React hook needs nothing extra for this. A client
 of its own that reads the stream should do the same: on an incomplete end,
 show the snapshot's messages, not what the stream had.
 

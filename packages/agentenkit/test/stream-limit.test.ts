@@ -7,6 +7,7 @@ import { setupAgentCore } from '../src/runtime.js';
 import { MemoryAdminStore } from '../src/admin/memory.js';
 import { MemoryBus, MemoryKv, MemoryQueue, MemoryRunStreams, MemoryStorage } from '../src/adapters/memory.js';
 import type { FollowFrame } from '../src/core/follow.js';
+import { closeLostSegment, openSegment } from '../src/core/segment.js';
 import { ChunkBatcher } from '../src/core/stream.js';
 import type { StreamEvent, StreamItem } from '../src/core/stream-events.js';
 import { agentTool } from '../src/core/tools.js';
@@ -166,6 +167,34 @@ describe('stream limit', () => {
     const last = frames.at(-1)!;
     if (last.kind !== 'snapshot') throw new Error('no snapshot');
     expect(JSON.stringify(last.snapshot.messages)).toContain('the final answer');
+  });
+});
+
+describe('stream limit, reconnects and the sweep', () => {
+  it('a client that dropped right after the cut end gets the SNAPSHOT on reconnect', async () => {
+    const r = await limitRuntime(4);
+    const ran = await r.chat.run({ prompt: 'hi' });
+    await r.runtime.worker.handleJob(r.queue.items.shift()!);
+    const got = await items(r.streams, `${ran.runId}:1`);
+
+    const gen = r.runtime.events.follow(ran.threadId, {
+      cursor: { seq: 0, streamId: `${ran.runId}:1`, offset: got.at(-1)!.offset }, // the end item
+    });
+    const frames = await readUntil(gen, endsWithSnapshot);
+    const last = frames.at(-1)!;
+    if (last.kind !== 'snapshot') throw new Error('no snapshot');
+    expect(JSON.stringify(last.snapshot.messages)).toContain('the final answer');
+  });
+
+  it('a stream the sweep closes for a dead worker ends incomplete', async () => {
+    const r = await limitRuntime(1000);
+    const deps = r.runtime.ports();
+    const seg = (await openSegment(deps, 't1', 'run1'))!;
+    await seg.push([{ type: 'TEXT_MESSAGE_START', messageId: 'm1', role: 'assistant' }]);
+    await closeLostSegment(deps, 't1', 'run1', 'worker died');
+    const got = await items(r.streams, 'run1:1');
+    // It may have lost events, so it says it is incomplete.
+    expect(got.at(-1)).toMatchObject({ type: 'RUN_ERROR', status: 'lost', error: 'worker died', incomplete: true });
   });
 });
 
