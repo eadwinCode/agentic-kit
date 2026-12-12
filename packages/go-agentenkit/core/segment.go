@@ -26,8 +26,9 @@ import (
 // way. Most failures drop that batch only. A full stream
 // (ports.ErrStreamFull) can take no more, so the segment writes nothing
 // more but its end, and the end says the stream is incomplete, so a reader
-// knows to read the saved thread instead (see FollowThread). The TS runtime
-// does the same (core/segment.ts).
+// knows to read the saved thread instead (see FollowThread). An app's own
+// events it can not take go on the bus instead. The TS runtime does the
+// same (core/segment.ts).
 
 // SegmentKey is the segment counter: each pickup of a run takes the next
 // number, so a retry or a resume gets a stream of its own.
@@ -150,8 +151,9 @@ type SegmentStream struct {
 	ids    int
 	// oneShotText is a one-shot agent's final text, carried on RUN_FINISHED.
 	oneShotText *string
-	// cut is set once an append failed: nothing more is appended, and the
-	// end item says the stream is incomplete.
+	// cut is set once the stream was full: nothing more is appended (an
+	// app's own events go on the bus instead), and the end item says the
+	// stream is incomplete.
 	cut bool
 }
 
@@ -178,12 +180,13 @@ func (s *SegmentStream) Push(ctx context.Context, events ...ports.StreamEvent) {
 		return
 	}
 	s.mu.Lock()
-	if s.ended || s.cut {
+	if s.ended {
 		s.mu.Unlock()
 		return
 	}
 	s.buf = append(s.buf, events...)
-	now := s.deps.Config.StreamFlush <= 0 || len(s.buf) >= s.deps.Config.StreamFlushEvents
+	// A cut stream sends at once: its app events go on the bus (see Flush).
+	now := s.cut || s.deps.Config.StreamFlush <= 0 || len(s.buf) >= s.deps.Config.StreamFlushEvents
 	for _, e := range events {
 		now = now || immediate(e)
 	}
@@ -209,7 +212,11 @@ func (s *SegmentStream) Flush(ctx context.Context) {
 	s.buf = nil
 	cut := s.cut
 	s.mu.Unlock()
-	if len(batch) == 0 || cut {
+	if len(batch) == 0 {
+		return
+	}
+	if cut {
+		s.customToBus(ctx, batch)
 		return
 	}
 	_, err := s.streams.Append(context.WithoutCancel(ctx), s.StreamID, batch)
@@ -221,8 +228,31 @@ func (s *SegmentStream) Flush(ctx context.Context) {
 		s.mu.Lock()
 		s.cut = true
 		s.mu.Unlock()
+		s.customToBus(ctx, batch)
 	default:
 		Logger(s.deps).Error("run stream events not appended", "stream", s.StreamID, "err", err)
+	}
+}
+
+// customToBus sends an app's own events that a cut stream can not take on
+// the bus instead, as notices, the way they go when no segment is open. The
+// SNAPSHOT after a cut end brings back the messages, but not these: they
+// are live only, and an app may count on them (a run settled, a progress
+// note). The platform's own stream events are dropped: the snapshot has
+// what they showed.
+func (s *SegmentStream) customToBus(ctx context.Context, events []ports.StreamEvent) {
+	for _, e := range events {
+		c, ok := e.(*ports.CustomEvent)
+		if !ok {
+			continue
+		}
+		event := ports.AgentEvent{
+			ThreadID: s.ThreadID, Seq: 0, Type: c.Name,
+			Payload: MarshalPayload(c.Value), CreatedAt: time.Now(),
+		}
+		if err := s.deps.Bus.Publish(context.WithoutCancel(ctx), s.ThreadID, event); err != nil {
+			Logger(s.deps).Error("app event not sent", "stream", s.StreamID, "type", c.Name, "err", err)
+		}
 	}
 }
 

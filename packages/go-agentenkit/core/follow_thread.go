@@ -175,19 +175,33 @@ func FollowThread(ctx context.Context, deps ports.RuntimePorts, threadID string,
 		defer sendMu.Unlock()
 		return sendLocked(f)
 	}
+	// readStream reads a run stream on from `after` (see below).
+	var readStream func(streamID, after string, fromCursor bool)
 	// cutSnapshotLocked sends the SNAPSHOT that follows an incomplete end:
 	// the stream is missing events, and the saved messages have them all.
 	// The worker closes the stream only after the segment's messages and
 	// state are saved, so the snapshot has them. sendMu is held, so a frame
 	// of the next segment can not land between the snapshot being taken and
-	// sent, where the snapshot would wipe it from the client's view.
+	// sent, where the snapshot would wipe it from the client's view. When
+	// the next segment has started already, the snapshot names its stream,
+	// and the follow reads on from there: its RUN_STARTED is in the
+	// snapshot, so the thread follow does not start that read.
 	cutSnapshotLocked := func() bool {
 		snap, err := ThreadSnapshotOf(ctx, deps, threadID, opts.LastMessageID)
 		if err != nil {
 			fail(err)
 			return false
 		}
-		return snap == nil || sendLocked(FollowFrame{Kind: FrameKindSnapshot, Snapshot: snap})
+		if snap == nil {
+			return true
+		}
+		if !sendLocked(FollowFrame{Kind: FrameKindSnapshot, Snapshot: snap}) {
+			return false
+		}
+		if snap.Stream != nil && snap.Stream.End == nil {
+			readStream(snap.Stream.StreamID, snap.Stream.Offset, false)
+		}
+		return true
 	}
 	// sendItem sends a stream item, and after an incomplete end, a SNAPSHOT
 	// of the thread.
@@ -204,7 +218,6 @@ func FollowThread(ctx context.Context, deps ports.RuntimePorts, threadID string,
 	var readMu sync.Mutex
 	var readingID string
 	var stopRead context.CancelFunc
-	var readStream func(streamID, after string, fromCursor bool)
 	readStream = func(streamID, after string, fromCursor bool) {
 		readMu.Lock()
 		if readingID == streamID {
@@ -241,8 +254,8 @@ func FollowThread(ctx context.Context, deps ports.RuntimePorts, threadID string,
 					}
 					return
 				}
-				if !sendItem(streamID, &item) {
-					return
+				if rctx.Err() != nil || !sendItem(streamID, &item) {
+					return // another stream is read now, or the follow ended
 				}
 			}
 		}()

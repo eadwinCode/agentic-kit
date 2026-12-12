@@ -327,18 +327,41 @@ export async function* followThread(
   let holding = 0;
   const held: FollowFrame[] = [];
   const push = (frame: FollowFrame) => (holding > 0 ? held.push(frame) : deliver(frame));
+  /** Reads that wait for the SNAPSHOT too: a RUN_STARTED seen meanwhile,
+   *  and the open stream the snapshot names. Once it is sent, a start the
+   *  snapshot holds is not read from its start (its items so far are in
+   *  the snapshot), and the snapshot's open stream is read on from its
+   *  offset. */
+  const startsHeld: Array<{ seq: number; streamId: string }> = [];
+  let openAfterSnapshot: { streamId: string; offset: string | null; seq: number } | null = null;
 
   /** Send the SNAPSHOT that follows an incomplete end: the stream is
    *  missing events, and the saved messages have them all. The worker
    *  closes the stream only after the segment's messages and state are
-   *  saved, so the snapshot has them. */
+   *  saved, so the snapshot has them. When the next segment has started
+   *  already, the snapshot names its stream, and the follow reads on from
+   *  there. */
   const pushCutSnapshot = async () => {
     holding++;
     try {
       const snapshot = await threadSnapshot(deps, threadId, { afterMessageId: options.lastMessageId });
-      if (snapshot) (holding > 1 ? held.push.bind(held) : deliver)({ kind: 'snapshot', snapshot });
+      if (snapshot) {
+        (holding > 1 ? held.push.bind(held) : deliver)({ kind: 'snapshot', snapshot });
+        const open = snapshot.stream && !snapshot.stream.end ? snapshot.stream : null;
+        if (open && snapshot.lastEventSeq >= (openAfterSnapshot?.seq ?? -1)) {
+          openAfterSnapshot = { streamId: open.streamId, offset: open.offset, seq: snapshot.lastEventSeq };
+        }
+      }
     } finally {
-      if (--holding === 0) for (const frame of held.splice(0)) deliver(frame);
+      if (--holding === 0) {
+        for (const frame of held.splice(0)) deliver(frame);
+        const open = openAfterSnapshot;
+        openAfterSnapshot = null;
+        if (open) readStream(open.streamId, open.offset, false);
+        for (const start of startsHeld.splice(0)) {
+          if (start.seq > snapshotSeq) readStream(start.streamId, null, false);
+        }
+      }
     }
   };
 
@@ -362,6 +385,7 @@ export async function* followThread(
     void (async () => {
       try {
         for await (const item of deps.streams!.read(streamId, after, stopRead.signal)) {
+          if (stopRead.signal.aborted) break; // another stream is read now
           await pushItem(streamId, item);
         }
       } catch (err) {
@@ -426,7 +450,8 @@ export async function* followThread(
           push({ kind: 'thread', event });
           if (event.type === 'RUN_STARTED' && event.seq > 0 && deps.streams) {
             const { streamId } = event.payload as { streamId?: string };
-            if (streamId) readStream(streamId, null, false);
+            if (streamId && holding > 0) startsHeld.push({ seq: event.seq, streamId });
+            else if (streamId) readStream(streamId, null, false);
           }
         }
       } catch (err) {

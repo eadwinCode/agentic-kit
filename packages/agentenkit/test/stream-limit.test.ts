@@ -282,6 +282,75 @@ describe('stream limit, reconnects and the sweep', () => {
   });
 });
 
+describe('after a cut', () => {
+  it('a client reading the cut stream follows the next segment live, when it started before the SNAPSHOT', async () => {
+    const r = await limitRuntime(4);
+    const ran = await r.chat.run({ prompt: 'hi' });
+    await r.runtime.worker.handleJob(r.queue.items.shift()!);
+    const got = await items(r.streams, `${ran.runId}:1`);
+    // The next segment (a queued message, say) starts before the client
+    // reaches the cut end, so the SNAPSHOT names its stream.
+    const seg = (await openSegment(r.runtime.ports(), ran.threadId, 'run2'))!;
+    await seg.push([{ type: 'TEXT_MESSAGE_START', messageId: 'm2', role: 'assistant' }]);
+    const seq = (await r.runtime.events.since(ran.threadId, -1)).at(-1)!.seq;
+
+    // The client is still reading the cut stream, before its end.
+    const gen = r.runtime.events.follow(ran.threadId, {
+      cursor: { seq, streamId: `${ran.runId}:1`, offset: got[1]!.offset },
+    });
+    const frames: FollowFrame[] = [];
+    while (frames.at(-1)?.kind !== 'snapshot') frames.push(await nextFrame(gen));
+    const snap = frames.at(-1)!;
+    if (snap.kind !== 'snapshot') throw new Error('no snapshot');
+    expect(snap.snapshot.stream?.streamId).toBe('run2:1');
+    // The next segment's new items come live.
+    await seg.push([{ type: 'TEXT_MESSAGE_CONTENT', messageId: 'm2', delta: 'live' }]);
+    expect(await nextFrame(gen)).toMatchObject({
+      kind: 'stream', streamId: 'run2:1', item: { type: 'TEXT_MESSAGE_CONTENT', delta: 'live' },
+    });
+    await gen.return(undefined as never);
+  });
+
+  it("an app's events after a cut go on the bus", async () => {
+    const r = await limitRuntime(2);
+    const deps = r.runtime.ports();
+    const seen: string[] = [];
+    await r.bus.subscribe('t1', (e) => void seen.push(e.type));
+    const seg = (await openSegment(deps, 't1', 'run1'))!; // RUN_STARTED: 1 item
+    await r.runtime.events.publishEvent('t1', 'APP_BEFORE', { n: 1 }); // 2 items: on the stream
+    await seg.push([
+      { type: 'TEXT_MESSAGE_START', messageId: 'm1', role: 'assistant' },
+      { type: 'CUSTOM', name: 'APP_IN_REFUSED_BATCH', value: { n: 2 } },
+    ]); // refused: the stream is cut
+    expect(seg.cut).toBe(true);
+    await r.runtime.events.publishEvent('t1', 'APP_AFTER', { n: 3 });
+    await seg.flush();
+
+    expect(seen.filter((t) => t.startsWith('APP_'))).toEqual(['APP_IN_REFUSED_BATCH', 'APP_AFTER']);
+    const got = await items(r.streams, 'run1:1');
+    expect(got.map((i) => i.type)).toEqual(['RUN_STARTED', 'CUSTOM']); // APP_BEFORE only
+  });
+
+  it("a run's onSettle event after a cut reaches the client", async () => {
+    const r = await limitRuntime(4);
+    const settler = r.runtime.createStreamTextAgent({
+      name: 'settler', model: 'gpt-4o',
+      tools: { lookup: agentTool({ inputSchema: z.object({ q: z.string() }), execute: async () => 'ok' }) },
+      onSettle: async (info) => {
+        await r.runtime.events.publishEvent(info.threadId, 'APP_RUN_SETTLED', { state: info.state });
+      },
+    });
+    const ran = await settler.run({ prompt: 'hi' });
+    const seen: Array<{ type: string; payload: unknown }> = [];
+    await r.bus.subscribe(ran.threadId, (e) => void seen.push({ type: e.type, payload: e.payload }));
+    await r.runtime.worker.handleJob(r.queue.items.shift()!);
+
+    const got = await items(r.streams, `${ran.runId}:1`);
+    expect(got.at(-1)).toMatchObject({ incomplete: true }); // the stream was cut
+    expect(seen.find((e) => e.type === 'APP_RUN_SETTLED')?.payload).toEqual({ state: 'COMPLETED' });
+  });
+});
+
 describe('chunk batcher', () => {
   async function batch(...chunks: unknown[]) {
     const out: unknown[] = [];

@@ -305,3 +305,100 @@ func TestStreamLimit(t *testing.T) {
 		mustEqual(t, end.Incomplete, true, "it may have lost events, so it says it is incomplete")
 	})
 }
+
+func TestAfterCut(t *testing.T) {
+	t.Run("a client reading the cut stream follows the next segment live, when it started before the SNAPSHOT", func(t *testing.T) {
+		h, streams := limitRuntime(t, lookupScript(), 4)
+		ran := h.run(t, lookupAgent(h), agentenkit.RunInput{Prompt: "hi"})
+		h.handleNext(t)
+		items := streamItems(t, streams.RunStreams, ran.RunID+":1")
+		// The next segment (a queued message, say) starts before the client
+		// reaches the cut end, so the SNAPSHOT names its stream.
+		seg := core.OpenSegment(h.ctx, h.rt.Ports(nil), ran.ThreadID, "run2")
+		seg.Push(h.ctx, &ports.TextMessageStartEvent{MessageID: "m2", Role: "assistant"})
+		seg.Flush(h.ctx)
+		logged, err := h.rt.Events.Since(h.ctx, ran.ThreadID, -1, nil)
+		must(t, err)
+		seq := logged[len(logged)-1].Seq
+
+		// The client is still reading the cut stream, before its end.
+		ctx, cancel := context.WithCancel(h.ctx)
+		defer cancel()
+		stream, err := h.rt.Events.Follow(ctx, ran.ThreadID, agentenkit.FollowStateOptions{
+			Cursor: strconv.FormatInt(seq, 10) + " " + ran.RunID + ":1 " + items[1].Offset,
+		})
+		must(t, err)
+		frames := readUntil(t, stream, func(f []core.FollowFrame) bool {
+			return len(f) > 0 && f[len(f)-1].Kind == core.FrameKindSnapshot
+		})
+		snap := frames[len(frames)-1].Snapshot
+		mustEqual(t, snap.Stream != nil && snap.Stream.StreamID == "run2:1", true, "the SNAPSHOT names the next segment's stream")
+		// The next segment's new items come live.
+		seg.Push(h.ctx, &ports.TextMessageContentEvent{MessageID: "m2", Delta: "live"})
+		seg.Flush(h.ctx)
+		next := nextFrame(t, stream)
+		c, ok := next.Item.Event.(*ports.TextMessageContentEvent)
+		mustEqual(t, next.Kind == core.FrameKindStream && next.StreamID == "run2:1" && ok && c.Delta == "live", true,
+			"the next segment's new item comes live")
+	})
+
+	t.Run("an app's events after a cut go on the bus", func(t *testing.T) {
+		h, streams := limitRuntime(t, lookupScript(), 2)
+		deps := h.rt.Ports(nil)
+		var mu sync.Mutex
+		var seen []string
+		unsubscribe, err := deps.Bus.Subscribe(h.ctx, "t1", func(e ports.AgentEvent) {
+			if strings.HasPrefix(e.Type, "APP_") {
+				mu.Lock()
+				seen = append(seen, e.Type)
+				mu.Unlock()
+			}
+		})
+		must(t, err)
+		defer func() { _ = unsubscribe() }()
+		seg := core.OpenSegment(h.ctx, deps, "t1", "run1") // RUN_STARTED: 1 item
+		_, err = h.rt.Events.PublishEvent(h.ctx, "t1", "APP_BEFORE", map[string]int{"n": 1}, agentenkit.PublishStateOptions{})
+		must(t, err) // 2 items: on the stream
+		seg.Push(h.ctx,
+			&ports.TextMessageStartEvent{MessageID: "m1", Role: "assistant"},
+			&ports.CustomEvent{Name: "APP_IN_REFUSED_BATCH", Value: json.RawMessage(`{"n":2}`)},
+		) // refused: the stream is cut
+		mustEqual(t, seg.Cut(), true, "the stream is cut")
+		_, err = h.rt.Events.PublishEvent(h.ctx, "t1", "APP_AFTER", map[string]int{"n": 3}, agentenkit.PublishStateOptions{})
+		must(t, err)
+		seg.Flush(h.ctx)
+
+		mu.Lock()
+		mustStrings(t, seen, []string{"APP_IN_REFUSED_BATCH", "APP_AFTER"}, "the app's events the stream could not take")
+		mu.Unlock()
+		mustStrings(t, itemTypes(streamItems(t, streams.RunStreams, "run1:1")), []string{"RUN_STARTED", "CUSTOM"}, "APP_BEFORE only")
+	})
+
+	t.Run("a run's OnSettle event after a cut reaches the client", func(t *testing.T) {
+		h, streams := limitRuntime(t, lookupScript(), 4)
+		settler := h.rt.CreateStreamTextAgent(agentenkit.StreamTextAgentSpec{
+			Name: "settler", Model: "gpt-4o",
+			Tools: []agentenkit.Tool{tool("lookup", func(context.Context, map[string]any) (string, error) {
+				return "ok", nil
+			})},
+			OnSettle: func(ctx context.Context, info agentenkit.RunFinishInfo) error {
+				_, err := h.rt.Events.PublishEvent(ctx, info.ThreadID, "APP_RUN_SETTLED",
+					map[string]string{"state": string(info.State)}, agentenkit.PublishStateOptions{})
+				return err
+			},
+		})
+		ran := h.run(t, settler, agentenkit.RunInput{Prompt: "hi"})
+		ctx, cancel := context.WithCancel(h.ctx)
+		defer cancel()
+		stream, err := h.rt.Events.Follow(ctx, ran.ThreadID, agentenkit.FollowStateOptions{})
+		must(t, err)
+		h.handleNext(t)
+
+		got := streamItems(t, streams.RunStreams, ran.RunID+":1")
+		mustEqual(t, ports.IsIncompleteEnd(got[len(got)-1].Event), true, "the stream was cut")
+		frames := readUntil(t, stream, func(f []core.FollowFrame) bool {
+			return len(f) > 0 && f[len(f)-1].Kind == core.FrameKindThread && f[len(f)-1].Event.Type == "APP_RUN_SETTLED"
+		})
+		mustEqual(t, string(frames[len(frames)-1].Event.Payload), `{"state":"COMPLETED"}`, "the event reaches the client")
+	})
+}

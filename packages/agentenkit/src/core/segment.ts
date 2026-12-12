@@ -16,7 +16,8 @@ import { streamIdOf, type StreamEnd, type StreamEvent } from './stream-events.js
  *  drop that batch only. A full stream (StreamFullError) can take no more,
  *  so the segment writes nothing more but its end, and the end says the
  *  stream is incomplete, so a reader knows to read the saved thread instead
- *  (see followThread). The Go runtime does the same (core/segment.go). */
+ *  (see followThread). An app's own events it can not take go on the bus
+ *  instead. The Go runtime does the same (core/segment.go). */
 
 /** The segment counter: each pickup of a run takes the next number, so a
  *  retry or a resume gets a stream of its own. */
@@ -106,8 +107,9 @@ export class SegmentStream {
   private timer?: ReturnType<typeof setTimeout>;
   private chain: Promise<void> = Promise.resolve();
   private ended = false;
-  /** Set once the stream was full: nothing more is appended, and the end
-   *  item says the stream is incomplete. */
+  /** Set once the stream was full: nothing more is appended (an app's own
+   *  events go on the bus instead), and the end item says the stream is
+   *  incomplete. */
   private isCut = false;
   private readonly agents = new Map<string, Blocks>();
   private ids = 0;
@@ -127,6 +129,22 @@ export class SegmentStream {
     return this.ended;
   }
 
+  /** Send an app's own events that a cut stream can not take on the bus
+   *  instead, as notices, the way they go when no segment is open. The
+   *  SNAPSHOT after a cut end brings back the messages, but not these: they
+   *  are live only, and an app may count on them (a run settled, a progress
+   *  note). The platform's own stream events are dropped: the snapshot has
+   *  what they showed. */
+  private async customToBus(events: StreamEvent[]): Promise<void> {
+    for (const e of events) {
+      if (e.type !== 'CUSTOM') continue;
+      const event = { threadId: this.threadId, seq: 0, type: e.name, payload: e.value, createdAt: new Date() };
+      await this.deps.bus.publish(this.threadId, event).catch((err) => {
+        (this.deps.log ?? console).error('app event not sent', { streamId: this.streamId, type: e.name, err });
+      });
+    }
+  }
+
   /** Whether the stream was full, so it is missing events. */
   get cut(): boolean {
     return this.isCut;
@@ -134,10 +152,11 @@ export class SegmentStream {
 
   /** Queue events; resolves once they are appended when any must go at once. */
   push(events: StreamEvent[]): Promise<void> {
-    if (this.ended || this.isCut || events.length === 0) return Promise.resolve();
+    if (this.ended || events.length === 0) return Promise.resolve();
     this.buf.push(...events);
     const { streamFlushMs, streamFlushEvents } = this.deps.config;
-    if (streamFlushMs === 0 || this.buf.length >= streamFlushEvents || events.some(immediate)) {
+    // A cut stream sends at once: its app events go on the bus (see flush).
+    if (this.isCut || streamFlushMs === 0 || this.buf.length >= streamFlushEvents || events.some(immediate)) {
       return this.flush();
     }
     if (!this.timer) {
@@ -155,16 +174,17 @@ export class SegmentStream {
     if (batch.length > 0) {
       this.chain = this.chain
         .then(async () => {
-          if (this.isCut) return;
+          if (this.isCut) return this.customToBus(batch);
           await this.streams.append(this.streamId, batch);
         })
-        .catch((err) => {
+        .catch(async (err) => {
           const log = this.deps.log ?? console;
           if (err instanceof StreamFullError) {
             this.isCut = true;
             log.error('run stream is full; the stream stops here and its end says it is incomplete', {
               streamId: this.streamId, err,
             });
+            await this.customToBus(batch);
           } else {
             log.error('run stream events not appended', { streamId: this.streamId, err });
           }
