@@ -26,8 +26,9 @@ import (
 // way. Most failures drop that batch only. A full stream
 // (ports.ErrStreamFull) can take no more, so the segment writes nothing
 // more but its end, and the end says the stream is incomplete, so a reader
-// knows to read the saved thread instead (see FollowThread). The TS runtime
-// does the same (core/segment.ts).
+// knows to read the saved thread instead (see FollowThread). An app's own
+// events it can not take go on the bus instead. The TS runtime does the
+// same (core/segment.ts).
 
 // SegmentKey is the segment counter: each pickup of a run takes the next
 // number, so a retry or a resume gets a stream of its own.
@@ -84,6 +85,7 @@ func OpenSegment(ctx context.Context, deps ports.RuntimePorts, threadID, runID s
 				deps: deps, streams: deps.Streams, ThreadID: threadID, RunID: runID, Segment: int(n), StreamID: streamID,
 				agents: map[string]*blocks{},
 			}
+			seg.busIdle = sync.NewCond(&seg.mu)
 			openSegments.Lock()
 			if openSegments.m[deps.Streams] == nil {
 				openSegments.m[deps.Streams] = map[string]*SegmentStream{}
@@ -150,9 +152,16 @@ type SegmentStream struct {
 	ids    int
 	// oneShotText is a one-shot agent's final text, carried on RUN_FINISHED.
 	oneShotText *string
-	// cut is set once an append failed: nothing more is appended, and the
-	// end item says the stream is incomplete.
+	// cut is set once the stream was full: nothing more is appended (an
+	// app's own events go on the bus instead), and the end item says the
+	// stream is incomplete.
 	cut bool
+	// toBus holds an app's events a cut stream could not take, in order,
+	// and busSending says one caller is sending them (see drainBus).
+	toBus      []ports.AgentEvent
+	busSending bool
+	// busIdle is signalled when a send of the queue ends (see waitBus).
+	busIdle *sync.Cond
 }
 
 // Closed reports whether Close ran.
@@ -178,8 +187,15 @@ func (s *SegmentStream) Push(ctx context.Context, events ...ports.StreamEvent) {
 		return
 	}
 	s.mu.Lock()
-	if s.ended || s.cut {
+	if s.ended {
 		s.mu.Unlock()
+		return
+	}
+	if s.cut {
+		// A cut stream takes no more; an app's own events go on the bus.
+		s.queueCustomLocked(events)
+		s.mu.Unlock()
+		s.drainBus(ctx)
 		return
 	}
 	s.buf = append(s.buf, events...)
@@ -198,6 +214,16 @@ func (s *SegmentStream) Push(ctx context.Context, events ...ports.StreamEvent) {
 
 // Flush appends what waits.
 func (s *SegmentStream) Flush(ctx context.Context) {
+	if s.flush(ctx) {
+		s.drainBus(ctx)
+	}
+}
+
+// flush appends what waits, and reports whether app events wait to go on
+// the bus. Those are sent after appendMu is let go: a bus can run its
+// handlers in the publish call, and a handler that publishes an event of
+// its own comes back here.
+func (s *SegmentStream) flush(ctx context.Context) (toBus bool) {
 	s.appendMu.Lock()
 	defer s.appendMu.Unlock()
 	s.mu.Lock()
@@ -207,10 +233,14 @@ func (s *SegmentStream) Flush(ctx context.Context) {
 	}
 	batch := s.buf
 	s.buf = nil
-	cut := s.cut
+	if s.cut {
+		s.queueCustomLocked(batch)
+		s.mu.Unlock()
+		return true
+	}
 	s.mu.Unlock()
-	if len(batch) == 0 || cut {
-		return
+	if len(batch) == 0 {
+		return false
 	}
 	_, err := s.streams.Append(context.WithoutCancel(ctx), s.StreamID, batch)
 	switch {
@@ -220,10 +250,75 @@ func (s *SegmentStream) Flush(ctx context.Context) {
 			"stream", s.StreamID, "err", err)
 		s.mu.Lock()
 		s.cut = true
+		// In order: this batch, then what was pushed while it was out.
+		s.queueCustomLocked(batch)
+		s.queueCustomLocked(s.buf)
+		s.buf = nil
 		s.mu.Unlock()
+		return true
 	default:
 		Logger(s.deps).Error("run stream events not appended", "stream", s.StreamID, "err", err)
 	}
+	return false
+}
+
+// queueCustomLocked queues an app's own events that a cut stream can not
+// take, to go on the bus instead, as notices, the way they go when no
+// segment is open. The SNAPSHOT after a cut end brings back the messages,
+// but not these: they are live only, and an app may count on them (a run
+// settled, a progress note). The platform's own stream events are dropped:
+// the snapshot has what they showed. s.mu is held.
+func (s *SegmentStream) queueCustomLocked(events []ports.StreamEvent) {
+	for _, e := range events {
+		if c, ok := e.(*ports.CustomEvent); ok {
+			s.toBus = append(s.toBus, ports.AgentEvent{
+				ThreadID: s.ThreadID, Seq: 0, Type: c.Name,
+				Payload: MarshalPayload(c.Value), CreatedAt: time.Now(),
+			})
+		}
+	}
+}
+
+// drainBus sends the queued app events on the bus, in order. One caller
+// sends at a time; another, or a bus handler that publishes again, only
+// queues, and the one sending picks it up.
+func (s *SegmentStream) drainBus(ctx context.Context) {
+	s.mu.Lock()
+	if s.busSending {
+		s.mu.Unlock()
+		return
+	}
+	s.busSending = true
+	for len(s.toBus) > 0 {
+		event := s.toBus[0]
+		s.toBus = s.toBus[1:]
+		s.mu.Unlock()
+		if err := s.deps.Bus.Publish(context.WithoutCancel(ctx), s.ThreadID, event); err != nil {
+			Logger(s.deps).Error("app event not sent", "stream", s.StreamID, "type", event.Type, "err", err)
+		}
+		s.mu.Lock()
+	}
+	s.busSending = false
+	s.busIdle.Broadcast()
+	s.mu.Unlock()
+}
+
+// waitBus waits until the queued app events are sent, so they go out
+// before the segment's RUN_ENDED. It is not for a bus handler: one that
+// waited here would wait on itself.
+func (s *SegmentStream) waitBus(ctx context.Context) {
+	s.drainBus(ctx)
+	s.mu.Lock()
+	for s.busSending || len(s.toBus) > 0 {
+		if !s.busSending {
+			s.mu.Unlock()
+			s.drainBus(ctx)
+			s.mu.Lock()
+			continue
+		}
+		s.busIdle.Wait()
+	}
+	s.mu.Unlock()
 }
 
 // Cut reports whether the stream was full, so it is missing events.
@@ -248,6 +343,7 @@ func (s *SegmentStream) Close(ctx context.Context, end ports.StreamEnd) {
 	s.mu.Unlock()
 	s.Push(ctx, closing...)
 	s.Flush(ctx)
+	s.waitBus(ctx)
 	s.mu.Lock()
 	s.ended = true
 	cut := s.cut

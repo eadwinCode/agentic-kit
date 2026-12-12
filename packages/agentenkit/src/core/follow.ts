@@ -1,7 +1,7 @@
 import type { RuntimePorts, ThreadSnapshot } from '../ports/runtime.js';
 import { StreamGoneError } from '../ports/streams.js';
 import { snapshotStream, threadSnapshot } from './snapshot.js';
-import { isIncompleteEnd, type StreamItem } from './stream-events.js';
+import { isIncompleteEnd, isStreamEnd, type StreamItem } from './stream-events.js';
 import type { AgentEvent } from './types.js';
 import { agUiState, toAgUi, type AgUiState, type WireFormat } from './agui.js';
 
@@ -310,10 +310,22 @@ export async function* followThread(
    *  below it is in the snapshot already, so it is not sent again: the
    *  client's cursor never moves back, and nothing shows twice. */
   let snapshotSeq = -1;
+  /** The open streams the SNAPSHOTs sent named. A RUN_STARTED of one of
+   *  them is in a snapshot already, even when it was logged after the
+   *  snapshot read the record: the snapshot reads the record first and the
+   *  stream after. */
+  const snapshotStreams = new Set<string>();
+  /** A SNAPSHOT sent holds the event already. */
+  const covered = (event: AgentEvent) =>
+    (event.seq > 0 && event.seq <= snapshotSeq) ||
+    (event.type === 'RUN_STARTED' && snapshotStreams.has(startedStream(event)));
   const deliver = (frame: FollowFrame) => {
     if (frame) {
-      if (frame.kind === 'snapshot') snapshotSeq = Math.max(snapshotSeq, frame.snapshot.lastEventSeq);
-      else if (frame.kind === 'thread' && frame.event.seq > 0 && frame.event.seq <= snapshotSeq) return;
+      if (frame.kind === 'snapshot') {
+        snapshotSeq = Math.max(snapshotSeq, frame.snapshot.lastEventSeq);
+        const open = frame.snapshot.stream;
+        if (open && !open.end) snapshotStreams.add(open.streamId);
+      } else if (frame.kind === 'thread' && covered(frame.event)) return;
     }
     queue.push(frame);
     const w = wake;
@@ -327,42 +339,77 @@ export async function* followThread(
   let holding = 0;
   const held: FollowFrame[] = [];
   const push = (frame: FollowFrame) => (holding > 0 ? held.push(frame) : deliver(frame));
+  /** Reads that wait for the SNAPSHOT too: a RUN_STARTED seen meanwhile,
+   *  and the open stream the snapshot names. Once it is sent, a start the
+   *  snapshot holds is not read from its start (its items so far are in
+   *  the snapshot), and the snapshot's open stream is read on from its
+   *  offset. */
+  const startsHeld: AgentEvent[] = [];
+  /** The streams whose RUN_ENDED says incomplete. */
+  const cutEnded = new Set<string>();
+  let openAfterSnapshot: { streamId: string; offset: string | null; seq: number } | null = null;
 
   /** Send the SNAPSHOT that follows an incomplete end: the stream is
    *  missing events, and the saved messages have them all. The worker
    *  closes the stream only after the segment's messages and state are
-   *  saved, so the snapshot has them. */
+   *  saved, so the snapshot has them. When the next segment has started
+   *  already, the snapshot names its stream, and the follow reads on from
+   *  there. */
   const pushCutSnapshot = async () => {
     holding++;
     try {
       const snapshot = await threadSnapshot(deps, threadId, { afterMessageId: options.lastMessageId });
-      if (snapshot) (holding > 1 ? held.push.bind(held) : deliver)({ kind: 'snapshot', snapshot });
+      if (snapshot) {
+        (holding > 1 ? held.push.bind(held) : deliver)({ kind: 'snapshot', snapshot });
+        const open = snapshot.stream && !snapshot.stream.end ? snapshot.stream : null;
+        if (open && snapshot.lastEventSeq >= (openAfterSnapshot?.seq ?? -1)) {
+          openAfterSnapshot = { streamId: open.streamId, offset: open.offset, seq: snapshot.lastEventSeq };
+        }
+      }
     } finally {
-      if (--holding === 0) for (const frame of held.splice(0)) deliver(frame);
+      if (--holding === 0) {
+        for (const frame of held.splice(0)) deliver(frame);
+        const open = openAfterSnapshot;
+        openAfterSnapshot = null;
+        // From the snapshot's offset, even if that stream is read already:
+        // a read from its start would send again what the snapshot holds.
+        if (open) readStream(open.streamId, open.offset, false, true);
+        for (const start of startsHeld.splice(0)) {
+          if (!covered(start)) readStream(startedStream(start), null, false);
+        }
+      }
     }
   };
 
   /** Send a stream item, and after an incomplete end, a SNAPSHOT of the
-   *  thread. */
-  const pushItem = async (streamId: string, item: StreamItem) => {
+   *  thread. An item of a read that was stopped meanwhile is not sent:
+   *  another stream is read now. */
+  const pushItem = async (streamId: string, item: StreamItem, stop: AbortSignal) => {
+    if (stop.aborted) return;
     push({ kind: 'stream', streamId, item });
+    if (isStreamEnd(item) && reading?.streamId === streamId) reading.ended = true;
     if (isIncompleteEnd(item)) await pushCutSnapshot();
   };
 
-  /** The stream being read, and the read's own stop. */
-  let reading: { streamId: string; stop: AbortController } | null = null;
+  /** The stream being read, whether its end item was sent, and the read's
+   *  own stop. */
+  type Reading = { streamId: string; stop: AbortController; ended: boolean };
+  let reading: Reading | null = null;
 
-  const readStream = (streamId: string, after: string | null, fromCursor: boolean) => {
-    if (reading?.streamId === streamId) return;
+  /** Read a run stream on from `after`. `replace` restarts a read of the
+   *  same stream. */
+  const readStream = (streamId: string, after: string | null, fromCursor: boolean, replace = false) => {
+    if (reading?.streamId === streamId && !replace) return;
     reading?.stop.abort();
     const stopRead = new AbortController();
     const onStop = () => stopRead.abort();
     inner.signal.addEventListener('abort', onStop, { once: true });
-    reading = { streamId, stop: stopRead };
+    reading = { streamId, stop: stopRead, ended: false };
     void (async () => {
       try {
         for await (const item of deps.streams!.read(streamId, after, stopRead.signal)) {
-          await pushItem(streamId, item);
+          await pushItem(streamId, item, stopRead.signal);
+          if (stopRead.signal.aborted) break; // another stream is read now
         }
       } catch (err) {
         if (!(err instanceof StreamGoneError)) {
@@ -376,7 +423,7 @@ export async function* followThread(
           const snapshot = await threadSnapshot(deps, threadId, { afterMessageId: options.lastMessageId });
           if (snapshot) {
             push({ kind: 'snapshot', snapshot });
-            if (snapshot.stream && !snapshot.stream.end) readStream(snapshot.stream.streamId, snapshot.stream.offset, false);
+            if (snapshot.stream && !snapshot.stream.end) readStream(snapshot.stream.streamId, snapshot.stream.offset, false, true);
           }
         }
       } finally {
@@ -403,14 +450,14 @@ export async function* followThread(
         const snapshot = await threadSnapshot(deps, threadId, { afterMessageId: options.lastMessageId });
         if (snapshot) {
           push({ kind: 'snapshot', snapshot });
-          if (snapshot.stream && !snapshot.stream.end) readStream(snapshot.stream.streamId, snapshot.stream.offset, false);
+          if (snapshot.stream && !snapshot.stream.end) readStream(snapshot.stream.streamId, snapshot.stream.offset, false, true);
         }
       } else {
         // No stream cursor: start from what the messages lack, as a
         // snapshot would.
         const current = await snapshotStream(deps, threadId);
         if (current) {
-          for (const item of current.items) await pushItem(current.streamId, item);
+          for (const item of current.items) await pushItem(current.streamId, item, inner.signal);
           if (!current.end) readStream(current.streamId, current.offset, false);
         }
       }
@@ -420,14 +467,27 @@ export async function* followThread(
     void (async () => {
       try {
         for await (const event of thread) {
+          if (event.type === 'RUN_ENDED' && (event.payload as { incomplete?: boolean } | null)?.incomplete) {
+            cutEnded.add(startedStream(event));
+          }
           // An event the SNAPSHOT holds is not sent, and its RUN_STARTED
           // starts no read: that stream is in the snapshot, or over.
-          if (event.seq > 0 && event.seq <= snapshotSeq) continue;
-          push({ kind: 'thread', event });
-          if (event.type === 'RUN_STARTED' && event.seq > 0 && deps.streams) {
-            const { streamId } = event.payload as { streamId?: string };
-            if (streamId) readStream(streamId, null, false);
+          if (covered(event)) continue;
+          const streamId = event.type === 'RUN_STARTED' && event.seq > 0 && deps.streams ? startedStream(event) : '';
+          // The next segment started before the cut stream's end item was
+          // read. That end item and its SNAPSHOT would be lost with the
+          // read, so the SNAPSHOT goes now: it holds this start, and names
+          // the new stream, which is read on from its offset.
+          const cur = reading as Reading | null; // set by the reads, which TS can not see
+          if (streamId && cur && !cur.ended && cutEnded.has(cur.streamId)) {
+            cur.stop.abort();
+            reading = null;
+            await pushCutSnapshot();
+            continue;
           }
+          push({ kind: 'thread', event });
+          if (streamId && holding > 0) startsHeld.push(event);
+          else if (streamId) readStream(streamId, null, false);
         }
       } catch (err) {
         failure = err;
@@ -453,6 +513,11 @@ export async function* followThread(
     outer?.removeEventListener('abort', stop);
     inner.abort(); // stops the record follow (and its subscription) and the stream read
   }
+}
+
+/** The stream a RUN_STARTED names. */
+function startedStream(event: AgentEvent): string {
+  return (event.payload as { streamId?: string } | null)?.streamId ?? '';
 }
 
 /** The SSE frame for a follow frame. A frame that moves the client's
