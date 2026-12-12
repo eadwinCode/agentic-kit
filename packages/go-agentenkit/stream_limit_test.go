@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -19,6 +20,21 @@ import (
 // append past it is refused, but the end item from Close never is. The TS
 // package runs the same cases under the same names
 // (test/stream-limit.test.ts).
+
+// nextFrame is the next frame, or a failure after a second.
+func nextFrame(t *testing.T, stream *core.FrameStream) core.FollowFrame {
+	t.Helper()
+	select {
+	case f, ok := <-stream.Frames():
+		if !ok {
+			t.Fatal("the follow ended")
+		}
+		return f
+	case <-time.After(time.Second):
+		t.Fatal("no frame within a second")
+	}
+	return core.FollowFrame{}
+}
 
 // fullStreams refuses appends that would take a stream past limit items,
 // the way Flow answers 413 StreamFull. Close is never refused.
@@ -124,12 +140,20 @@ func TestStreamLimit(t *testing.T) {
 		defer cancel()
 		stream, err := h.rt.Events.Follow(ctx, ran.ThreadID, agentenkit.FollowStateOptions{LastMessageID: had})
 		must(t, err)
-		time.Sleep(10 * time.Millisecond)
+		// Follow is listening once it returns, so the run is read live.
 		h.handleNext(t)
 
 		frames := readUntil(t, stream, func(f []core.FollowFrame) bool {
 			return len(f) > 0 && f[len(f)-1].Kind == core.FrameKindSnapshot
 		})
+		var streamed []string
+		for _, f := range frames {
+			if f.Kind == core.FrameKindStream {
+				streamed = append(streamed, f.Item.Event.StreamEventType())
+			}
+		}
+		mustEqual(t, len(streamed) > 0 && streamed[0] == "RUN_STARTED", true, "it read the stream live, from its start")
+		mustEqual(t, strings.Contains(strings.Join(streamed, " "), "TOOL_CALL_START"), true, "it read the tool call live")
 		mustEqual(t, strings.Contains(strings.Join(frameTexts(frames), ""), "the final answer"), false,
 			"the final text never reached the stream")
 		var end *ports.RunFinishedEvent
@@ -184,11 +208,57 @@ func TestStreamLimit(t *testing.T) {
 			Cursor: "0 " + ran.RunID + ":1 " + items[len(items)-1].Offset, // the end item
 		})
 		must(t, err)
-		frames := readUntil(t, stream, func(f []core.FollowFrame) bool {
-			return len(f) > 0 && f[len(f)-1].Kind == core.FrameKindSnapshot
-		})
-		raw, _ := json.Marshal(frames[len(frames)-1].Snapshot.Messages)
+		first := nextFrame(t, stream)
+		if first.Kind != core.FrameKindSnapshot {
+			t.Fatalf("the SNAPSHOT is the first frame; got %s", first.Kind)
+		}
+		raw, _ := json.Marshal(first.Snapshot.Messages)
 		mustEqual(t, strings.Contains(string(raw), "the final answer"), true, "the SNAPSHOT has the final message")
+		// The thread events the snapshot holds are not sent again: the next
+		// frame is the next segment's start, after the snapshot's last seq.
+		core.OpenSegment(h.ctx, h.rt.Ports(nil), ran.ThreadID, "run2")
+		next := nextFrame(t, stream)
+		if next.Kind != core.FrameKindThread {
+			t.Fatalf("want a thread frame, got %s", next.Kind)
+		}
+		mustEqual(t, next.Event.Type, "RUN_STARTED", "the next frame")
+		mustEqual(t, next.Event.Seq > first.Snapshot.LastEventSeq, true, "it is after the snapshot's last seq")
+	})
+
+	t.Run("a reconnect at the cut end reads on from the next segment the SNAPSHOT names", func(t *testing.T) {
+		h, streams := limitRuntime(t, lookupScript(), 4)
+		ran := h.run(t, lookupAgent(h), agentenkit.RunInput{Prompt: "hi"})
+		h.handleNext(t)
+		items := streamItems(t, streams.RunStreams, ran.RunID+":1")
+		// The next segment starts. The client saw its start notice, so its
+		// seq is past it, then dropped before any item of the new stream.
+		seg := core.OpenSegment(h.ctx, h.rt.Ports(nil), ran.ThreadID, "run2")
+		seg.Push(h.ctx, &ports.TextMessageStartEvent{MessageID: "m2", Role: "assistant"})
+		seg.Flush(h.ctx)
+		logged, err := h.rt.Events.Since(h.ctx, ran.ThreadID, -1, nil)
+		must(t, err)
+		seq := logged[len(logged)-1].Seq
+
+		ctx, cancel := context.WithCancel(h.ctx)
+		defer cancel()
+		stream, err := h.rt.Events.Follow(ctx, ran.ThreadID, agentenkit.FollowStateOptions{
+			Cursor: strconv.FormatInt(seq, 10) + " " + ran.RunID + ":1 " + items[len(items)-1].Offset,
+		})
+		must(t, err)
+		first := nextFrame(t, stream)
+		if first.Kind != core.FrameKindSnapshot {
+			t.Fatalf("the SNAPSHOT is the first frame; got %s", first.Kind)
+		}
+		raw, _ := json.Marshal(first.Snapshot.Messages)
+		mustEqual(t, strings.Contains(string(raw), "the final answer"), true, "the SNAPSHOT has the final message")
+		mustEqual(t, first.Snapshot.Stream != nil && first.Snapshot.Stream.StreamID == "run2:1", true, "it names the next segment's stream")
+		// New items of the next segment come live.
+		seg.Push(h.ctx, &ports.TextMessageContentEvent{MessageID: "m2", Delta: "live"})
+		seg.Flush(h.ctx)
+		next := nextFrame(t, stream)
+		c, ok := next.Item.Event.(*ports.TextMessageContentEvent)
+		mustEqual(t, next.Kind == core.FrameKindStream && next.StreamID == "run2:1" && ok && c.Delta == "live", true,
+			"the next segment's new item comes live")
 	})
 
 	t.Run("a stream the sweep closes for a dead worker ends incomplete", func(t *testing.T) {

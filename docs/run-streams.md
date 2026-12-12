@@ -155,7 +155,8 @@ A tab that comes back after the grace window names a stream that no longer
 exists. The follow does not fail. It sends one `snapshot` frame on the same
 connection — the messages after `lastMessageId`, the record state, and the
 open stream if there is one — and carries on from there. The final text of the
-gone stream is in those messages.
+gone stream is in those messages. The snapshot is the first frame, and thread
+events it already holds (at or below its `lastEventSeq`) are not sent again.
 
 ### When the stream is cut
 
@@ -164,7 +165,9 @@ append was refused, so the worker stopped writing to it. The saved thread is
 whole. Right after that end item, the follow sends a `snapshot` frame with
 the messages after `lastMessageId`, so the client shows the final message
 live, with no reload. A client that reconnects with its cursor on that end
-item gets the snapshot too, in case it dropped before it. The React hook needs nothing extra for this. A client
+item gets the snapshot too, in case it dropped before it, the same way as for a
+gone stream: it then reads on from the open stream the snapshot names. The
+React hook needs nothing extra for this. A client
 of its own that reads the stream should do the same: on an incomplete end,
 show the snapshot's messages, not what the stream had.
 

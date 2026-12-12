@@ -306,7 +306,15 @@ export async function* followThread(
   const queue: FollowFrame[] = [];
   let wake: (() => void) | null = null;
   let failure: unknown;
+  /** The lastEventSeq of the latest SNAPSHOT sent. A thread event at or
+   *  below it is in the snapshot already, so it is not sent again: the
+   *  client's cursor never moves back, and nothing shows twice. */
+  let snapshotSeq = -1;
   const deliver = (frame: FollowFrame) => {
+    if (frame) {
+      if (frame.kind === 'snapshot') snapshotSeq = Math.max(snapshotSeq, frame.snapshot.lastEventSeq);
+      else if (frame.kind === 'thread' && frame.event.seq > 0 && frame.event.seq <= snapshotSeq) return;
+    }
     queue.push(frame);
     const w = wake;
     wake = null;
@@ -386,14 +394,10 @@ export async function* followThread(
       const current = cursor?.streamId ? await deps.streams.snapshot(cursor.streamId).catch(() => null) : null;
       const own = current?.meta.threadId === threadId;
       // The client is at a cut stream's end item already: it may have
-      // dropped before the SNAPSHOT that follows it.
+      // dropped before the SNAPSHOT that follows it. It gets that SNAPSHOT
+      // now, the same way as for a stream that is gone.
       const sawCutEnd = isIncompleteEnd(current?.end) && current?.items.at(-1)?.offset === cursor?.offset;
-      if (cursor?.streamId && own && sawCutEnd) {
-        void pushCutSnapshot().catch((err) => {
-          failure = err;
-          deliver(null as never);
-        });
-      } else if (cursor?.streamId && own) {
+      if (cursor?.streamId && own && !sawCutEnd) {
         readStream(cursor.streamId, cursor.offset ?? null, true);
       } else if (cursor?.streamId) {
         const snapshot = await threadSnapshot(deps, threadId, { afterMessageId: options.lastMessageId });
@@ -416,6 +420,9 @@ export async function* followThread(
     void (async () => {
       try {
         for await (const event of thread) {
+          // An event the SNAPSHOT holds is not sent, and its RUN_STARTED
+          // starts no read: that stream is in the snapshot, or over.
+          if (event.seq > 0 && event.seq <= snapshotSeq) continue;
           push({ kind: 'thread', event });
           if (event.type === 'RUN_STARTED' && event.seq > 0 && deps.streams) {
             const { streamId } = event.payload as { streamId?: string };

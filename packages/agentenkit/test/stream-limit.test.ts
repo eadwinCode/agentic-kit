@@ -67,8 +67,9 @@ async function limitRuntime(limit: number) {
   const queue = new MemoryQueue();
   const streams = new FullStreams(limit);
   const model = lookupModel();
+  const bus = new MemoryBus();
   const runtime = await setupAgentCore({
-    storage: new MemoryStorage(), admin: new MemoryAdminStore(), bus: new MemoryBus(), queue, kv: new MemoryKv(),
+    storage: new MemoryStorage(), admin: new MemoryAdminStore(), bus, queue, kv: new MemoryKv(),
     streams,
     resolveModel: () => ({ instance: () => model, contextWindow: 128_000 }),
     config: resolveConfig({ streamFlushMs: 0, runMaxAttempts: 1 }),
@@ -77,7 +78,7 @@ async function limitRuntime(limit: number) {
     name: 'chat', model: 'gpt-4o',
     tools: { lookup: agentTool({ inputSchema: z.object({ q: z.string() }), execute: async () => 'ok' }) },
   });
-  return { runtime, queue, streams, chat };
+  return { runtime, queue, streams, bus, chat };
 }
 
 async function items(streams: MemoryRunStreams, streamId: string): Promise<StreamItem[]> {
@@ -98,6 +99,21 @@ async function readUntil(gen: AsyncGenerator<FollowFrame>, done: (frames: Follow
 }
 
 const endsWithSnapshot = (f: FollowFrame[]) => f.at(-1)?.kind === 'snapshot';
+
+/** The next frame, or a failure after a second. */
+async function nextFrame(gen: AsyncGenerator<FollowFrame>): Promise<FollowFrame> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('no frame within a second')), 1000);
+  });
+  try {
+    const next = await Promise.race([gen.next(), late]);
+    if (next.done) throw new Error('the follow ended');
+    return next.value;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 describe('stream limit', () => {
   it('a refused append stops the stream, and its end says it is incomplete', async () => {
@@ -134,11 +150,15 @@ describe('stream limit', () => {
 
     const gen = r.runtime.events.follow(ran.threadId, { lastMessageId: had });
     const reading = readUntil(gen, endsWithSnapshot);
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    // Run once the follow is listening, so it reads the stream live.
+    while (r.bus.subscribers(ran.threadId) === 0) await new Promise((resolve) => setTimeout(resolve, 1));
     await r.runtime.worker.handleJob(r.queue.items.shift()!);
     const frames = await reading;
 
     const streamed = frames.flatMap((f) => (f.kind === 'stream' ? [f.item] : []));
+    // It read the stream live, from its start.
+    expect(streamed[0]).toMatchObject({ type: 'RUN_STARTED' });
+    expect(streamed.map((i) => i.type)).toContain('TOOL_CALL_START');
     // The final text never reached the stream.
     expect(JSON.stringify(streamed)).not.toContain('the final answer');
     // The incomplete end comes before the SNAPSHOT.
@@ -180,10 +200,44 @@ describe('stream limit, reconnects and the sweep', () => {
     const gen = r.runtime.events.follow(ran.threadId, {
       cursor: { seq: 0, streamId: `${ran.runId}:1`, offset: got.at(-1)!.offset }, // the end item
     });
-    const frames = await readUntil(gen, endsWithSnapshot);
-    const last = frames.at(-1)!;
-    if (last.kind !== 'snapshot') throw new Error('no snapshot');
-    expect(JSON.stringify(last.snapshot.messages)).toContain('the final answer');
+    // The SNAPSHOT is the first frame.
+    const first = await nextFrame(gen);
+    if (first.kind !== 'snapshot') throw new Error('no snapshot');
+    expect(JSON.stringify(first.snapshot.messages)).toContain('the final answer');
+    // The thread events the snapshot holds are not sent again: the next
+    // frame is the next segment's start, after the snapshot's last seq.
+    await openSegment(r.runtime.ports(), ran.threadId, 'run2');
+    const next = await nextFrame(gen);
+    if (next.kind !== 'thread') throw new Error(`want a thread frame, got ${next.kind}`);
+    expect(next.event.type).toBe('RUN_STARTED');
+    expect(next.event.seq).toBeGreaterThan(first.snapshot.lastEventSeq);
+    await gen.return(undefined as never);
+  });
+
+  it('a reconnect at the cut end reads on from the next segment the SNAPSHOT names', async () => {
+    const r = await limitRuntime(4);
+    const ran = await r.chat.run({ prompt: 'hi' });
+    await r.runtime.worker.handleJob(r.queue.items.shift()!);
+    const cutEnd = (await items(r.streams, `${ran.runId}:1`)).at(-1)!;
+    // The next segment starts. The client saw its start notice, so its
+    // seq is past it, then dropped before any item of the new stream.
+    const seg = (await openSegment(r.runtime.ports(), ran.threadId, 'run2'))!;
+    await seg.push([{ type: 'TEXT_MESSAGE_START', messageId: 'm2', role: 'assistant' }]);
+    const seq = (await r.runtime.events.since(ran.threadId, -1)).at(-1)!.seq;
+
+    const gen = r.runtime.events.follow(ran.threadId, {
+      cursor: { seq, streamId: `${ran.runId}:1`, offset: cutEnd.offset },
+    });
+    const first = await nextFrame(gen);
+    if (first.kind !== 'snapshot') throw new Error('no snapshot');
+    expect(JSON.stringify(first.snapshot.messages)).toContain('the final answer');
+    expect(first.snapshot.stream?.streamId).toBe('run2:1');
+    // New items of the next segment come live.
+    await seg.push([{ type: 'TEXT_MESSAGE_CONTENT', messageId: 'm2', delta: 'live' }]);
+    expect(await nextFrame(gen)).toMatchObject({
+      kind: 'stream', streamId: 'run2:1', item: { type: 'TEXT_MESSAGE_CONTENT', delta: 'live' },
+    });
+    await gen.return(undefined as never);
   });
 
   it('a stream the sweep closes for a dead worker ends incomplete', async () => {
