@@ -374,6 +374,46 @@ func TestAfterCut(t *testing.T) {
 		mustStrings(t, itemTypes(streamItems(t, streams.RunStreams, "run1:1")), []string{"RUN_STARTED", "CUSTOM"}, "APP_BEFORE only")
 	})
 
+	t.Run("a bus handler that publishes again after a cut does not hang, and the order holds", func(t *testing.T) {
+		h, _ := limitRuntime(t, lookupScript(), 1)
+		deps := h.rt.Ports(nil)
+		var mu sync.Mutex
+		var seen []string
+		unsubscribe, err := deps.Bus.Subscribe(h.ctx, "t1", func(e ports.AgentEvent) {
+			if !strings.HasPrefix(e.Type, "APP_") {
+				return
+			}
+			mu.Lock()
+			seen = append(seen, e.Type)
+			mu.Unlock()
+			// An app that answers one event with another, from its handler.
+			if e.Type == "APP_X" {
+				_, _ = h.rt.Events.PublishEvent(h.ctx, "t1", "APP_REPLY", map[string]any{}, agentenkit.PublishStateOptions{})
+			}
+		})
+		must(t, err)
+		defer func() { _ = unsubscribe() }()
+		seg := core.OpenSegment(h.ctx, deps, "t1", "run1")                                // RUN_STARTED: the 1 item
+		seg.Push(h.ctx, &ports.TextMessageStartEvent{MessageID: "m1", Role: "assistant"}) // refused: cut
+		mustEqual(t, seg.Cut(), true, "the stream is cut")
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _ = h.rt.Events.PublishEvent(h.ctx, "t1", "APP_X", map[string]any{}, agentenkit.PublishStateOptions{})
+			_, _ = h.rt.Events.PublishEvent(h.ctx, "t1", "APP_Y", map[string]any{}, agentenkit.PublishStateOptions{})
+			seg.Flush(h.ctx)
+		}()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("hung")
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		mustStrings(t, seen, []string{"APP_X", "APP_REPLY", "APP_Y"}, "in order, the reply right after what it answers")
+	})
+
 	t.Run("a run's OnSettle event after a cut reaches the client", func(t *testing.T) {
 		h, streams := limitRuntime(t, lookupScript(), 4)
 		settler := h.rt.CreateStreamTextAgent(agentenkit.StreamTextAgentSpec{

@@ -331,6 +331,28 @@ describe('after a cut', () => {
     expect(got.map((i) => i.type)).toEqual(['RUN_STARTED', 'CUSTOM']); // APP_BEFORE only
   });
 
+  it('a bus handler that publishes again after a cut does not hang, and the order holds', async () => {
+    const r = await limitRuntime(1);
+    const seen: string[] = [];
+    await r.bus.subscribe('t1', (e) => {
+      if (!e.type.startsWith('APP_')) return;
+      seen.push(e.type);
+      // An app that answers one event with another, from its handler.
+      if (e.type === 'APP_X') void r.runtime.events.publishEvent('t1', 'APP_REPLY', {});
+    });
+    const seg = (await openSegment(r.runtime.ports(), 't1', 'run1'))!; // RUN_STARTED: the 1 item
+    await seg.push([{ type: 'TEXT_MESSAGE_START', messageId: 'm1', role: 'assistant' }]); // refused: cut
+    expect(seg.cut).toBe(true);
+    const done = (async () => {
+      await r.runtime.events.publishEvent('t1', 'APP_X', {});
+      await r.runtime.events.publishEvent('t1', 'APP_Y', {});
+      await seg.flush();
+    })();
+    const late = new Promise((_, reject) => setTimeout(() => reject(new Error('hung')), 1000));
+    await Promise.race([done, late]);
+    expect(seen).toEqual(['APP_X', 'APP_REPLY', 'APP_Y']);
+  });
+
   it("a run's onSettle event after a cut reaches the client", async () => {
     const r = await limitRuntime(4);
     const settler = r.runtime.createStreamTextAgent({

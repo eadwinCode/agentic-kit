@@ -310,10 +310,22 @@ export async function* followThread(
    *  below it is in the snapshot already, so it is not sent again: the
    *  client's cursor never moves back, and nothing shows twice. */
   let snapshotSeq = -1;
+  /** The open streams the SNAPSHOTs sent named. A RUN_STARTED of one of
+   *  them is in a snapshot already, even when it was logged after the
+   *  snapshot read the record: the snapshot reads the record first and the
+   *  stream after. */
+  const snapshotStreams = new Set<string>();
+  /** A SNAPSHOT sent holds the event already. */
+  const covered = (event: AgentEvent) =>
+    (event.seq > 0 && event.seq <= snapshotSeq) ||
+    (event.type === 'RUN_STARTED' && snapshotStreams.has(startedStream(event)));
   const deliver = (frame: FollowFrame) => {
     if (frame) {
-      if (frame.kind === 'snapshot') snapshotSeq = Math.max(snapshotSeq, frame.snapshot.lastEventSeq);
-      else if (frame.kind === 'thread' && frame.event.seq > 0 && frame.event.seq <= snapshotSeq) return;
+      if (frame.kind === 'snapshot') {
+        snapshotSeq = Math.max(snapshotSeq, frame.snapshot.lastEventSeq);
+        const open = frame.snapshot.stream;
+        if (open && !open.end) snapshotStreams.add(open.streamId);
+      } else if (frame.kind === 'thread' && covered(frame.event)) return;
     }
     queue.push(frame);
     const w = wake;
@@ -332,7 +344,7 @@ export async function* followThread(
    *  snapshot holds is not read from its start (its items so far are in
    *  the snapshot), and the snapshot's open stream is read on from its
    *  offset. */
-  const startsHeld: Array<{ seq: number; streamId: string }> = [];
+  const startsHeld: AgentEvent[] = [];
   let openAfterSnapshot: { streamId: string; offset: string | null; seq: number } | null = null;
 
   /** Send the SNAPSHOT that follows an incomplete end: the stream is
@@ -359,7 +371,7 @@ export async function* followThread(
         openAfterSnapshot = null;
         if (open) readStream(open.streamId, open.offset, false);
         for (const start of startsHeld.splice(0)) {
-          if (start.seq > snapshotSeq) readStream(start.streamId, null, false);
+          if (!covered(start)) readStream(startedStream(start), null, false);
         }
       }
     }
@@ -446,11 +458,11 @@ export async function* followThread(
         for await (const event of thread) {
           // An event the SNAPSHOT holds is not sent, and its RUN_STARTED
           // starts no read: that stream is in the snapshot, or over.
-          if (event.seq > 0 && event.seq <= snapshotSeq) continue;
+          if (covered(event)) continue;
           push({ kind: 'thread', event });
           if (event.type === 'RUN_STARTED' && event.seq > 0 && deps.streams) {
-            const { streamId } = event.payload as { streamId?: string };
-            if (streamId && holding > 0) startsHeld.push({ seq: event.seq, streamId });
+            const streamId = startedStream(event);
+            if (streamId && holding > 0) startsHeld.push(event);
             else if (streamId) readStream(streamId, null, false);
           }
         }
@@ -478,6 +490,11 @@ export async function* followThread(
     outer?.removeEventListener('abort', stop);
     inner.abort(); // stops the record follow (and its subscription) and the stream read
   }
+}
+
+/** The stream a RUN_STARTED names. */
+function startedStream(event: AgentEvent): string {
+  return (event.payload as { streamId?: string } | null)?.streamId ?? '';
 }
 
 /** The SSE frame for a follow frame. A frame that moves the client's

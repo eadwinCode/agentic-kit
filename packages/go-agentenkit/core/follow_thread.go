@@ -156,11 +156,24 @@ func FollowThread(ctx context.Context, deps ports.RuntimePorts, threadID string,
 	// again: the client's cursor never moves back, and nothing shows twice.
 	// sendMu guards it.
 	var snapshotSeq int64 = -1
+	// snapshotStreams are the open streams the SNAPSHOTs sent named. A
+	// RUN_STARTED of one of them is in a snapshot already, even when it
+	// was logged after the snapshot read the record: the snapshot reads the
+	// record first and the stream after. sendMu guards it.
+	snapshotStreams := map[string]bool{}
+	// coveredLocked says a SNAPSHOT sent holds the event already.
+	coveredLocked := func(e *ports.AgentEvent) bool {
+		return (e.Seq > 0 && e.Seq <= snapshotSeq) ||
+			(e.Type == "RUN_STARTED" && snapshotStreams[startedStream(e)])
+	}
 	sendLocked := func(f FollowFrame) bool {
 		switch {
-		case f.Kind == FrameKindSnapshot && f.Snapshot.LastEventSeq > snapshotSeq:
-			snapshotSeq = f.Snapshot.LastEventSeq
-		case f.Kind == FrameKindThread && f.Event.Seq > 0 && f.Event.Seq <= snapshotSeq:
+		case f.Kind == FrameKindSnapshot:
+			snapshotSeq = max(snapshotSeq, f.Snapshot.LastEventSeq)
+			if s := f.Snapshot.Stream; s != nil && s.End == nil {
+				snapshotStreams[s.StreamID] = true
+			}
+		case f.Kind == FrameKindThread && coveredLocked(f.Event):
 			return true
 		}
 		select {
@@ -339,7 +352,7 @@ func FollowThread(ctx context.Context, deps ports.RuntimePorts, threadID string,
 			// An event the SNAPSHOT holds is not sent, and its RUN_STARTED
 			// starts no read: that stream is in the snapshot, or over.
 			sendMu.Lock()
-			covered := e.Seq > 0 && e.Seq <= snapshotSeq
+			covered := coveredLocked(&e)
 			ok := covered || sendLocked(FollowFrame{Kind: FrameKindThread, Event: &e})
 			sendMu.Unlock()
 			if !ok {
@@ -349,11 +362,8 @@ func FollowThread(ctx context.Context, deps ports.RuntimePorts, threadID string,
 				continue
 			}
 			if e.Type == "RUN_STARTED" && e.Seq > 0 && deps.Streams != nil {
-				var p struct {
-					StreamID string `json:"streamId"`
-				}
-				if json.Unmarshal(e.Payload, &p) == nil && p.StreamID != "" {
-					readStream(p.StreamID, "", false)
+				if id := startedStream(&e); id != "" {
+					readStream(id, "", false)
 				}
 			}
 		}
@@ -472,4 +482,13 @@ func (s *FollowSSE) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = s.WriteTo(w)
+}
+
+// startedStream is the stream a RUN_STARTED names.
+func startedStream(e *ports.AgentEvent) string {
+	var p struct {
+		StreamID string `json:"streamId"`
+	}
+	_ = json.Unmarshal(e.Payload, &p)
+	return p.StreamID
 }

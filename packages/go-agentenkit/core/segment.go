@@ -155,6 +155,10 @@ type SegmentStream struct {
 	// app's own events go on the bus instead), and the end item says the
 	// stream is incomplete.
 	cut bool
+	// toBus holds an app's events a cut stream could not take, in order,
+	// and busSending says one caller is sending them (see drainBus).
+	toBus      []ports.AgentEvent
+	busSending bool
 }
 
 // Closed reports whether Close ran.
@@ -184,9 +188,15 @@ func (s *SegmentStream) Push(ctx context.Context, events ...ports.StreamEvent) {
 		s.mu.Unlock()
 		return
 	}
+	if s.cut {
+		// A cut stream takes no more; an app's own events go on the bus.
+		s.queueCustomLocked(events)
+		s.mu.Unlock()
+		s.drainBus(ctx)
+		return
+	}
 	s.buf = append(s.buf, events...)
-	// A cut stream sends at once: its app events go on the bus (see Flush).
-	now := s.cut || s.deps.Config.StreamFlush <= 0 || len(s.buf) >= s.deps.Config.StreamFlushEvents
+	now := s.deps.Config.StreamFlush <= 0 || len(s.buf) >= s.deps.Config.StreamFlushEvents
 	for _, e := range events {
 		now = now || immediate(e)
 	}
@@ -201,6 +211,16 @@ func (s *SegmentStream) Push(ctx context.Context, events ...ports.StreamEvent) {
 
 // Flush appends what waits.
 func (s *SegmentStream) Flush(ctx context.Context) {
+	if s.flush(ctx) {
+		s.drainBus(ctx)
+	}
+}
+
+// flush appends what waits, and reports whether app events wait to go on
+// the bus. Those are sent after appendMu is let go: a bus can run its
+// handlers in the publish call, and a handler that publishes an event of
+// its own comes back here.
+func (s *SegmentStream) flush(ctx context.Context) (toBus bool) {
 	s.appendMu.Lock()
 	defer s.appendMu.Unlock()
 	s.mu.Lock()
@@ -210,14 +230,14 @@ func (s *SegmentStream) Flush(ctx context.Context) {
 	}
 	batch := s.buf
 	s.buf = nil
-	cut := s.cut
+	if s.cut {
+		s.queueCustomLocked(batch)
+		s.mu.Unlock()
+		return true
+	}
 	s.mu.Unlock()
 	if len(batch) == 0 {
-		return
-	}
-	if cut {
-		s.customToBus(ctx, batch)
-		return
+		return false
 	}
 	_, err := s.streams.Append(context.WithoutCancel(ctx), s.StreamID, batch)
 	switch {
@@ -227,33 +247,56 @@ func (s *SegmentStream) Flush(ctx context.Context) {
 			"stream", s.StreamID, "err", err)
 		s.mu.Lock()
 		s.cut = true
+		// In order: this batch, then what was pushed while it was out.
+		s.queueCustomLocked(batch)
+		s.queueCustomLocked(s.buf)
+		s.buf = nil
 		s.mu.Unlock()
-		s.customToBus(ctx, batch)
+		return true
 	default:
 		Logger(s.deps).Error("run stream events not appended", "stream", s.StreamID, "err", err)
 	}
+	return false
 }
 
-// customToBus sends an app's own events that a cut stream can not take on
-// the bus instead, as notices, the way they go when no segment is open. The
-// SNAPSHOT after a cut end brings back the messages, but not these: they
-// are live only, and an app may count on them (a run settled, a progress
-// note). The platform's own stream events are dropped: the snapshot has
-// what they showed.
-func (s *SegmentStream) customToBus(ctx context.Context, events []ports.StreamEvent) {
+// queueCustomLocked queues an app's own events that a cut stream can not
+// take, to go on the bus instead, as notices, the way they go when no
+// segment is open. The SNAPSHOT after a cut end brings back the messages,
+// but not these: they are live only, and an app may count on them (a run
+// settled, a progress note). The platform's own stream events are dropped:
+// the snapshot has what they showed. s.mu is held.
+func (s *SegmentStream) queueCustomLocked(events []ports.StreamEvent) {
 	for _, e := range events {
-		c, ok := e.(*ports.CustomEvent)
-		if !ok {
-			continue
-		}
-		event := ports.AgentEvent{
-			ThreadID: s.ThreadID, Seq: 0, Type: c.Name,
-			Payload: MarshalPayload(c.Value), CreatedAt: time.Now(),
-		}
-		if err := s.deps.Bus.Publish(context.WithoutCancel(ctx), s.ThreadID, event); err != nil {
-			Logger(s.deps).Error("app event not sent", "stream", s.StreamID, "type", c.Name, "err", err)
+		if c, ok := e.(*ports.CustomEvent); ok {
+			s.toBus = append(s.toBus, ports.AgentEvent{
+				ThreadID: s.ThreadID, Seq: 0, Type: c.Name,
+				Payload: MarshalPayload(c.Value), CreatedAt: time.Now(),
+			})
 		}
 	}
+}
+
+// drainBus sends the queued app events on the bus, in order. One caller
+// sends at a time; another, or a bus handler that publishes again, only
+// queues, and the one sending picks it up.
+func (s *SegmentStream) drainBus(ctx context.Context) {
+	s.mu.Lock()
+	if s.busSending {
+		s.mu.Unlock()
+		return
+	}
+	s.busSending = true
+	for len(s.toBus) > 0 {
+		event := s.toBus[0]
+		s.toBus = s.toBus[1:]
+		s.mu.Unlock()
+		if err := s.deps.Bus.Publish(context.WithoutCancel(ctx), s.ThreadID, event); err != nil {
+			Logger(s.deps).Error("app event not sent", "stream", s.StreamID, "type", event.Type, "err", err)
+		}
+		s.mu.Lock()
+	}
+	s.busSending = false
+	s.mu.Unlock()
 }
 
 // Cut reports whether the stream was full, so it is missing events.
