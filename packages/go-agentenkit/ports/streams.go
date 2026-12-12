@@ -29,8 +29,9 @@ type RunStreams interface {
 	// it even if it is never closed.
 	Open(ctx context.Context, streamID string, meta StreamMeta, ttl time.Duration) error
 	// Append appends in order and returns one offset per event. It fails
-	// with ErrStreamClosed once closed and ErrStreamGone when the stream
-	// does not exist.
+	// with ErrStreamClosed once closed, ErrStreamGone when the stream does
+	// not exist, and ErrStreamFull past the store's limit on one stream, if
+	// it has one.
 	Append(ctx context.Context, streamID string, events []StreamEvent) ([]string, error)
 	// Read yields the items after `after` ("" is from the start), then live
 	// ones as they come. It ends after the end item, or when ctx is done
@@ -55,6 +56,12 @@ var ErrStreamGone = errors.New("run stream is gone")
 
 // ErrStreamClosed reports an append to a stream that is already closed.
 var ErrStreamClosed = errors.New("run stream is closed")
+
+// ErrStreamFull reports an append past the store's limit on one stream
+// (Flow: 20,000 items or 32 MB). No later append to that stream can work,
+// so the writer stops appending and marks the stream's end incomplete. A
+// store with a limit wraps its own error in it, so errors.Is finds it.
+var ErrStreamFull = errors.New("run stream is full")
 
 // StreamMeta is who a stream belongs to.
 type StreamMeta struct {
@@ -110,6 +117,18 @@ type StreamEnd interface {
 func IsStreamEnd(e StreamEvent) bool {
 	_, ok := e.(StreamEnd)
 	return ok
+}
+
+// IsIncompleteEnd reports whether e ends a stream that is missing events
+// (see RunFinishedEvent.Incomplete).
+func IsIncompleteEnd(e StreamEvent) bool {
+	switch end := e.(type) {
+	case *RunFinishedEvent:
+		return end.Incomplete
+	case *RunErrorEvent:
+		return end.Incomplete
+	}
+	return false
 }
 
 // StreamItem is an event as a stream holds it: with the offset the store
@@ -316,6 +335,10 @@ type RunFinishedEvent struct {
 	FinishReason string       `json:"finishReason,omitempty"`
 	// Text is the final text of a one-shot agent.
 	Text string `json:"text,omitempty"`
+	// Incomplete says the stream is missing events: it was full
+	// (ErrStreamFull), so the worker stopped writing to it, or the worker
+	// died. The saved thread is whole; a reader takes a snapshot of it.
+	Incomplete bool `json:"incomplete,omitempty"`
 }
 
 // RunErrorEvent says the run's segment ended badly. Always the last item of
@@ -325,6 +348,8 @@ type RunErrorEvent struct {
 	// its stream.
 	Status string `json:"status"`
 	Error  string `json:"error"`
+	// Incomplete: as on RunFinishedEvent.
+	Incomplete bool `json:"incomplete,omitempty"`
 }
 
 func (*RunStartedEvent) StreamEventType() string         { return EventRunStarted }

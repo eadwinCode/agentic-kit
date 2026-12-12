@@ -17,6 +17,7 @@ import (
 	flow "github.com/eadwinCode/flow-sdk"
 
 	agentenkit "github.com/eadwinCode/agentic-kit/packages/go-agentenkit"
+	"github.com/eadwinCode/agentic-kit/packages/go-agentenkit/adapters/memory"
 	"github.com/eadwinCode/agentic-kit/packages/go-agentenkit/ports"
 )
 
@@ -55,7 +56,17 @@ func (e *engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	answer := e.answers[0]
 	e.answers = e.answers[1:]
 	w.Header().Set("Content-Type", "application/json")
+	if a, ok := answer.(failAnswer); ok {
+		w.WriteHeader(a.status)
+		answer = a.body
+	}
 	_ = json.NewEncoder(w).Encode(answer)
+}
+
+// failAnswer is an error answer: an HTTP status and its body.
+type failAnswer struct {
+	status int
+	body   any
 }
 
 func newClient(t *testing.T, answers ...any) (*flow.Client, *engine) {
@@ -370,5 +381,23 @@ func TestFailureHandsTheJobToHandleDeadJob(t *testing.T) {
 	})
 	if len(w.dead) != 1 || w.dead[0].RunID != "r1" || w.tries[0] != 5 || !strings.Contains(w.causes[0].Error(), "store down") {
 		t.Fatalf("dead = %+v, tries = %v, causes = %v", w.dead, w.tries, w.causes)
+	}
+}
+
+func TestStreamsAppendFull(t *testing.T) {
+	c, _ := newClient(t,
+		failAnswer{413, map[string]any{"error": "stream is full", "status": 413, "code": "StreamFull"}},
+		failAnswer{400, map[string]any{"error": "bad item", "status": 400}},
+	)
+	s, err := NewStreams(c, StreamsOptions{Kv: memory.NewKv()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := []ports.StreamEvent{&ports.TextMessageContentEvent{MessageID: "m", Delta: "hi"}}
+	if _, err := s.Append(context.Background(), "r1:1", events); !errors.Is(err, ports.ErrStreamFull) {
+		t.Fatalf("Flow's 413 StreamFull is ports.ErrStreamFull; got %v", err)
+	}
+	if _, err := s.Append(context.Background(), "r1:1", events); err == nil || errors.Is(err, ports.ErrStreamFull) {
+		t.Fatalf("another error is not ports.ErrStreamFull; got %v", err)
 	}
 }

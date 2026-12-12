@@ -85,13 +85,15 @@ func drainStream(stream *goai.TextStream, onChunk func(provider.StreamChunk)) er
 const chunkWindow = 50 * time.Millisecond
 
 // chunkBatcher merges token deltas before they go out as events (§2.2).
-// Every published event costs a seq, a stored row and a bus send; one per
-// token is thousands a reply. Consecutive text (or reasoning) deltas are
-// joined into one delta of the same shape, so a client reads them exactly as
-// before. A held delta goes out after chunkWindow, or at once when any other
-// kind of chunk comes, or on flush: the loop flushes before a step is
-// committed, so its text is never published after the step that produced
-// it. Sends are made one at a time, in order.
+// Every published event costs a seq, a stored row and a bus send, and is
+// one item of the run stream, which has a limit on items; one per token is
+// thousands a reply. Consecutive text (or reasoning) deltas are joined into
+// one delta of the same shape, and so are consecutive tool-call deltas of
+// the same call, so a client reads them exactly as before. A held delta goes
+// out after chunkWindow, or at once when any other kind of chunk comes, or
+// on flush: the loop flushes before a step is committed, so its text is
+// never published after the step that produced it. Sends are made one at a
+// time, in order. The TS runtime does the same (core/stream.ts).
 type chunkBatcher struct {
 	send  func(map[string]any)
 	mu    sync.Mutex
@@ -103,10 +105,27 @@ func newChunkBatcher(send func(map[string]any)) *chunkBatcher {
 	return &chunkBatcher{send: send}
 }
 
-func isDelta(p map[string]any) bool {
+// deltaField is the field that holds a delta's text, or "" for a chunk
+// that is not a delta.
+func deltaField(p map[string]any) string {
 	t, _ := p["type"].(string)
-	_, text := p["textDelta"].(string)
-	return text && (t == "text-delta" || t == "reasoning")
+	switch t {
+	case "text-delta", "reasoning":
+		if _, ok := p["textDelta"].(string); ok {
+			return "textDelta"
+		}
+	case "tool-call-delta":
+		if _, ok := p["argsTextDelta"].(string); ok {
+			return "argsTextDelta"
+		}
+	}
+	return ""
+}
+
+// joins reports whether delta p goes on the end of the held one: the same
+// kind, and for a tool call the same call.
+func joins(held, p map[string]any) bool {
+	return held != nil && held["type"] == p["type"] && held["toolCallId"] == p["toolCallId"]
 }
 
 // push takes one chunk payload. A delta is held; anything else is sent,
@@ -114,12 +133,13 @@ func isDelta(p map[string]any) bool {
 func (b *chunkBatcher) push(p map[string]any) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if isDelta(p) && b.held != nil && b.held["type"] == p["type"] {
-		b.held["textDelta"] = b.held["textDelta"].(string) + p["textDelta"].(string)
+	field := deltaField(p)
+	if field != "" && joins(b.held, p) {
+		b.held[field] = b.held[field].(string) + p[field].(string)
 		return
 	}
 	b.flushLocked()
-	if isDelta(p) {
+	if field != "" {
 		held := make(map[string]any, len(p))
 		for k, v := range p {
 			held[k] = v

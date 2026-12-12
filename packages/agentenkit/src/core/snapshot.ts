@@ -2,7 +2,7 @@ import { threadApprovalMode } from './approval.js';
 import type { RuntimePorts, ThreadSnapshot } from '../ports/runtime.js';
 import { currentRunId } from './keys.js';
 import { ACTIVE_STATES } from './publish.js';
-import type { StreamEnd, StreamItem } from './stream-events.js';
+import { isIncompleteEnd, type StreamEnd, type StreamItem } from './stream-events.js';
 import type { AgentEvent } from './types.js';
 
 /** The run stream a snapshot carries: the segment in flight, or one that
@@ -73,7 +73,9 @@ export async function snapshotStream(deps: RuntimePorts, threadId: string): Prom
   return {
     streamId,
     runId,
-    items: cutCommitted(snap.items),
+    // A cut stream is missing events, so what it holds has a gap; the
+    // messages hold the whole segment. Only its end is kept.
+    items: isIncompleteEnd(snap.end) ? snap.items.slice(-1) : cutCommitted(snap.items),
     end: snap.end,
     offset: snap.items.at(-1)?.offset ?? null,
   };

@@ -132,8 +132,10 @@ func (s *FrameStream) Err() error {
 // never skip a seq; see FollowEvents), and its run streams. The stream the
 // cursor names is read on from its offset; a RUN_STARTED moves the read to
 // the new segment's stream; a stream that is gone becomes one SNAPSHOT
-// frame, after which the follow carries on from the snapshot's stream.
-// Cancel ctx, or the follow outlives the client.
+// frame, after which the follow carries on from the snapshot's stream. A
+// stream whose end says it is incomplete (it was full, so events are
+// missing) is followed by a SNAPSHOT too, so the client gets the
+// segment's saved messages. Cancel ctx, or the follow outlives the client.
 func FollowThread(ctx context.Context, deps ports.RuntimePorts, threadID string, opts FollowThreadOptions) (*FrameStream, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	out := &FrameStream{ch: make(chan FollowFrame, 64)}
@@ -146,13 +148,56 @@ func FollowThread(ctx context.Context, deps ports.RuntimePorts, threadID string,
 		out.mu.Unlock()
 		cancel()
 	}
-	send := func(f FollowFrame) bool {
+	// sendMu keeps the frames in order around a cut stream's SNAPSHOT (see
+	// sendItem): no other frame goes between the end item and its snapshot.
+	var sendMu sync.Mutex
+	// snapshotSeq is the LastEventSeq of the latest SNAPSHOT sent. A thread
+	// event at or below it is in the snapshot already, so it is not sent
+	// again: the client's cursor never moves back, and nothing shows twice.
+	// sendMu guards it.
+	var snapshotSeq int64 = -1
+	sendLocked := func(f FollowFrame) bool {
+		switch {
+		case f.Kind == FrameKindSnapshot && f.Snapshot.LastEventSeq > snapshotSeq:
+			snapshotSeq = f.Snapshot.LastEventSeq
+		case f.Kind == FrameKindThread && f.Event.Seq > 0 && f.Event.Seq <= snapshotSeq:
+			return true
+		}
 		select {
 		case out.ch <- f:
 			return true
 		case <-ctx.Done():
 			return false
 		}
+	}
+	send := func(f FollowFrame) bool {
+		sendMu.Lock()
+		defer sendMu.Unlock()
+		return sendLocked(f)
+	}
+	// cutSnapshotLocked sends the SNAPSHOT that follows an incomplete end:
+	// the stream is missing events, and the saved messages have them all.
+	// The worker closes the stream only after the segment's messages and
+	// state are saved, so the snapshot has them. sendMu is held, so a frame
+	// of the next segment can not land between the snapshot being taken and
+	// sent, where the snapshot would wipe it from the client's view.
+	cutSnapshotLocked := func() bool {
+		snap, err := ThreadSnapshotOf(ctx, deps, threadID, opts.LastMessageID)
+		if err != nil {
+			fail(err)
+			return false
+		}
+		return snap == nil || sendLocked(FollowFrame{Kind: FrameKindSnapshot, Snapshot: snap})
+	}
+	// sendItem sends a stream item, and after an incomplete end, a SNAPSHOT
+	// of the thread.
+	sendItem := func(streamID string, item *ports.StreamItem) bool {
+		sendMu.Lock()
+		defer sendMu.Unlock()
+		if !sendLocked(FollowFrame{Kind: FrameKindStream, StreamID: streamID, Item: item}) {
+			return false
+		}
+		return !ports.IsIncompleteEnd(item.Event) || cutSnapshotLocked()
 	}
 
 	// The stream being read, and the read's own stop.
@@ -196,7 +241,7 @@ func FollowThread(ctx context.Context, deps ports.RuntimePorts, threadID string,
 					}
 					return
 				}
-				if !send(FollowFrame{Kind: FrameKindStream, StreamID: streamID, Item: &item}) {
+				if !sendItem(streamID, &item) {
 					return
 				}
 			}
@@ -211,13 +256,18 @@ func FollowThread(ctx context.Context, deps ports.RuntimePorts, threadID string,
 		// A cursor comes from the client: its stream is read only when it is
 		// this thread's. Any other is treated as gone, so the client gets a
 		// SNAPSHOT of its own thread and never another thread's events.
-		own := false
+		own, sawCutEnd := false, false
 		if opts.Cursor != nil && opts.Cursor.StreamID != "" {
 			if snap, err := deps.Streams.Snapshot(ctx, opts.Cursor.StreamID, ""); err == nil && snap != nil {
 				own = snap.Meta.ThreadID == threadID
+				// The client is at a cut stream's end item already: it may
+				// have dropped before the SNAPSHOT that follows it. It gets
+				// that SNAPSHOT now, the same way as for a stream that is gone.
+				n := len(snap.Items)
+				sawCutEnd = ports.IsIncompleteEnd(snap.End) && n > 0 && snap.Items[n-1].Offset == opts.Cursor.Offset
 			}
 		}
-		if own {
+		if own && !sawCutEnd {
 			readStream(opts.Cursor.StreamID, opts.Cursor.Offset, true)
 		} else if opts.Cursor != nil && opts.Cursor.StreamID != "" {
 			snap, err := ThreadSnapshotOf(ctx, deps, threadID, opts.LastMessageID)
@@ -226,10 +276,15 @@ func FollowThread(ctx context.Context, deps ports.RuntimePorts, threadID string,
 				return nil, err
 			}
 			if snap != nil {
+				// sendMu is taken here, before the thread follow starts, so
+				// the SNAPSHOT is the first frame out: a thread or stream
+				// frame sent before it would be wiped by it.
+				sendMu.Lock()
 				senders.Add(1)
 				go func() {
 					defer senders.Done()
-					if send(FollowFrame{Kind: FrameKindSnapshot, Snapshot: snap}) && snap.Stream != nil && snap.Stream.End == nil {
+					defer sendMu.Unlock()
+					if sendLocked(FollowFrame{Kind: FrameKindSnapshot, Snapshot: snap}) && snap.Stream != nil && snap.Stream.End == nil {
 						readStream(snap.Stream.StreamID, snap.Stream.Offset, false)
 					}
 				}()
@@ -247,7 +302,7 @@ func FollowThread(ctx context.Context, deps ports.RuntimePorts, threadID string,
 				go func() {
 					defer senders.Done()
 					for i := range current.Items {
-						if !send(FollowFrame{Kind: FrameKindStream, StreamID: current.StreamID, Item: &current.Items[i]}) {
+						if !sendItem(current.StreamID, &current.Items[i]) {
 							return
 						}
 					}
@@ -268,8 +323,17 @@ func FollowThread(ctx context.Context, deps ports.RuntimePorts, threadID string,
 	go func() {
 		defer senders.Done()
 		for e := range thread.Events() {
-			if !send(FollowFrame{Kind: FrameKindThread, Event: &e}) {
+			// An event the SNAPSHOT holds is not sent, and its RUN_STARTED
+			// starts no read: that stream is in the snapshot, or over.
+			sendMu.Lock()
+			covered := e.Seq > 0 && e.Seq <= snapshotSeq
+			ok := covered || sendLocked(FollowFrame{Kind: FrameKindThread, Event: &e})
+			sendMu.Unlock()
+			if !ok {
 				return
+			}
+			if covered {
+				continue
 			}
 			if e.Type == "RUN_STARTED" && e.Seq > 0 && deps.Streams != nil {
 				var p struct {

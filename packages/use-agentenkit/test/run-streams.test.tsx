@@ -183,6 +183,36 @@ describe('run streams in the hook', () => {
     });
   });
 
+  it("a cut stream's end and the SNAPSHOT after it show the final message", async () => {
+    // The store refused the rest of the stream (its item limit): the live
+    // text stops at "Hel", and the end says the stream is incomplete. The
+    // server follows it with a SNAPSHOT of the saved thread.
+    const end = { type: 'RUN_FINISHED', status: 'finished', incomplete: true, offset: '4' };
+    const { view, emit } = await mount({ snapshot: running });
+    await act(async () => {
+      emit({ kind: 'stream', streamId: 'r1:1', item: end });
+      emit({
+        kind: 'snapshot',
+        snapshot: {
+          thread: { id: 't1', state: 'COMPLETED' },
+          messages: [{ id: 'm2', role: 'assistant', content: [{ type: 'text', text: 'Hello, the whole answer' }], agentId: null }],
+          runs: [{ id: 'r1', agent: 'chat', depth: 0, state: 'COMPLETED', startedAt: '2026-09-05T10:00:00Z', endedAt: '2026-09-05T10:20:00Z' }],
+          lastEventSeq: 6,
+          activeEvents: [],
+          stream: { streamId: 'r1:1', runId: 'r1', items: [end], end, offset: '4' },
+        },
+      });
+    });
+    await waitFor(() => {
+      const entries = view.result.current.entries;
+      expect(entries.map((e) => e.role)).toEqual(['user', 'assistant']);
+      expect(entries.at(-1)!.text).toBe('Hello, the whole answer');
+      expect(entries.some((e) => e.id.startsWith('live:'))).toBe(false);
+      expect(view.result.current.agentState).toBe('COMPLETED');
+      expect(view.result.current.activity.phase).not.toBe('responding');
+    });
+  });
+
   it('CUSTOM events reach onCustom once, in order', async () => {
     const seen: Array<[string, unknown]> = [];
     const { emit } = await mount({ snapshot: running, onCustom: (name, value) => seen.push([name, value]) });

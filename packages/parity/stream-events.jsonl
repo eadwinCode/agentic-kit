@@ -20,3 +20,5 @@
 {"type":"RUN_FINISHED","status":"finished","usage":{"inputTokens":10,"cachedInputTokens":2,"outputTokens":5,"totalTokens":17},"costs":[{"currency":"USD","micros":1200}],"finishReason":"stop"}
 {"type":"RUN_FINISHED","status":"parked"}
 {"type":"RUN_ERROR","status":"lost","error":"worker lost"}
+{"type":"RUN_FINISHED","status":"finished","finishReason":"stop","incomplete":true}
+{"type":"RUN_ERROR","status":"error","error":"boom","incomplete":true}

@@ -1,5 +1,5 @@
 import type { RuntimePorts } from '../ports/runtime.js';
-import type { RunStreams } from '../ports/streams.js';
+import { StreamFullError, type RunStreams } from '../ports/streams.js';
 import { THREAD_KEY_TTL_SECONDS } from './keys.js';
 import { publish } from './publish.js';
 import { streamIdOf, type StreamEnd, type StreamEvent } from './stream-events.js';
@@ -12,7 +12,11 @@ import { streamIdOf, type StreamEnd, type StreamEvent } from './stream-events.js
  *  Events are appended together: they wait up to `streamFlushMs`, or until
  *  `streamFlushEvents` are waiting. A step end, a tool result, a park and a
  *  close go out at once. A failed append is logged, never thrown: the stream
- *  is delivery, and the run's messages are saved either way. */
+ *  is delivery, and the run's messages are saved either way. Most failures
+ *  drop that batch only. A full stream (StreamFullError) can take no more,
+ *  so the segment writes nothing more but its end, and the end says the
+ *  stream is incomplete, so a reader knows to read the saved thread instead
+ *  (see followThread). The Go runtime does the same (core/segment.go). */
 
 /** The segment counter: each pickup of a run takes the next number, so a
  *  retry or a resume gets a stream of its own. */
@@ -88,10 +92,13 @@ export async function closeLostSegment(
   const streamId = streamIdOf(runId, segment);
   const snap = await deps.streams.snapshot(streamId).catch(() => null);
   if (!snap || snap.end) return; // gone, or its worker closed it after all
+  // Incomplete: the worker died, so events it had not appended yet are
+  // lost, and it may have cut the stream before (it kept that in memory). A
+  // reader takes the saved thread instead.
   await deps.streams
-    .close(streamId, { type: 'RUN_ERROR', status: 'lost', error }, deps.config.streamGraceMs)
+    .close(streamId, { type: 'RUN_ERROR', status: 'lost', error, incomplete: true }, deps.config.streamGraceMs)
     .catch(() => undefined);
-  await publish(deps, threadId, 'RUN_ENDED', { runId, streamId, segment, status: 'lost', error }, runId);
+  await publish(deps, threadId, 'RUN_ENDED', { runId, streamId, segment, status: 'lost', error, incomplete: true }, runId);
 }
 
 export class SegmentStream {
@@ -99,6 +106,9 @@ export class SegmentStream {
   private timer?: ReturnType<typeof setTimeout>;
   private chain: Promise<void> = Promise.resolve();
   private ended = false;
+  /** Set once the stream was full: nothing more is appended, and the end
+   *  item says the stream is incomplete. */
+  private isCut = false;
   private readonly agents = new Map<string, Blocks>();
   private ids = 0;
   /** A one-shot agent's final text, carried on RUN_FINISHED. */
@@ -117,9 +127,14 @@ export class SegmentStream {
     return this.ended;
   }
 
+  /** Whether the stream was full, so it is missing events. */
+  get cut(): boolean {
+    return this.isCut;
+  }
+
   /** Queue events; resolves once they are appended when any must go at once. */
   push(events: StreamEvent[]): Promise<void> {
-    if (this.ended || events.length === 0) return Promise.resolve();
+    if (this.ended || this.isCut || events.length === 0) return Promise.resolve();
     this.buf.push(...events);
     const { streamFlushMs, streamFlushEvents } = this.deps.config;
     if (streamFlushMs === 0 || this.buf.length >= streamFlushEvents || events.some(immediate)) {
@@ -139,10 +154,20 @@ export class SegmentStream {
     const batch = this.buf.splice(0);
     if (batch.length > 0) {
       this.chain = this.chain
-        .then(() => this.streams.append(this.streamId, batch))
-        .then(() => undefined)
+        .then(async () => {
+          if (this.isCut) return;
+          await this.streams.append(this.streamId, batch);
+        })
         .catch((err) => {
-          (this.deps.log ?? console).error('run stream events not appended', { streamId: this.streamId, err });
+          const log = this.deps.log ?? console;
+          if (err instanceof StreamFullError) {
+            this.isCut = true;
+            log.error('run stream is full; the stream stops here and its end says it is incomplete', {
+              streamId: this.streamId, err,
+            });
+          } else {
+            log.error('run stream events not appended', { streamId: this.streamId, err });
+          }
         });
     }
     return this.chain;
@@ -157,6 +182,7 @@ export class SegmentStream {
     await this.push(closing);
     await this.flush();
     this.ended = true;
+    if (this.isCut) end = { ...end, incomplete: true };
     const byThread = open.get(this.streams);
     if (byThread?.get(this.threadId) === this) byThread.delete(this.threadId);
     await this.streams.close(this.streamId, end, this.deps.config.streamGraceMs).catch((err) => {
@@ -166,6 +192,7 @@ export class SegmentStream {
     await publish(this.deps, this.threadId, 'RUN_ENDED', {
       runId: this.runId, streamId: this.streamId, segment: this.segment, status: end.status,
       ...(end.type === 'RUN_ERROR' ? { error: end.error } : {}),
+      ...(this.isCut ? { incomplete: true } : {}),
     }, this.runId).catch((err) => {
       (this.deps.log ?? console).error('run end not recorded', { streamId: this.streamId, err });
     });

@@ -86,7 +86,13 @@ func SnapshotStreamOf(ctx context.Context, deps ports.RuntimePorts, threadID str
 	if err != nil || snap == nil {
 		return nil, err
 	}
-	out := &ports.SnapshotStream{StreamID: at.StreamID, RunID: at.RunID, Items: CutCommitted(snap.Items), End: snap.End}
+	items := CutCommitted(snap.Items)
+	if ports.IsIncompleteEnd(snap.End) && len(snap.Items) > 0 {
+		// A cut stream is missing events, so what it holds has a gap; the
+		// messages hold the whole segment. Only its end is kept.
+		items = snap.Items[len(snap.Items)-1:]
+	}
+	out := &ports.SnapshotStream{StreamID: at.StreamID, RunID: at.RunID, Items: items, End: snap.End}
 	if n := len(snap.Items); n > 0 {
 		out.Offset = snap.Items[n-1].Offset
 	}
