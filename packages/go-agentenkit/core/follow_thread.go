@@ -132,8 +132,10 @@ func (s *FrameStream) Err() error {
 // never skip a seq; see FollowEvents), and its run streams. The stream the
 // cursor names is read on from its offset; a RUN_STARTED moves the read to
 // the new segment's stream; a stream that is gone becomes one SNAPSHOT
-// frame, after which the follow carries on from the snapshot's stream.
-// Cancel ctx, or the follow outlives the client.
+// frame, after which the follow carries on from the snapshot's stream. A
+// stream whose end says it is incomplete (an append was refused, so events
+// are missing) is followed by a SNAPSHOT too, so the client gets the
+// segment's saved messages. Cancel ctx, or the follow outlives the client.
 func FollowThread(ctx context.Context, deps ports.RuntimePorts, threadID string, opts FollowThreadOptions) (*FrameStream, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	out := &FrameStream{ch: make(chan FollowFrame, 64)}
@@ -153,6 +155,25 @@ func FollowThread(ctx context.Context, deps ports.RuntimePorts, threadID string,
 		case <-ctx.Done():
 			return false
 		}
+	}
+
+	// sendItem sends a stream item. After an incomplete end it sends a
+	// SNAPSHOT of the thread: the stream is missing events, and the saved
+	// messages have them all. The worker closes the stream only after the
+	// segment's messages and state are saved, so the snapshot has them.
+	sendItem := func(streamID string, item *ports.StreamItem) bool {
+		if !send(FollowFrame{Kind: FrameKindStream, StreamID: streamID, Item: item}) {
+			return false
+		}
+		if !ports.IsIncompleteEnd(item.Event) {
+			return true
+		}
+		snap, err := ThreadSnapshotOf(ctx, deps, threadID, opts.LastMessageID)
+		if err != nil {
+			fail(err)
+			return false
+		}
+		return snap == nil || send(FollowFrame{Kind: FrameKindSnapshot, Snapshot: snap})
 	}
 
 	// The stream being read, and the read's own stop.
@@ -196,7 +217,7 @@ func FollowThread(ctx context.Context, deps ports.RuntimePorts, threadID string,
 					}
 					return
 				}
-				if !send(FollowFrame{Kind: FrameKindStream, StreamID: streamID, Item: &item}) {
+				if !sendItem(streamID, &item) {
 					return
 				}
 			}
@@ -247,7 +268,7 @@ func FollowThread(ctx context.Context, deps ports.RuntimePorts, threadID string,
 				go func() {
 					defer senders.Done()
 					for i := range current.Items {
-						if !send(FollowFrame{Kind: FrameKindStream, StreamID: current.StreamID, Item: &current.Items[i]}) {
+						if !sendItem(current.StreamID, &current.Items[i]) {
 							return
 						}
 					}

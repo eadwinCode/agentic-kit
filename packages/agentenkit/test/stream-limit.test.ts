@@ -1,0 +1,205 @@
+import { describe, expect, it } from 'bun:test';
+import { simulateReadableStream } from 'ai';
+import { z } from 'zod';
+import type { LanguageModelV1StreamPart } from './v1-mock.js';
+import { MockLanguageModelV1 } from './v1-mock.js';
+import { setupAgentCore } from '../src/runtime.js';
+import { MemoryAdminStore } from '../src/admin/memory.js';
+import { MemoryBus, MemoryKv, MemoryQueue, MemoryRunStreams, MemoryStorage } from '../src/adapters/memory.js';
+import type { FollowFrame } from '../src/core/follow.js';
+import { ChunkBatcher } from '../src/core/stream.js';
+import type { StreamEvent, StreamItem } from '../src/core/stream-events.js';
+import { agentTool } from '../src/core/tools.js';
+import { resolveConfig } from '../src/core/types.js';
+
+// A run stream store has a limit on items per stream (Flow: 20,000). An
+// append past it is refused, but the end item from close never is. The Go
+// package runs the same cases under the same names (stream_limit_test.go,
+// core/chunk_batcher_test.go).
+
+/** Refuses appends that would take a stream past `limit` items, the way
+ *  Flow answers 413 StreamFull. Close is never refused. */
+class FullStreams extends MemoryRunStreams {
+  private count = new Map<string, number>();
+  refused = 0;
+  /** Appends tried after the first refusal. */
+  afterCut = 0;
+
+  constructor(private readonly limit: number) {
+    super();
+  }
+
+  override async append(streamId: string, events: StreamEvent[]) {
+    if (this.refused > 0) this.afterCut++;
+    const n = (this.count.get(streamId) ?? 0) + events.length;
+    if (n > this.limit) {
+      this.refused++;
+      throw new Error('413 StreamFull');
+    }
+    this.count.set(streamId, n);
+    return super.append(streamId, events);
+  }
+}
+
+/** Calls lookup once, then answers "the final answer". */
+function lookupModel() {
+  let call = 0;
+  return new MockLanguageModelV1({
+    provider: 'mock',
+    modelId: 'mock',
+    doStream: async () => {
+      const chunks: LanguageModelV1StreamPart[] = call++ === 0
+        ? [
+          { type: 'tool-call', toolCallType: 'function', toolCallId: 'c1', toolName: 'lookup', args: '{"q":"x"}' },
+          { type: 'finish', finishReason: 'tool-calls', usage: { promptTokens: 10, completionTokens: 5 } },
+        ]
+        : [
+          { type: 'text-delta', textDelta: 'the final answer' },
+          { type: 'finish', finishReason: 'stop', usage: { promptTokens: 10, completionTokens: 5 } },
+        ];
+      return { stream: simulateReadableStream({ chunks }), rawCall: { rawPrompt: null, rawSettings: {} } };
+    },
+  });
+}
+
+async function limitRuntime(limit: number) {
+  const queue = new MemoryQueue();
+  const streams = new FullStreams(limit);
+  const model = lookupModel();
+  const runtime = await setupAgentCore({
+    storage: new MemoryStorage(), admin: new MemoryAdminStore(), bus: new MemoryBus(), queue, kv: new MemoryKv(),
+    streams,
+    resolveModel: () => ({ instance: () => model, contextWindow: 128_000 }),
+    config: resolveConfig({ streamFlushMs: 0, runMaxAttempts: 1 }),
+  });
+  const chat = runtime.createStreamTextAgent({
+    name: 'chat', model: 'gpt-4o',
+    tools: { lookup: agentTool({ inputSchema: z.object({ q: z.string() }), execute: async () => 'ok' }) },
+  });
+  return { runtime, queue, streams, chat };
+}
+
+async function items(streams: MemoryRunStreams, streamId: string): Promise<StreamItem[]> {
+  return (await streams.snapshot(streamId))?.items ?? [];
+}
+
+/** Read frames until `done` holds, or fail after a second. */
+async function readUntil(gen: AsyncGenerator<FollowFrame>, done: (frames: FollowFrame[]) => boolean) {
+  const frames: FollowFrame[] = [];
+  const timeout = setTimeout(() => void gen.return(undefined as never), 1000);
+  for await (const frame of gen) {
+    frames.push(frame);
+    if (done(frames)) break;
+  }
+  clearTimeout(timeout);
+  await gen.return(undefined as never);
+  return frames;
+}
+
+const endsWithSnapshot = (f: FollowFrame[]) => f.at(-1)?.kind === 'snapshot';
+
+describe('stream limit', () => {
+  it('a refused append stops the stream, and its end says it is incomplete', async () => {
+    // RUN_STARTED, TOOL_CALL_START + TOOL_CALL_END, TOOL_CALL_RESULT fit;
+    // the step's STEP_FINISHED is refused.
+    const r = await limitRuntime(4);
+    const ran = await r.chat.run({ prompt: 'hi' });
+    await r.runtime.worker.handleJob(r.queue.items.shift()!);
+
+    const got = await items(r.streams, `${ran.runId}:1`);
+    // No gap: nothing after the refusal.
+    expect(got.map((i) => i.type)).toEqual([
+      'RUN_STARTED', 'TOOL_CALL_START', 'TOOL_CALL_END', 'TOOL_CALL_RESULT', 'RUN_FINISHED',
+    ]);
+    expect(r.streams.afterCut).toBe(0); // no append is tried after the refusal
+    expect(got.at(-1)).toMatchObject({ type: 'RUN_FINISHED', status: 'finished', incomplete: true });
+
+    const logged = await r.runtime.events.since(ran.threadId, -1);
+    expect(logged.filter((e) => e.type === 'RUN_ENDED').at(-1)?.payload).toMatchObject({ incomplete: true });
+  });
+
+  it('a stream with no refusal ends without the incomplete flag', async () => {
+    const r = await limitRuntime(1000);
+    const ran = await r.chat.run({ prompt: 'hi' });
+    await r.runtime.worker.handleJob(r.queue.items.shift()!);
+    const got = await items(r.streams, `${ran.runId}:1`);
+    expect(JSON.stringify(got.at(-1))).not.toContain('incomplete');
+  });
+
+  it('a client following a run past the limit still gets its final message', async () => {
+    const r = await limitRuntime(4);
+    const ran = await r.chat.run({ prompt: 'hi' });
+    const had = (await r.runtime.getThreadSnapshot(ran.threadId))!.messages.at(-1)!.id; // the user's turn
+
+    const gen = r.runtime.events.follow(ran.threadId, { lastMessageId: had });
+    const reading = readUntil(gen, endsWithSnapshot);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    await r.runtime.worker.handleJob(r.queue.items.shift()!);
+    const frames = await reading;
+
+    const streamed = frames.flatMap((f) => (f.kind === 'stream' ? [f.item] : []));
+    // The final text never reached the stream.
+    expect(JSON.stringify(streamed)).not.toContain('the final answer');
+    // The incomplete end comes before the SNAPSHOT.
+    expect(streamed.at(-1)).toMatchObject({ type: 'RUN_FINISHED', incomplete: true });
+    const last = frames.at(-1)!;
+    if (last.kind !== 'snapshot') throw new Error('no snapshot');
+    expect(last.snapshot.thread.state).toBe('COMPLETED');
+    const message = last.snapshot.messages.at(-1)!;
+    expect(message.role).toBe('assistant');
+    expect(JSON.stringify(message.content)).toContain('the final answer');
+    expect(last.snapshot.messages[0]!.id).not.toBe(had); // only messages after the client's last
+    // A cut stream's snapshot keeps only its end.
+    expect(last.snapshot.stream?.items.map((i) => i.type)).toEqual(['RUN_FINISHED']);
+  });
+
+  it('a client that reconnects after the cut end gets the SNAPSHOT too', async () => {
+    const r = await limitRuntime(4);
+    const ran = await r.chat.run({ prompt: 'hi' });
+    await r.runtime.worker.handleJob(r.queue.items.shift()!);
+    const got = await items(r.streams, `${ran.runId}:1`);
+
+    const gen = r.runtime.events.follow(ran.threadId, {
+      cursor: { seq: 0, streamId: `${ran.runId}:1`, offset: got[1]!.offset },
+    });
+    const frames = await readUntil(gen, endsWithSnapshot);
+    const last = frames.at(-1)!;
+    if (last.kind !== 'snapshot') throw new Error('no snapshot');
+    expect(JSON.stringify(last.snapshot.messages)).toContain('the final answer');
+  });
+});
+
+describe('chunk batcher', () => {
+  async function batch(...chunks: unknown[]) {
+    const out: unknown[] = [];
+    const b = new ChunkBatcher(async (c) => void out.push(c));
+    for (const c of chunks) void b.push(c);
+    await b.flush();
+    return out;
+  }
+  const argsDelta = (id: string, delta: string) =>
+    ({ type: 'tool-call-delta', toolCallId: id, toolName: 'write', argsTextDelta: delta });
+
+  it('merges tool-call deltas of one call', async () => {
+    expect(await batch(
+      { type: 'tool-call-streaming-start', toolCallId: 'c1', toolName: 'write' },
+      argsDelta('c1', '{"pa'), argsDelta('c1', 'th":"a'), argsDelta('c1', '.txt"}'),
+      argsDelta('c2', '{}'),
+      { type: 'text-delta', textDelta: 'Do' }, { type: 'text-delta', textDelta: 'ne' },
+    )).toEqual([
+      { type: 'tool-call-streaming-start', toolCallId: 'c1', toolName: 'write' },
+      argsDelta('c1', '{"path":"a.txt"}'),
+      argsDelta('c2', '{}'),
+      { type: 'text-delta', textDelta: 'Done' },
+    ]);
+  });
+
+  it('another chunk sends the held delta first', async () => {
+    const call = { type: 'tool-call', toolCallId: 'c1', toolName: 'write', args: { a: 1 } };
+    expect(await batch(argsDelta('c1', '{"a":'), argsDelta('c1', '1}'), call, argsDelta('c1', 'x'))).toEqual([
+      argsDelta('c1', '{"a":1}'),
+      call,
+      argsDelta('c1', 'x'),
+    ]);
+  });
+});

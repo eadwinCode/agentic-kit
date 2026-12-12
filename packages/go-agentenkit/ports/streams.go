@@ -112,6 +112,18 @@ func IsStreamEnd(e StreamEvent) bool {
 	return ok
 }
 
+// IsIncompleteEnd reports whether e ends a stream that is missing events
+// (see RunFinishedEvent.Incomplete).
+func IsIncompleteEnd(e StreamEvent) bool {
+	switch end := e.(type) {
+	case *RunFinishedEvent:
+		return end.Incomplete
+	case *RunErrorEvent:
+		return end.Incomplete
+	}
+	return false
+}
+
 // StreamItem is an event as a stream holds it: with the offset the store
 // gave it. Its JSON is the event's with "offset" added.
 type StreamItem struct {
@@ -316,6 +328,10 @@ type RunFinishedEvent struct {
 	FinishReason string       `json:"finishReason,omitempty"`
 	// Text is the final text of a one-shot agent.
 	Text string `json:"text,omitempty"`
+	// Incomplete says the stream is missing events: an append was refused
+	// (the store's limit, say), so the worker stopped writing to it. The
+	// saved thread is whole; a reader takes a snapshot of it.
+	Incomplete bool `json:"incomplete,omitempty"`
 }
 
 // RunErrorEvent says the run's segment ended badly. Always the last item of
@@ -325,6 +341,8 @@ type RunErrorEvent struct {
 	// its stream.
 	Status string `json:"status"`
 	Error  string `json:"error"`
+	// Incomplete: as on RunFinishedEvent.
+	Incomplete bool `json:"incomplete,omitempty"`
 }
 
 func (*RunStartedEvent) StreamEventType() string         { return EventRunStarted }

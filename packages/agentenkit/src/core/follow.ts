@@ -1,7 +1,7 @@
 import type { RuntimePorts, ThreadSnapshot } from '../ports/runtime.js';
 import { StreamGoneError } from '../ports/streams.js';
 import { snapshotStream, threadSnapshot } from './snapshot.js';
-import type { StreamItem } from './stream-events.js';
+import { isIncompleteEnd, type StreamItem } from './stream-events.js';
 import type { AgentEvent } from './types.js';
 import { agUiState, toAgUi, type AgUiState, type WireFormat } from './agui.js';
 
@@ -289,7 +289,9 @@ export interface FollowThreadOptions {
  *  followEvents), and its run streams. The stream the cursor names is read
  *  on from its offset; a RUN_STARTED moves the read to the new segment's
  *  stream; a stream that is gone becomes one SNAPSHOT frame, after which the
- *  follow carries on from the snapshot's stream. */
+ *  follow carries on from the snapshot's stream. A stream whose end says it
+ *  is incomplete (an append was refused, so events are missing) is followed
+ *  by a SNAPSHOT too, so the client gets the segment's saved messages. */
 export async function* followThread(
   deps: RuntimePorts,
   threadId: string,
@@ -311,6 +313,17 @@ export async function* followThread(
     w?.();
   };
 
+  /** Send a stream item. After an incomplete end, send a SNAPSHOT of the
+   *  thread: the stream is missing events, and the saved messages have them
+   *  all. The worker closes the stream only after the segment's messages and
+   *  state are saved, so the snapshot has them. */
+  const pushItem = async (streamId: string, item: StreamItem) => {
+    push({ kind: 'stream', streamId, item });
+    if (!isIncompleteEnd(item)) return;
+    const snapshot = await threadSnapshot(deps, threadId, { afterMessageId: options.lastMessageId });
+    if (snapshot) push({ kind: 'snapshot', snapshot });
+  };
+
   /** The stream being read, and the read's own stop. */
   let reading: { streamId: string; stop: AbortController } | null = null;
 
@@ -324,7 +337,7 @@ export async function* followThread(
     void (async () => {
       try {
         for await (const item of deps.streams!.read(streamId, after, stopRead.signal)) {
-          push({ kind: 'stream', streamId, item });
+          await pushItem(streamId, item);
         }
       } catch (err) {
         if (!(err instanceof StreamGoneError)) {
@@ -369,7 +382,7 @@ export async function* followThread(
         // snapshot would.
         const current = await snapshotStream(deps, threadId);
         if (current) {
-          for (const item of current.items) push({ kind: 'stream', streamId: current.streamId, item });
+          for (const item of current.items) await pushItem(current.streamId, item);
           if (!current.end) readStream(current.streamId, current.offset, false);
         }
       }

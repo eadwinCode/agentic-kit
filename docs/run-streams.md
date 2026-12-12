@@ -41,13 +41,19 @@ latest stream from the record.
    `RUN_STARTED` to it.
 2. **Append.** Events are grouped into appends: they wait up to
    `streamFlushMs` (50 ms), or until `streamFlushEvents` (32) are waiting. A
-   step end, a tool result, a park and a close go out at once. A failed append
-   is logged, never thrown: the stream is delivery, and the messages are saved
-   either way.
+   step end, a tool result, a park and a close go out at once. Token deltas
+   are merged before they become events: text and reasoning deltas, and the
+   argument deltas of one tool call, so a long tool call is a few items, not
+   one per token. A failed append is logged, never thrown: the stream is
+   delivery, and the messages are saved either way. After one fails (a
+   store's item limit, say: Flow refuses a stream past 20,000 items), the
+   worker appends nothing more to that stream, so it never has a gap.
 3. **Close.** When the segment ends, the worker writes one last item:
    `RUN_FINISHED` (status `finished`, `parked` or `stopped`) or `RUN_ERROR`
    (status `error`). A reader that sees it stops. If the worker died, the
-   stuck-run sweep closes the stream with `RUN_ERROR` status `lost`.
+   stuck-run sweep closes the stream with `RUN_ERROR` status `lost`. When an
+   append failed, the end item has `incomplete: true` (and so does the
+   record's `RUN_ENDED`): see [When the stream is cut](#when-the-stream-is-cut).
 4. **Grace.** The stream is kept for `streamGraceMs` (10 minutes) after it
    closes, so a tab that reconnects in that time picks up inside it.
 5. **Delete.** Then it is removed. A stream nothing ever closed is removed
@@ -78,8 +84,8 @@ Each item also has the `offset` the store gave it.
 | `SUBAGENT_EVENT` | `subagentId`, `event` — one of the child's own events, wrapped |
 | `SUBAGENT_FINISHED` | `subagentId`, `status` (`completed`, `failed`, `cancelled`), `error?` |
 | `CUSTOM` | `name`, `value` — your own live event, from `publishEvent` |
-| `RUN_FINISHED` | `status` (`finished`, `parked`, `stopped`), `usage?`, `costs?`, `finishReason?`, `text?` |
-| `RUN_ERROR` | `status` (`error`, `lost`), `error` |
+| `RUN_FINISHED` | `status` (`finished`, `parked`, `stopped`), `usage?`, `costs?`, `finishReason?`, `text?`, `incomplete?` |
+| `RUN_ERROR` | `status` (`error`, `lost`), `error`, `incomplete?` |
 
 `RUN_FINISHED` or `RUN_ERROR` is always the last item. `text` on
 `RUN_FINISHED` is the answer of a generate-text agent, which streams nothing
@@ -150,6 +156,16 @@ connection — the messages after `lastMessageId`, the record state, and the
 open stream if there is one — and carries on from there. The final text of the
 gone stream is in those messages.
 
+### When the stream is cut
+
+An end item with `incomplete: true` means the stream is missing events: an
+append was refused, so the worker stopped writing to it. The saved thread is
+whole. Right after that end item, the follow sends a `snapshot` frame with
+the messages after `lastMessageId`, so the client shows the final message
+live, with no reload. The React hook needs nothing extra for this. A client
+of its own that reads the stream should do the same: on an incomplete end,
+show the snapshot's messages, not what the stream had.
+
 ### The snapshot
 
 `runtime.getThreadSnapshot(threadId)` carries the run stream too:
@@ -160,7 +176,8 @@ stream: { streamId, runId, items, end, offset } | null
 
 It is the latest segment's stream while it is open, or ended less than a
 minute ago. `items` leaves out each agent's content up to its last finished
-step, because that part is in the messages already. `offset` is where a live
+step, because that part is in the messages already; for a cut stream it is
+only the end item. `offset` is where a live
 read picks up. `activeEvents` is the unfinished run's record entries, plus those of
 background jobs whose result no run has taken yet, and
 `lastEventSeq` is the record's last seq.

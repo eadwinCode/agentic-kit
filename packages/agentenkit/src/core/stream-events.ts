@@ -176,6 +176,10 @@ export interface RunFinishedEvent {
   finishReason?: string;
   /** The final text of a one-shot agent. */
   text?: string;
+  /** The stream is missing events: an append was refused (the store's
+   *  limit, say), so the worker stopped writing to it. The saved thread is
+   *  whole; a reader takes a snapshot of it. */
+  incomplete?: boolean;
 }
 
 /** The run's segment ended badly. Always the last item of a stream. */
@@ -184,6 +188,8 @@ export interface RunErrorEvent {
   /** `lost`: the worker died and the sweep closed its stream. */
   status: 'error' | 'lost';
   error: string;
+  /** As on RUN_FINISHED. */
+  incomplete?: boolean;
 }
 
 export type StreamEvent =
@@ -221,6 +227,12 @@ export type StreamItem = StreamEvent & { offset: string };
 /** True for the event that ends a stream. */
 export function isStreamEnd(e: { type: string }): e is StreamEnd {
   return e.type === 'RUN_FINISHED' || e.type === 'RUN_ERROR';
+}
+
+/** True for the end of a stream that is missing events (see
+ *  RunFinishedEvent.incomplete). */
+export function isIncompleteEnd(e: { type: string } | null | undefined): boolean {
+  return !!e && isStreamEnd(e) && e.incomplete === true;
 }
 
 /** A run segment's stream id: `<runId>:<segment>`. A park closes a

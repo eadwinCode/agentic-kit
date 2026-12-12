@@ -24,15 +24,27 @@ export async function drainOrThrow(stream: AsyncIterable<unknown>, onPart?: (par
   if (streamError !== undefined) throw streamError;
 }
 
+/** The field that holds a delta's text, or null for a chunk that is not a
+ *  delta. */
+function deltaField(c: Record<string, unknown> | null): 'textDelta' | 'argsTextDelta' | null {
+  if (!c) return null;
+  if ((c.type === 'text-delta' || c.type === 'reasoning') && typeof c.textDelta === 'string') return 'textDelta';
+  if (c.type === 'tool-call-delta' && typeof c.argsTextDelta === 'string') return 'argsTextDelta';
+  return null;
+}
+
 /** Merges token deltas before they go out as events (§2.2). Every published
- *  event costs a seq, a stored row and a bus send; one per token is thousands
- *  a reply. Consecutive text (or reasoning) deltas are joined into one delta
- *  of the same shape, so a client reads them exactly as before. A held delta
- *  goes out after `windowMs`, or at once when any other kind of chunk comes,
- *  or on `flush`: the loop flushes before a step is committed, so its text is
- *  never published after the step that produced it. Sends go out in order. */
+ *  event costs a seq, a stored row and a bus send, and is one item of the run
+ *  stream, which has a limit on items; one per token is thousands a reply.
+ *  Consecutive text (or reasoning) deltas are joined into one delta of the
+ *  same shape, and so are consecutive tool-call deltas of the same call, so a
+ *  client reads them exactly as before. A held delta goes out after
+ *  `windowMs`, or at once when any other kind of chunk comes, or on `flush`:
+ *  the loop flushes before a step is committed, so its text is never
+ *  published after the step that produced it. Sends go out in order. The Go
+ *  runtime does the same (core/stream.go). */
 export class ChunkBatcher {
-  private held: { type: string; textDelta: string } | null = null;
+  private held: Record<string, unknown> | null = null;
   private timer?: ReturnType<typeof setTimeout>;
   private chain: Promise<void> = Promise.resolve();
 
@@ -45,16 +57,16 @@ export class ChunkBatcher {
    *  held, and the promise resolves once it is out, so the step does not move
    *  on (a tool starting, say) before what it streamed is stored. */
   push(chunk: unknown): Promise<void> {
-    const c = chunk as { type?: unknown; textDelta?: unknown } | null;
-    const isDelta =
-      (c?.type === 'text-delta' || c?.type === 'reasoning') && typeof c.textDelta === 'string';
-    if (isDelta && this.held && this.held.type === c!.type) {
-      this.held.textDelta += c!.textDelta as string;
+    const c = (chunk && typeof chunk === 'object' ? chunk : null) as Record<string, unknown> | null;
+    const field = deltaField(c);
+    const held = this.held;
+    if (field && held && held.type === c!.type && held.toolCallId === c!.toolCallId) {
+      held[field] = (held[field] as string) + (c![field] as string);
       return Promise.resolve();
     }
     void this.flush();
-    if (isDelta) {
-      this.held = { ...(c as object), type: c!.type as string, textDelta: c!.textDelta as string };
+    if (field) {
+      this.held = { ...c! };
       this.timer = setTimeout(() => void this.flush(), this.windowMs);
       (this.timer as unknown as { unref?: () => void }).unref?.();
       return Promise.resolve();

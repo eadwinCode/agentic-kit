@@ -45,6 +45,9 @@ const events: StreamEvent[] = [
   },
   { type: 'RUN_FINISHED', status: 'parked' },
   { type: 'RUN_ERROR', status: 'lost', error: 'worker lost' },
+  // A stream an append was refused on: it is missing events.
+  { type: 'RUN_FINISHED', status: 'finished', finishReason: 'stop', incomplete: true },
+  { type: 'RUN_ERROR', status: 'error', error: 'boom', incomplete: true },
 ];
 
 describe('stream events', () => {

@@ -22,7 +22,10 @@ import (
 // until Config.StreamFlushEvents are waiting. A step end, a tool result, a
 // park and a close go out at once. A failed append is logged, never
 // returned: the stream is delivery, and the run's messages are saved either
-// way. The TS runtime does the same (core/segment.ts).
+// way. After one fails (the store's limit, say), the segment writes nothing
+// more but its end, and the end says the stream is incomplete, so a reader
+// knows to read the saved thread instead (see FollowThread). A stream with a
+// gap in it would look whole. The TS runtime does the same (core/segment.ts).
 
 // SegmentKey is the segment counter: each pickup of a run takes the next
 // number, so a retry or a resume gets a stream of its own.
@@ -142,6 +145,9 @@ type SegmentStream struct {
 	ids    int
 	// oneShotText is a one-shot agent's final text, carried on RUN_FINISHED.
 	oneShotText *string
+	// cut is set once an append failed: nothing more is appended, and the
+	// end item says the stream is incomplete.
+	cut bool
 }
 
 // Closed reports whether Close ran.
@@ -196,13 +202,25 @@ func (s *SegmentStream) Flush(ctx context.Context) {
 	}
 	batch := s.buf
 	s.buf = nil
+	cut := s.cut
 	s.mu.Unlock()
-	if len(batch) == 0 {
+	if len(batch) == 0 || cut {
 		return
 	}
 	if _, err := s.streams.Append(context.WithoutCancel(ctx), s.StreamID, batch); err != nil {
-		Logger(s.deps).Error("run stream events not appended", "stream", s.StreamID, "err", err)
+		Logger(s.deps).Error("run stream events not appended; the stream stops here and its end says it is incomplete",
+			"stream", s.StreamID, "err", err)
+		s.mu.Lock()
+		s.cut = true
+		s.mu.Unlock()
 	}
+}
+
+// Cut reports whether an append failed, so the stream is missing events.
+func (s *SegmentStream) Cut() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cut
 }
 
 // Close ends the stream: what is open is ended, what waits is appended, and
@@ -222,7 +240,11 @@ func (s *SegmentStream) Close(ctx context.Context, end ports.StreamEnd) {
 	s.Flush(ctx)
 	s.mu.Lock()
 	s.ended = true
+	cut := s.cut
 	s.mu.Unlock()
+	if cut {
+		end = incompleteEnd(end)
+	}
 	openSegments.Lock()
 	if openSegments.m[s.streams][s.ThreadID] == s {
 		delete(openSegments.m[s.streams], s.ThreadID)
@@ -240,9 +262,28 @@ func (s *SegmentStream) Close(ctx context.Context, end ports.StreamEnd) {
 	case *ports.RunErrorEvent:
 		ended["status"], ended["error"] = e.Status, e.Error
 	}
+	if cut {
+		ended["incomplete"] = true
+	}
 	if _, err := PublishFor(bg, s.deps, s.ThreadID, s.RunID, "RUN_ENDED", ended); err != nil {
 		Logger(s.deps).Error("run end not recorded", "stream", s.StreamID, "err", err)
 	}
+}
+
+// incompleteEnd is a copy of end that says the stream is incomplete. A
+// copy, so the caller's own value is left as it was.
+func incompleteEnd(end ports.StreamEnd) ports.StreamEnd {
+	switch e := end.(type) {
+	case *ports.RunFinishedEvent:
+		c := *e
+		c.Incomplete = true
+		return &c
+	case *ports.RunErrorEvent:
+		c := *e
+		c.Incomplete = true
+		return &c
+	}
+	return end
 }
 
 // Forward turns a published event into stream events. reserved is whether
