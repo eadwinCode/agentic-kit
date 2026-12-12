@@ -171,7 +171,9 @@ live, with no reload. A client that reconnects with its cursor on that end
 item gets the snapshot too, in case it dropped before it, the same way as for a
 gone stream. Either way, when the next segment has started already (a queued
 message, say), the snapshot names its stream, and the follow reads on from
-there, live. The React hook needs nothing extra for this. A client
+there, live. When the next segment's start reaches the follow before the cut
+end item does, the follow sends the snapshot then, from the record's
+`RUN_ENDED` (which says `incomplete` too). The React hook needs nothing extra for this. A client
 of its own that reads the stream should do the same: on an incomplete end,
 show the snapshot's messages, not what the stream had.
 
@@ -179,7 +181,7 @@ Your own live events (`publishEvent`) that a cut stream can not take go on
 the bus instead, as notices, the way they go when no run is open: the
 snapshot does not carry them, and an app may count on them (an `onSettle`
 event, say). A client sees them as thread events with `seq` 0, as it would
-outside a run.
+outside a run. They go out in order, and before the segment's `RUN_ENDED`.
 
 ### The snapshot
 

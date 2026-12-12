@@ -85,6 +85,7 @@ func OpenSegment(ctx context.Context, deps ports.RuntimePorts, threadID, runID s
 				deps: deps, streams: deps.Streams, ThreadID: threadID, RunID: runID, Segment: int(n), StreamID: streamID,
 				agents: map[string]*blocks{},
 			}
+			seg.busIdle = sync.NewCond(&seg.mu)
 			openSegments.Lock()
 			if openSegments.m[deps.Streams] == nil {
 				openSegments.m[deps.Streams] = map[string]*SegmentStream{}
@@ -159,6 +160,8 @@ type SegmentStream struct {
 	// and busSending says one caller is sending them (see drainBus).
 	toBus      []ports.AgentEvent
 	busSending bool
+	// busIdle is signalled when a send of the queue ends (see waitBus).
+	busIdle *sync.Cond
 }
 
 // Closed reports whether Close ran.
@@ -296,6 +299,25 @@ func (s *SegmentStream) drainBus(ctx context.Context) {
 		s.mu.Lock()
 	}
 	s.busSending = false
+	s.busIdle.Broadcast()
+	s.mu.Unlock()
+}
+
+// waitBus waits until the queued app events are sent, so they go out
+// before the segment's RUN_ENDED. It is not for a bus handler: one that
+// waited here would wait on itself.
+func (s *SegmentStream) waitBus(ctx context.Context) {
+	s.drainBus(ctx)
+	s.mu.Lock()
+	for s.busSending || len(s.toBus) > 0 {
+		if !s.busSending {
+			s.mu.Unlock()
+			s.drainBus(ctx)
+			s.mu.Lock()
+			continue
+		}
+		s.busIdle.Wait()
+	}
 	s.mu.Unlock()
 }
 
@@ -321,6 +343,7 @@ func (s *SegmentStream) Close(ctx context.Context, end ports.StreamEnd) {
 	s.mu.Unlock()
 	s.Push(ctx, closing...)
 	s.Flush(ctx)
+	s.waitBus(ctx)
 	s.mu.Lock()
 	s.ended = true
 	cut := s.cut

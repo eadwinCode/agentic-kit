@@ -115,7 +115,7 @@ export class SegmentStream {
   /** An app's events a cut stream could not take, in order, and whether
    *  one caller is sending them (see drainBus). */
   private readonly toBus: AgentEvent[] = [];
-  private busSending = false;
+  private draining: Promise<void> | null = null;
   private readonly agents = new Map<string, Blocks>();
   private ids = 0;
   /** A one-shot agent's final text, carried on RUN_FINISHED. */
@@ -150,19 +150,29 @@ export class SegmentStream {
   /** Send the queued app events on the bus, in order. One caller sends at a
    *  time; another, or a bus handler that publishes again, only queues, and
    *  the one sending picks it up. */
-  private async drainBus(): Promise<void> {
-    if (this.busSending) return;
-    this.busSending = true;
-    try {
-      while (this.toBus.length > 0) {
-        const event = this.toBus.shift()!;
-        await this.deps.bus.publish(this.threadId, event).catch((err) => {
-          (this.deps.log ?? console).error('app event not sent', { streamId: this.streamId, type: event.type, err });
-        });
+  private drainBus(): Promise<void> {
+    if (this.draining || this.toBus.length === 0) return Promise.resolve();
+    this.draining = (async () => {
+      await null; // so `draining` is set before the finally below clears it
+      try {
+        while (this.toBus.length > 0) {
+          const event = this.toBus.shift()!;
+          await this.deps.bus.publish(this.threadId, event).catch((err) => {
+            (this.deps.log ?? console).error('app event not sent', { streamId: this.streamId, type: event.type, err });
+          });
+        }
+      } finally {
+        this.draining = null;
       }
-    } finally {
-      this.busSending = false;
-    }
+    })();
+    return this.draining;
+  }
+
+  /** Wait until the queued app events are sent, so they go out before the
+   *  segment's RUN_ENDED. It is not for a bus handler: one that waited
+   *  here would wait on itself. */
+  private async waitBus(): Promise<void> {
+    while (this.draining || this.toBus.length > 0) await (this.draining ?? this.drainBus());
   }
 
   /** Whether the stream was full, so it is missing events. */
@@ -231,6 +241,7 @@ export class SegmentStream {
     for (const key of this.agents.keys()) closing.push(...this.endBlocks(key));
     await this.push(closing);
     await this.flush();
+    await this.waitBus();
     this.ended = true;
     if (this.isCut) end = { ...end, incomplete: true };
     const byThread = open.get(this.streams);

@@ -188,8 +188,9 @@ func FollowThread(ctx context.Context, deps ports.RuntimePorts, threadID string,
 		defer sendMu.Unlock()
 		return sendLocked(f)
 	}
-	// readStream reads a run stream on from `after` (see below).
-	var readStream func(streamID, after string, fromCursor bool)
+	// readStream reads a run stream on from `after`; replace restarts a
+	// read of the same stream (see below).
+	var readStream func(streamID, after string, fromCursor, replace bool)
 	// cutSnapshotLocked sends the SNAPSHOT that follows an incomplete end:
 	// the stream is missing events, and the saved messages have them all.
 	// The worker closes the stream only after the segment's messages and
@@ -212,34 +213,57 @@ func FollowThread(ctx context.Context, deps ports.RuntimePorts, threadID string,
 			return false
 		}
 		if snap.Stream != nil && snap.Stream.End == nil {
-			readStream(snap.Stream.StreamID, snap.Stream.Offset, false)
+			// From the snapshot's offset, even if that stream is read
+			// already: a read from its start would send again what the
+			// snapshot holds.
+			readStream(snap.Stream.StreamID, snap.Stream.Offset, false, true)
 		}
 		return true
 	}
+
+	// The stream being read, whether its end item was sent, and the
+	// read's own stop. readMu guards them; take it after sendMu.
+	var readMu sync.Mutex
+	var readingID string
+	var readingEnded bool
+	var stopRead context.CancelFunc
+	// stopReadLocked stops the read in flight. readMu is held.
+	stopReadLocked := func() {
+		if stopRead != nil {
+			stopRead()
+		}
+		readingID, readingEnded, stopRead = "", false, nil
+	}
+
 	// sendItem sends a stream item, and after an incomplete end, a SNAPSHOT
-	// of the thread.
-	sendItem := func(streamID string, item *ports.StreamItem) bool {
+	// of the thread. An item of a read that was stopped meanwhile is not
+	// sent: another stream is read now.
+	sendItem := func(rctx context.Context, streamID string, item *ports.StreamItem) bool {
 		sendMu.Lock()
 		defer sendMu.Unlock()
+		if rctx.Err() != nil {
+			return false
+		}
 		if !sendLocked(FollowFrame{Kind: FrameKindStream, StreamID: streamID, Item: item}) {
 			return false
+		}
+		if ports.IsStreamEnd(item.Event) {
+			readMu.Lock()
+			if readingID == streamID {
+				readingEnded = true
+			}
+			readMu.Unlock()
 		}
 		return !ports.IsIncompleteEnd(item.Event) || cutSnapshotLocked()
 	}
 
-	// The stream being read, and the read's own stop.
-	var readMu sync.Mutex
-	var readingID string
-	var stopRead context.CancelFunc
-	readStream = func(streamID, after string, fromCursor bool) {
+	readStream = func(streamID, after string, fromCursor, replace bool) {
 		readMu.Lock()
-		if readingID == streamID {
+		if readingID == streamID && !replace {
 			readMu.Unlock()
 			return
 		}
-		if stopRead != nil {
-			stopRead()
-		}
+		stopReadLocked()
 		rctx, stop := context.WithCancel(ctx)
 		readingID, stopRead = streamID, stop
 		readMu.Unlock()
@@ -262,16 +286,59 @@ func FollowThread(ctx context.Context, deps ports.RuntimePorts, threadID string,
 						}
 						if snap != nil && send(FollowFrame{Kind: FrameKindSnapshot, Snapshot: snap}) &&
 							snap.Stream != nil && snap.Stream.End == nil {
-							readStream(snap.Stream.StreamID, snap.Stream.Offset, false)
+							readStream(snap.Stream.StreamID, snap.Stream.Offset, false, true)
 						}
 					}
 					return
 				}
-				if rctx.Err() != nil || !sendItem(streamID, &item) {
+				if !sendItem(rctx, streamID, &item) {
 					return // another stream is read now, or the follow ended
 				}
 			}
 		}()
+	}
+
+	// cutEnded are the streams whose RUN_ENDED says incomplete. sendMu
+	// guards it.
+	cutEnded := map[string]bool{}
+	// sendThread sends a thread event, and on a RUN_STARTED moves the read
+	// to the new stream. All under sendMu, so a SNAPSHOT can not go out
+	// between the check that it holds the event and the read starting.
+	sendThread := func(e *ports.AgentEvent) bool {
+		sendMu.Lock()
+		defer sendMu.Unlock()
+		if e.Type == "RUN_ENDED" && endedIncomplete(e) {
+			cutEnded[startedStream(e)] = true
+		}
+		// An event a SNAPSHOT holds is not sent, and its RUN_STARTED starts
+		// no read: that stream is in the snapshot, or over.
+		if coveredLocked(e) {
+			return true
+		}
+		id := ""
+		if e.Type == "RUN_STARTED" && e.Seq > 0 && deps.Streams != nil {
+			id = startedStream(e)
+		}
+		// The next segment started before the cut stream's end item was
+		// read. That end item and its SNAPSHOT would be lost with the read,
+		// so the SNAPSHOT goes now: it holds this start, and names the new
+		// stream, which is read on from its offset.
+		readMu.Lock()
+		cutUnread := id != "" && readingID != "" && !readingEnded && cutEnded[readingID]
+		if cutUnread {
+			stopReadLocked()
+		}
+		readMu.Unlock()
+		if cutUnread {
+			return cutSnapshotLocked()
+		}
+		if !sendLocked(FollowFrame{Kind: FrameKindThread, Event: e}) {
+			return false
+		}
+		if id != "" {
+			readStream(id, "", false, false)
+		}
+		return true
 	}
 
 	var since int64 = -1
@@ -294,7 +361,7 @@ func FollowThread(ctx context.Context, deps ports.RuntimePorts, threadID string,
 			}
 		}
 		if own && !sawCutEnd {
-			readStream(opts.Cursor.StreamID, opts.Cursor.Offset, true)
+			readStream(opts.Cursor.StreamID, opts.Cursor.Offset, true, false)
 		} else if opts.Cursor != nil && opts.Cursor.StreamID != "" {
 			snap, err := ThreadSnapshotOf(ctx, deps, threadID, opts.LastMessageID)
 			if err != nil {
@@ -311,7 +378,7 @@ func FollowThread(ctx context.Context, deps ports.RuntimePorts, threadID string,
 					defer senders.Done()
 					defer sendMu.Unlock()
 					if sendLocked(FollowFrame{Kind: FrameKindSnapshot, Snapshot: snap}) && snap.Stream != nil && snap.Stream.End == nil {
-						readStream(snap.Stream.StreamID, snap.Stream.Offset, false)
+						readStream(snap.Stream.StreamID, snap.Stream.Offset, false, true)
 					}
 				}()
 			}
@@ -328,12 +395,12 @@ func FollowThread(ctx context.Context, deps ports.RuntimePorts, threadID string,
 				go func() {
 					defer senders.Done()
 					for i := range current.Items {
-						if !sendItem(current.StreamID, &current.Items[i]) {
+						if !sendItem(ctx, current.StreamID, &current.Items[i]) {
 							return
 						}
 					}
 					if current.End == nil {
-						readStream(current.StreamID, current.Offset, false)
+						readStream(current.StreamID, current.Offset, false, false)
 					}
 				}()
 			}
@@ -349,22 +416,8 @@ func FollowThread(ctx context.Context, deps ports.RuntimePorts, threadID string,
 	go func() {
 		defer senders.Done()
 		for e := range thread.Events() {
-			// An event the SNAPSHOT holds is not sent, and its RUN_STARTED
-			// starts no read: that stream is in the snapshot, or over.
-			sendMu.Lock()
-			covered := coveredLocked(&e)
-			ok := covered || sendLocked(FollowFrame{Kind: FrameKindThread, Event: &e})
-			sendMu.Unlock()
-			if !ok {
+			if !sendThread(&e) {
 				return
-			}
-			if covered {
-				continue
-			}
-			if e.Type == "RUN_STARTED" && e.Seq > 0 && deps.Streams != nil {
-				if id := startedStream(&e); id != "" {
-					readStream(id, "", false)
-				}
 			}
 		}
 		if err := thread.Err(); err != nil {
@@ -491,4 +544,13 @@ func startedStream(e *ports.AgentEvent) string {
 	}
 	_ = json.Unmarshal(e.Payload, &p)
 	return p.StreamID
+}
+
+// endedIncomplete says a RUN_ENDED's stream is missing events.
+func endedIncomplete(e *ports.AgentEvent) bool {
+	var p struct {
+		Incomplete bool `json:"incomplete"`
+	}
+	_ = json.Unmarshal(e.Payload, &p)
+	return p.Incomplete
 }
