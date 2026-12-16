@@ -137,11 +137,17 @@ var defaultViewImage = sync.OnceValue(func() ports.Tool {
 // withDefaultTools is an agent's tools with view_image added, as every agent
 // has it: the main agent and each nested run. A tool of the agent's own with
 // that name (BuiltinTools with ViewImageOptions.Allow, say) is kept in its
-// place. The caller's slice is not changed. The TypeScript package does the
+// place. inherited, when not nil, is the one to add instead of the default:
+// a nested run gets its parent agent's own view_image, so it opens the same
+// links. The caller's slice is not changed. The TypeScript package does the
 // same.
-func withDefaultTools(tools []ports.Tool) []ports.Tool {
+func withDefaultTools(tools []ports.Tool, inherited *ports.Tool) []ports.Tool {
 	if findTool(tools, viewImageTool) != nil {
 		return tools
 	}
-	return append(slices.Clone(tools), defaultViewImage())
+	add := defaultViewImage()
+	if inherited != nil {
+		add = *inherited
+	}
+	return append(slices.Clone(tools), add)
 }

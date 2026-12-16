@@ -140,9 +140,15 @@ function profileFor(ctx: SubagentCtx, name: string | undefined): SubagentProfile
 
 /** The unwrapped toolset a nested run owns: its profile's when it has one,
  *  the shared delegation tools otherwise, with view_image, which every agent
- *  has. The resolved park executes the approved tool from here. */
+ *  has. Without one of its own, a nested run gets the parent agent's own
+ *  view_image, so it opens the same links; else the default. The resolved
+ *  park executes the approved tool from here. */
 export function nestedRawTools(ctx: SubagentCtx, d: NestedDescriptor | undefined): Record<string, any> {
-  return withDefaultTools(((d && profileFor(ctx, d.name)?.tools) ?? ctx.sub.tools ?? {}) as Record<string, any>);
+  const parent = (ctx.agent.args.tools ?? {}) as Record<string, unknown>;
+  return withDefaultTools(
+    ((d && profileFor(ctx, d.name)?.tools) ?? ctx.sub.tools ?? {}) as Record<string, any>,
+    Object.hasOwn(parent, 'view_image') ? parent.view_image : undefined,
+  );
 }
 
 /** The child's model. A profile's model always wins: the app chose it, and a

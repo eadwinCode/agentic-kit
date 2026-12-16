@@ -99,7 +99,8 @@ the next run. It opens images a user attached anywhere in the thread.
 
 To open other links your app vouches for, such as images it made, give the
 agent its own `view_image` with `allow` (Go: `ViewImageOptions.Allow`). It
-takes the place of the default one:
+takes the place of the default one, and the agent's subagents use it too. An
+`activeTools` list (TS) cannot hide it: `view_image` is added to the list.
 
 ```ts
 tools: { ...runtime.builtinTools(['view_image'], {

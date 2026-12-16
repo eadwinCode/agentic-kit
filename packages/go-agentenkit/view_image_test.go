@@ -83,6 +83,31 @@ func TestViewImage_ASubagentHasItByDefault(t *testing.T) {
 	mustEqual(t, toolCount(h.model.Params()[1], "view_image"), 1, "the child's call, from a profile with no tools")
 }
 
+func TestViewImage_ASubagentUsesItsParentAgentsOwnViewImage(t *testing.T) {
+	h := builtinRuntime(t, scripted(
+		step{calls: []call{{"s1", "spawnSubagent", `{"name":"researcher","instructions":"look at the mockup"}`}}},
+		// the child opens a link only the parent's Allow approves
+		step{calls: []call{{"v1", "view_image", `{"url":"https://app.example/mockup.png"}`}}},
+		step{text: "child: a mockup"},
+		step{text: "parent: done"},
+	), ports.BuiltinToolPorts{}, nil)
+	chat := h.rt.CreateStreamTextAgent(agentenkit.StreamTextAgentSpec{
+		Name: "chat", Model: "gpt-4o",
+		Tools: h.builtin(t, []string{"view_image"}, agentenkit.BuiltinToolOptions{ViewImage: agentenkit.ViewImageOptions{
+			Allow: func(_ context.Context, _ core.ToolRun, url string) (bool, error) {
+				return url == "https://app.example/mockup.png", nil
+			},
+		}}),
+		Subagents: &agentenkit.SubagentsConfig{Profiles: map[string]agentenkit.SubagentProfile{
+			"researcher": {Description: "finds facts", System: "You research."},
+		}},
+	})
+	ran := h.run(t, chat, agentenkit.RunInput{Prompt: "go"})
+	h.handleNext(t)
+	mustEqual(t, toolCount(h.model.Params()[1], "view_image"), 1, "the child has one view_image")
+	mustJSON(t, h.toolResult(t, ran.ThreadID, "v1"), map[string]any{"ok": true, "viewing": "https://app.example/mockup.png"}, "the parent's Allow opens it")
+}
+
 func TestViewImage_AnAttachedImageIsShownOnTheNextStepOnly(t *testing.T) {
 	h, threadID := viewImageThread(t, nil,
 		step{calls: []call{{"v1", "view_image", `{"url":"https://cdn.example/cat.png"}`}}},

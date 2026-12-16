@@ -1055,7 +1055,7 @@ func Execute(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 			ProviderOptions: providerOptions, Aborted: aborted, Fenced: lease.Lost, Parks: parks, State: input.State,
 		}
 	}
-	rawTools := slices.Clone(withDefaultTools(agent.Args.Tools))
+	rawTools := slices.Clone(withDefaultTools(agent.Args.Tools, nil))
 	if subCtx != nil {
 		rawTools = append(rawTools, SpawnSubagentTool(subCtx))
 	}

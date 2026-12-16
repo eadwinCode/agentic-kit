@@ -7,6 +7,8 @@ import { MemoryAdminStore } from '../src/admin/memory.js';
 import { MemoryBus, MemoryKv, MemoryQueue, MemoryStorage } from '../src/adapters/memory.js';
 import { withViewedImages } from '../src/core/images.js';
 import { resolveConfig } from '../src/core/types.js';
+import { tool } from 'ai';
+import { z } from 'zod';
 import type { BuiltinToolOptions } from '../src/core/builtin/index.js';
 
 // view_image. The same cases run in the Go package (view_image_test.go).
@@ -114,6 +116,43 @@ describe('view_image', () => {
     await chat.run({ prompt: 'go' });
     await next();
     expect(count(tools[1]!, 'view_image')).toBe(1); // the child's call, from a profile with no tools
+  });
+
+  it('a subagent uses its parent agent\'s own view_image', async () => {
+    const { model, tools } = scripted([
+      { calls: [{ id: 's1', name: 'spawnSubagent', args: { name: 'researcher', instructions: 'look at the mockup' } }] },
+      { calls: [{ id: 'v1', url: 'https://app.example/mockup.png' }] }, // the child opens a link only the parent's allow approves
+      { text: 'child: a mockup' },
+      { text: 'parent: done' },
+    ]);
+    const { runtime, storage, next } = await runtimeFor(model);
+    const chat = runtime.createStreamTextAgent({
+      name: 'chat', model: 'gpt-4o',
+      tools: runtime.builtinTools(['view_image'], {
+        viewImage: { allow: (url) => url === 'https://app.example/mockup.png' },
+      }),
+      subagents: { profiles: { researcher: { description: 'finds facts', system: 'You research.' } } },
+    });
+    const ran = await chat.run({ prompt: 'go' });
+    await next();
+    expect(count(tools[1]!, 'view_image')).toBe(1);
+    const results = (storage.messages.store.get(ran.threadId) ?? [])
+      .flatMap((m) => (Array.isArray(m.content) ? (m.content as any[]) : []))
+      .filter((p) => p.type === 'tool-result' && p.toolCallId === 'v1');
+    expect(results.map((p) => p.result)).toEqual([{ ok: true, viewing: 'https://app.example/mockup.png' }]);
+  });
+
+  it('an app\'s activeTools list does not hide view_image', async () => {
+    const { model, tools } = scripted([{ text: 'hi' }]);
+    const { runtime, next } = await runtimeFor(model);
+    const chat = runtime.createStreamTextAgent({
+      name: 'chat',
+      tools: { lookup: tool({ description: 'look up', inputSchema: z.object({ q: z.string() }), execute: async () => 'x' }) },
+      activeTools: ['lookup'],
+    } as any);
+    await chat.run({ prompt: 'go' });
+    await next();
+    expect([...tools[0]!].sort()).toEqual(['lookup', 'view_image']);
   });
 
   it('an attached image is shown on the next step only', async () => {
