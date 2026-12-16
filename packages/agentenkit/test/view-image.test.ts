@@ -87,6 +87,23 @@ describe('view_image', () => {
     expect(JSON.stringify(h.stored)).not.toContain('shown for this step only'); // never stored
   });
 
+  it('images reach the model as file parts, with no deprecation warning', async () => {
+    const g = globalThis as { AI_SDK_LOG_WARNINGS?: unknown };
+    const before = g.AI_SDK_LOG_WARNINGS;
+    const warnings: any[] = [];
+    g.AI_SDK_LOG_WARNINGS = (o: { warnings: any[] }) => warnings.push(...o.warnings);
+    try {
+      const h = await viewImageThread([
+        { calls: [{ id: 'v1', url: 'https://cdn.example/cat.png' }] },
+        { text: 'still a cat' },
+      ]);
+      expect(viewedTurn(h.prompts[2]!)).toEqual(['https://cdn.example/cat.png']);
+      expect(warnings.filter((w) => w.type === 'deprecated')).toEqual([]);
+    } finally {
+      g.AI_SDK_LOG_WARNINGS = before;
+    }
+  });
+
   it('allow opens a link the app vouches for', async () => {
     const h = await viewImageThread(
       [{ calls: [{ id: 'v1', url: 'https://app.example/mockup.png' }] }, { text: 'a mockup' }],
