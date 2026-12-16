@@ -230,6 +230,50 @@ streamed.
 
 See [Run steering](./steering.md) for the server side and the events.
 
+## Sessions
+
+A [session](./sessions.md) is an agent run on its own sub-thread, started by a
+tool of this thread's run. The hook lists them in `sessions` and lets the user
+control them:
+
+```tsx
+const { sessions, stopSession, answerSession, messageSession, loadSessions } = useAgentThread();
+
+{sessions.map((s) => (
+  <div key={s.runId}>
+    {s.name}: {s.state}
+    {s.approvals?.map((a) => (
+      <button key={a.toolCallId} onClick={() => answerSession(s.threadId, a.toolCallId, true)}>
+        Approve {a.toolName}
+      </button>
+    ))}
+    {s.state === 'running' && <button onClick={() => stopSession(s.threadId)}>Stop</button>}
+  </div>
+))}
+```
+
+- `sessions` is read from the `sessions` route when the thread opens, then kept
+  live from `SESSION_STARTED`, `SESSION_COMPLETED` and `SESSION_FAILED`.
+- The `waiting` state and `approvals` come only from the route. Nothing on the
+  main thread says a session waits on an approval, so call `loadSessions()`
+  when you want them fresh (on focus, or on a timer while a session runs).
+  Each control call also re-reads them.
+- `stopSession`, `answerSession` and `messageSession` post to the usual `stop`,
+  `respond` and `steer` routes with the **session's** thread id. They return
+  `false` and set `error` when the call does not go through. Your routes see
+  the session's thread id there: check access with `runtime.mainThreadOf`
+  (see [Who may control a session](./sessions.md#who-may-control-a-session)).
+- To show a session in full, mount a second hook on its thread:
+  `useAgentThread({ initialThreadId: s.threadId, persistence: false })`.
+
+The server needs one more route for the list:
+
+```ts
+// GET /api/agent/sessions?threadId=...
+const sessions = await runtime.listSessions(threadId);
+return Response.json({ sessions });
+```
+
 ## Routes
 
 | Route | Method | Default |
@@ -244,6 +288,7 @@ See [Run steering](./steering.md) for the server side and the events.
 | `history` | GET | `/api/agent/history` |
 | `usage` | GET | `/api/agent/usage` |
 | `threads` | GET | `/api/threads` |
+| `sessions` | GET | `/api/agent/sessions` — params `{ threadId }`, answers `{ sessions }` |
 | `deleteThread` | DELETE | `/api/threads` |
 
 Override any subset. A route is either a path the hook appends its own query to,

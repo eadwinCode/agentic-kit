@@ -107,7 +107,7 @@ it into every new sandbox. Say so on the provider, and the tools tell the
 model the files are back rather than gone:
 
 ```ts
-const sandbox: SandboxProvider = { name: 'clevix', restoresWorkdir: true, create, connect };
+const sandbox: SandboxProvider = { name: 'mycloud', restoresWorkdir: true, create, connect };
 ```
 
 ```go

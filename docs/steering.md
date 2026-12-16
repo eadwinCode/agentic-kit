@@ -189,6 +189,10 @@ Only some parks can step aside. All of these must hold:
 
 A park that cannot step aside works as before.
 
+A tool that waits on a [session](./sessions.md) can use a detached park too:
+`parkOnSession(h, { detachable: true })`. Steering the main thread never
+steers a session; steer the session's own thread instead.
+
 ### What happens
 
 A park steps aside only when a steer message is waiting. Then:

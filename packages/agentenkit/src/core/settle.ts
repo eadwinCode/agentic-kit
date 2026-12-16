@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { afterRunEnds } from './session.js';
 import type { RunFinishInfo, RuntimePorts } from '../ports/runtime.js';
 import type { ExecutionState, UsageTotals } from './types.js';
 import type { RegisteredAgent } from './agent.js';
@@ -99,11 +100,16 @@ export async function settleRun(
   if (!claimed) {
     const rec = await deps.admin.runs.get(runId).catch(() => undefined);
     // No record to claim: settled unclaimed.
-    if (rec === null) return { reached: true, error: await hook() };
+    if (rec === null) {
+      const error = await hook();
+      await afterRunEnds(deps, agent, info, error);
+      return { reached: true, error };
+    }
     return { reached: false }; // settled already, or being settled by someone else
   }
 
   const error = await hook();
+  await afterRunEnds(deps, agent, info, error);
   let markError: unknown;
   for (let attempt = 0; attempt < 3; attempt++) {
     if (attempt > 0) await sleep(attempt * 200);

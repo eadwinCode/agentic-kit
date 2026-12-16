@@ -10,6 +10,7 @@ import { reclaimIfOrphaned } from './reclaim.js';
 import { enqueueJob } from './lease.js';
 import { DuplicateJobError, PRIORITY_LOW } from '../ports/queue.js';
 import { callWithSandboxHook } from './builtin/sandbox.js';
+import { REASON_SESSION, sessionParked } from './session.js';
 import { TOOL_RUN, toolRunOf, type ToolRun } from './builtin/run.js';
 
 export const HITL_TTL_MS = 15 * 60_000;
@@ -333,7 +334,9 @@ export function withHitl(
  *  deliveries of one run: whichever resolves the park first wins, and the
  *  run lock makes the other a no-op. */
 export async function parkForApproval(deps: RuntimePorts, i: ParkInput): Promise<void> {
-  const ttlMs = i.ttlMs && i.ttlMs > 0 ? i.ttlMs : deps.config.hitlTtlMs;
+  const ttlMs = i.ttlMs && i.ttlMs > 0
+    ? i.ttlMs
+    : i.reason === REASON_SESSION ? deps.config.sessionTtlMs : deps.config.hitlTtlMs;
   const expiresAt = new Date(Date.now() + ttlMs).toISOString();
   // Only while the run still owns a going thread (§3.4). A step can park
   // several calls, so the thread may already be WAITING. A run that was
@@ -410,6 +413,8 @@ export async function parkForApproval(deps: RuntimePorts, i: ParkInput): Promise
       );
     }
   }
+  // A session that ended before this park was written left its result.
+  if (i.reason === REASON_SESSION) await sessionParked(deps, i.threadId, i.toolCallId);
 }
 
 /** The pending request behind a WAITING_FOR_INPUT thread, hydrated from the

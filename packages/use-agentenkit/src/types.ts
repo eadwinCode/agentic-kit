@@ -245,6 +245,27 @@ export interface BackgroundJob {
   reason?: string;
 }
 
+/** A session: an agent run on its own sub-thread, started by a tool of this
+ *  thread's run. Open its thread with another `useAgentThread` to show it in
+ *  full. */
+export interface SessionView {
+  name: string;
+  /** The session's own thread. */
+  threadId: string;
+  runId: string;
+  /** The tool call that started it. */
+  toolCallId: string;
+  agent?: string;
+  /** `running`, `waiting` (on an approval), or how it ended: `completed`,
+   *  `failed`, `cancelled`, `timed_out`. `waiting` comes only from the
+   *  sessions route; refresh with `loadSessions`. */
+  state: string;
+  error?: string;
+  /** The approvals it waits on, from the sessions route. Answer one with
+   *  `answerSession`. */
+  approvals?: Array<{ toolCallId: string; toolName: string; arguments?: unknown }>;
+}
+
 /** What the steer route answers. */
 export interface SteerResult {
   accepted: boolean;

@@ -958,7 +958,18 @@ type AgentConfig struct {
 	// SubagentMaxSteps is the step ceiling per subagent run (§2.7).
 	SubagentMaxSteps int
 	// SubagentResultCapChars caps a subagent result handed to the parent.
+	// A session's result is capped the same way.
 	SubagentResultCapChars int
+	// SessionMaxDepth caps how deep sessions go: a session started by a
+	// session is one level deeper. Default 2.
+	SessionMaxDepth int
+	// SessionMaxConcurrent caps the sessions one run has going at a time.
+	// Default 3.
+	SessionMaxConcurrent int
+	// SessionTTL is how long a tool waits for a session when it sets no TTL
+	// of its own. Past it the session is stopped and the tool gets
+	// "timed_out". Default 1 hour.
+	SessionTTL time.Duration
 	// BuiltinToolResultCapChars is the most characters a built-in tool hands
 	// the model in one result: a page's text, a reader's answer. Past it the
 	// text is cut and the result says truncated, so one huge page cannot fill
@@ -1173,6 +1184,9 @@ func mergeConfig(c, d AgentConfig) AgentConfig {
 	orInt(&c.SubagentMaxConcurrent, d.SubagentMaxConcurrent)
 	orInt(&c.SubagentMaxSteps, d.SubagentMaxSteps)
 	orInt(&c.SubagentResultCapChars, d.SubagentResultCapChars)
+	orInt(&c.SessionMaxDepth, d.SessionMaxDepth)
+	orInt(&c.SessionMaxConcurrent, d.SessionMaxConcurrent)
+	orDur(&c.SessionTTL, d.SessionTTL)
 	orInt(&c.BuiltinToolResultCapChars, d.BuiltinToolResultCapChars)
 	orDur(&c.SandboxIdleTTL, d.SandboxIdleTTL)
 	orDur(&c.SandboxMaxLifetime, d.SandboxMaxLifetime)
@@ -1215,6 +1229,9 @@ func DefaultConfig() AgentConfig {
 		SubagentMaxConcurrent:      3,
 		SubagentMaxSteps:           10,
 		SubagentResultCapChars:     8_000,
+		SessionMaxDepth:            2,
+		SessionMaxConcurrent:       3,
+		SessionTTL:                 time.Hour,
 		BuiltinToolResultCapChars:  20_000,
 		SandboxIdleTTL:             30 * time.Minute,
 		SandboxMaxLifetime:         24 * time.Hour,

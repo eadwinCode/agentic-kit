@@ -21,6 +21,9 @@ export interface RunOptions {
    *  results) rather than for a new prompt: no user turn is appended at
    *  dispatch, and the run's first segment takes the inbox. */
   fromInbox?: boolean;
+  /** Link a session's run record to the run that started it. */
+  parentRunId?: string;
+  depth?: number;
 }
 
 /** The §5.1 behavior: heal orphans → billing pre-check (§4) → persist the user
@@ -191,6 +194,7 @@ export async function run(
     const enqueuedAt = new Date();
     await deps.admin.runs.start({
       id: runId, threadId, agent: agent.name, model, state: 'QUEUED', enqueuedAt,
+      ...(opts.parentRunId ? { parentRunId: opts.parentRunId, depth: opts.depth ?? 1 } : {}),
       costBudgetMicros: input.costBudgetMicros ?? 0, maxSteps,
       // What this run was asked to do (§2.9) — without it a dashboard can show
       // that a run was slow but not what it was slow at.

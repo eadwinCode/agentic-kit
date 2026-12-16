@@ -1,6 +1,7 @@
 'use client';
 
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
+import { SessionPane } from './session-pane';
 import {
   formatCost,
   useAgentThread,
@@ -38,8 +39,23 @@ export default function Page() {
     run,
     stop,
     respondToInput,
+    sessions,
+    loadSessions,
+    stopSession,
+    answerSession,
   } = useAgentThread({ onCustom: useCallback((name: string, value: unknown) => onToolOutput(name, value), []) });
   const [prompt, setPrompt] = useState('');
+  // The session open in the side pane, by run id.
+  const [openSession, setOpenSession] = useState<string | null>(null);
+  const shownSession = sessions.find((s) => s.runId === openSession);
+  // Nothing on this thread says a session now waits on an approval, so the
+  // list is re-read every few seconds while any session is live.
+  const liveSessions = sessions.some((s) => s.state === 'running' || s.state === 'waiting');
+  useEffect(() => {
+    if (!liveSessions) return;
+    const t = setInterval(() => void loadSessions(), 4000);
+    return () => clearInterval(t);
+  }, [liveSessions, loadSessions]);
   // What a sandbox command printed, live, by tool call: the built-in bash and
   // code_execution tools send it as tool.output events while they run. Live
   // only, so a reload shows the result, not this.
@@ -297,10 +313,45 @@ export default function Page() {
             );
           })}
 
+        {/* Sessions: agent runs on their own sub-threads. Open one to see
+            its messages, its own subagents and its approvals. */}
+        {sessions.length > 0 && (
+          <div className="sessions">
+            <div className="sessions-head">
+              <span className="usage-label">Sessions</span>
+              <button type="button" onClick={() => void loadSessions()}>Refresh</button>
+            </div>
+            {sessions.map((s) => (
+              <div key={s.runId} className={`session-card ${s.state}${s.runId === openSession ? ' active' : ''}`}>
+                <button type="button" className="session-open" onClick={() => setOpenSession(s.runId)}>
+                  <span className={`dot ${s.state}`} />
+                  <strong>{s.name}</strong>
+                  <span className={`session-state ${s.state}`}>{s.state}</span>
+                  {s.approvals?.length ? <span className="session-asks">{s.approvals.length} approval{s.approvals.length > 1 ? 's' : ''}</span> : null}
+                  <span className="session-go">open ›</span>
+                </button>
+                {s.error && <p className="subagent-error">✕ {s.error}</p>}
+                {s.approvals?.map((a) => (
+                  <div key={a.toolCallId} className="row session-ask">
+                    <span>wants <code>{a.toolName}</code></span>
+                    <button type="button" className="approve" onClick={() => void answerSession(s.threadId, a.toolCallId, true)}>Approve</button>
+                    <button type="button" className="deny" onClick={() => void answerSession(s.threadId, a.toolCallId, false)}>Deny</button>
+                  </div>
+                ))}
+                {(s.state === 'running' || s.state === 'waiting') && (
+                  <button type="button" className="session-stop" onClick={() => void stopSession(s.threadId)}>Stop</button>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+
         {/* Approvals the MAIN agent raised have no subagent to sit under. */}
         {waiting &&
           pendingInputs
-            .filter((req) => !req.agentId)
+            // A tool waiting on a session or a job asks no one: it shows in
+            // the Sessions panel, not as an approval card.
+            .filter((req) => !req.agentId && (!req.reason || req.reason === 'approval'))
             .map((req) => (
               <Approval key={req.toolCallId} req={req} onRespond={respondToInput} />
             ))}
@@ -331,6 +382,9 @@ export default function Page() {
         </button>
       </form>
       </main>
+      {shownSession && (
+        <SessionPane key={shownSession.runId} session={shownSession} onClose={() => setOpenSession(null)} />
+      )}
     </div>
   );
 }

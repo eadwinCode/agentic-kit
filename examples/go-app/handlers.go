@@ -27,6 +27,7 @@ func (a *app) routes(static string) http.Handler {
 	mux.HandleFunc("GET /api/agent/stream", a.stream)
 	mux.HandleFunc("GET /api/agent/history", a.history)
 	mux.HandleFunc("GET /api/agent/usage", a.usage)
+	mux.HandleFunc("GET /api/agent/sessions", a.sessions)
 	// The whole durable log: how the SPA restores custom events from earlier
 	// runs, which the snapshot (active run only) does not carry.
 	mux.HandleFunc("GET /api/agent/events", a.events)
@@ -287,6 +288,25 @@ func (a *app) usage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, u)
+}
+
+// sessions lists the sessions started on a thread: agent runs on their own
+// sub-threads, with the approvals each one waits on.
+func (a *app) sessions(w http.ResponseWriter, r *http.Request) {
+	threadID := r.URL.Query().Get("threadId")
+	if threadID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "threadId is required"})
+		return
+	}
+	list, err := a.rt.ListSessions(r.Context(), threadID, "", nil)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if list == nil {
+		list = []agentenkit.SessionInfo{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sessions": list})
 }
 
 func (a *app) events(w http.ResponseWriter, r *http.Request) {

@@ -41,6 +41,10 @@ import { withToolRun, type ToolRun } from './builtin/run.js';
 import { releaseRunSandbox } from './builtin/sandbox.js';
 import { isPermanentError } from './permanent.js';
 import { runLoop, seedRunLedger, Steering, type LoopOutcome } from './loop.js';
+import {
+  agentLookup, hostLookup, keepTools, listSessions, loadSessionLink, manageSessionsTool, sessionOfPark,
+  endParkedSession, timeOutSession, withSessionNote, type SessionHost,
+} from './session.js';
 import { enqueueJob, Lease, parseLockValue, runLockKey, RunLockLostError } from './lease.js';
 import { activeSegment, closeLostSegment, openSegment, type SegmentStream } from './segment.js';
 import type { StreamEnd } from './stream-events.js';
@@ -131,6 +135,19 @@ async function settleVerdict(
 ): Promise<{ result: unknown; expired: boolean }> {
   const raw = await deps.kv.get(hitlKey(pending.toolCallId));
   if (!raw || steerMarker(raw)) {
+    // A park on a session that ran out of time: the session is stopped, and
+    // the tool runs again with "timed_out", so it can finish its own work.
+    const h = sessionOfPark(pending);
+    if (h && !raw) {
+      const res = await timeOutSession(deps, h, hostLookup(toolRun.sessions));
+      const written = await deps.kv.set(hitlKey(pending.toolCallId), JSON.stringify({ approved: true, payload: res }), {
+        exSeconds: 3600, onlyIfNotExists: true,
+      });
+      // The session's own answer got there first.
+      if (!written) return settleVerdict(deps, threadId, pending, target, signal, state, toolRun);
+      const result = await runApprovedTool(deps, threadId, pending, target, res, signal, state, toolRun);
+      return { result, expired: false };
+    }
     return { result: { responded: false, cancelled: true, reason: 'timeout' }, expired: true };
   }
 
@@ -205,6 +222,11 @@ async function skipPark(deps: RuntimePorts, threadId: string, p: PendingHitl): P
   const cancelled = { cancelled: true, reason };
   await closePark(deps, threadId, p, isApprovalPark(p) ? { denied: true, reason } : cancelled, cancelled);
   await publish(deps, threadId, 'INPUT_EXPIRED', { toolCallId: p.toolCallId, reason: 'steered' });
+  // Nothing waits on a skipped session any more: it is stopped, once its park
+  // is closed, so its end cannot answer the park too. No agent is at hand
+  // here; the stopped run is settled by the late-settle sweep.
+  const skipped = sessionOfPark(p);
+  if (skipped) await endParkedSession(deps, skipped, 'cancelled', reason);
   // The skip marker stays in the answer's key until it lapses: a late answer
   // meets it and is refused.
   await deps.queue.cancel(expiryJobKey(p.toolCallId)).catch((err) => {
@@ -743,7 +765,15 @@ export async function execute(
       // same caps the main agent is checked against (§2.7), and it starts from
       // what the run spent before a park or a retry, so no segment gets a
       // fresh budget.
-      const ledger = await seedRunLedger(deps, threadId, runId);
+      // A session's spend is booked on the main run (see session.ts), so its
+      // caps count the main run's spend and every other session's too.
+      let link = await loadSessionLink(deps, threadId);
+      if (link && link.runId !== runId) link = null;
+      const billingRunId = link ? link.billingRunId : runId;
+      const ledger = link
+        ? await seedRunLedger(deps, link.billingThreadId, link.billingRunId)
+        : await seedRunLedger(deps, threadId, runId);
+      if (link) ledger.billTo = { threadId: link.billingThreadId, agentId: runId!, agentName: link.name };
 
       // Pickup (§2.8): the run has a worker now. A QUEUED thread becomes
       // RUNNING on every home, its record takes the moment work started, and
@@ -810,7 +840,7 @@ export async function execute(
             frames: [],
             tokenBudget,
             costBudgetMicros: costBudget,
-            billingRunId: runId,
+            billingRunId,
             providerOptions,
             abortSignal: abort.signal,
             fenced: () => lease.lost,
@@ -819,17 +849,34 @@ export async function execute(
             state: input.state,
           }
         : null;
+      const agentTools = link?.tools ? keepTools(agent.args.tools ?? {}, link.tools) : (agent.args.tools ?? {});
+      const spawnTool = subCtx ? spawnSubagentTool(subCtx) : null;
       const rawTools: Record<string, any> = {
-        ...withDefaultTools(agent.args.tools ?? {}),
-        ...(subCtx ? { spawnSubagent: spawnSubagentTool(subCtx) } : {}),
+        ...withDefaultTools(agentTools),
+        ...(spawnTool ? { spawnSubagent: spawnTool } : {}),
       };
+      // Sessions: the tools start them through their ToolRun. Once the run
+      // has any, the main agent also gets manageSessions and a note in its
+      // prompt.
+      const sessions: SessionHost = {
+        agent, runId: runId ?? '', model: input.model, link, lock: Promise.resolve(),
+        ...(input.tokenBudget ? { tokenBudget: input.tokenBudget } : {}),
+        ...(input.costBudgetMicros ? { costBudgetMicros: input.costBudgetMicros } : {}),
+        ...(input.providerOptions ? { providerOptions: input.providerOptions } : {}),
+      };
+      sessions.hadSessions = !!runId && (await listSessions(deps, threadId, runId)).length > 0;
+      if (sessions.hadSessions) rawTools.manageSessions = manageSessionsTool(deps, threadId, sessions, input.state);
       // The main agent's own toolset: nothing is waiting on its parks (§2.7).
       // Every tool also sees the run's state (§2.10).
       // Every tool also sees the run's state (§2.10) and can publish its own
       // events on the thread.
       // ...and the run it is part of: its ports, its ledger, its ids.
       const toolRun: ToolRun = {
-        deps, threadId, runId, agentId: null, agentName: agent.name, ledger,
+        deps, threadId, runId, agentId: null, agentName: agent.name, ledger, sessions,
+        ...(billingRunId !== runId ? { billRunId: billingRunId } : {}),
+        ...(spawnTool
+          ? { spawnSubagent: (args: { name: string; instructions: string; model?: string }, opts: object) => spawnTool.execute!(args as any, opts as any) }
+          : {}),
         ...(input.state ? { state: input.state } : {}),
       };
       const tools = withToolRun(
@@ -969,10 +1016,10 @@ export async function execute(
               providerOptions,
               tokenBudget,
               systemFn: userArgs.systemFn,
-              prepareStep: userArgs.prepareStep,
+              prepareStep: runId ? withSessionNote(deps, threadId, sessions, userArgs.prepareStep) : userArgs.prepareStep,
               state: input.state ?? {},
               costBudgetMicros: costBudget,
-              billingRunId: runId,
+              billingRunId,
               modelKey: input.model,
               modelId: wireId(model, input.model),
               agentName: agent.name,
@@ -1543,7 +1590,11 @@ async function expireDetachedParks(deps: RuntimePorts, agent: RegisteredAgent, i
       });
       if (!won) continue; // answered in time, or already timed out
       try {
-        await queueParkResult(deps, threadId, p, 'timed_out', false, null);
+        // A session out of time is stopped, and its call runs again with
+        // "timed_out", like a session that waits in the foreground.
+        const h = sessionOfPark(p);
+        if (h) await queueParkResult(deps, threadId, p, 'finished', true, await timeOutSession(deps, h, agentLookup(agent)));
+        else await queueParkResult(deps, threadId, p, 'timed_out', false, null);
       } catch (err) {
         // The key is given back so a later answer or expiry can land the
         // result. A crash between the two writes can still lose it.

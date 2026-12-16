@@ -39,6 +39,9 @@ export interface AgentRoutes {
   usage: Route<{ threadId: string }>;
   /** GET → { threads: ThreadListItem[] } */
   threads: string;
+  /** GET → { sessions: SessionView[] }: the sessions started on a thread
+   *  (`runtime.listSessions(threadId)` on the server). */
+  sessions: Route<{ threadId: string }>;
   /** DELETE — remove a thread and everything under it */
   deleteThread: Route<{ threadId: string }>;
 }
@@ -54,6 +57,7 @@ export const defaultRoutes: AgentRoutes = {
   history: '/api/agent/history',
   usage: '/api/agent/usage',
   threads: '/api/threads',
+  sessions: '/api/agent/sessions',
   deleteThread: '/api/threads',
 };
 
@@ -78,6 +82,10 @@ export interface ActivityLabels {
   requestDenied: string;
   subagentWorking: string;
   subagentCompleted: string;
+  /** A tool started a session on its own sub-thread. */
+  sessionWorking: string;
+  /** `stopSession`, `answerSession` or `messageSession` did not go through. */
+  sessionActionFailed: string;
   completed: string;
   stopped: string;
   failed: string;
@@ -118,6 +126,8 @@ export const defaultLabels: ActivityLabels = {
   requestDenied: 'Request denied',
   subagentWorking: 'Subagent working',
   subagentCompleted: 'Subagent completed',
+  sessionWorking: 'Session working',
+  sessionActionFailed: 'Could not reach the session',
   completed: 'Completed',
   stopped: 'Stopped',
   failed: 'Failed',

@@ -2,6 +2,7 @@ import type { RuntimePorts } from '../../ports/runtime.js';
 import type { AgentRunState } from '../state.js';
 import { TOOL_USE_PREFIX, type NewUsage } from '../types.js';
 import { recordCall, type RunLedger } from '../usage.js';
+import { withSessionCall } from '../session.js';
 
 /** What a tool call knows about the run it is part of, beyond `state`: the
  *  run's own ports (its storage is bound to the run's state, so a tenant's
@@ -20,6 +21,13 @@ export interface ToolRun {
   state?: AgentRunState;
   /** Told the sandbox a call used, for `afterSandboxCall`. Set per call. */
   onSandbox?: (sandbox: import('../../ports/sandbox.js').Sandbox) => void;
+  /** The run tool spend is booked on, when it is not `runId`: a session's
+   *  spend goes on the main run. */
+  billRunId?: string;
+  /** Starts and controls sessions; absent outside a run. */
+  sessions?: import('../session.js').SessionHost;
+  /** Starts subagents (`spawnSubagent`); absent when the agent has them off. */
+  spawnSubagent?: (args: { name: string; instructions: string; model?: string }, opts: object) => Promise<unknown>;
 }
 
 /** Where a tool call's options carry its ToolRun. A symbol, so it never
@@ -36,7 +44,8 @@ export function withToolRun(tools: Record<string, any>, run: ToolRun): Record<st
         ? {
             ...t,
             execute: (args: unknown, opts: object) =>
-              t.execute(args, { ...opts, threadId: run.threadId, runId: run.runId, [TOOL_RUN]: run }),
+              withSessionCall(run, opts, (o) =>
+                t.execute(args, { ...o, threadId: run.threadId, runId: run.runId, [TOOL_RUN]: run })),
           }
         : t;
   }
@@ -53,7 +62,7 @@ export function toolRunOf(opts: unknown): ToolRun | undefined {
 export async function recordToolUsage(run: ToolRun, usage: Omit<NewUsage, 'runId' | 'agentId' | 'agentName'>) {
   const row: NewUsage = {
     ...usage,
-    ...(run.runId ? { runId: run.runId } : {}),
+    ...(run.billRunId ?? run.runId ? { runId: run.billRunId ?? run.runId } : {}),
     agentId: run.agentId,
     ...(run.agentName ? { agentName: run.agentName } : {}),
   };
@@ -83,4 +92,18 @@ export function toolUseRow(
     outcome: 'finished',
     providerMetadata: { tool, adapter, uses, ...(seconds !== undefined ? { seconds } : {}) },
   };
+}
+
+/** Start a nested subagent from a tool's code, the same way the built-in
+ *  spawnSubagent tool does: on this thread, inside this call, with the same
+ *  model choice, caps, billing and events. Returns what the built-in tool
+ *  gives the model: `{ agentId, result }` or `{ agentId, error }`. The agent
+ *  needs subagents turned on. */
+export async function spawnSubagent(
+  opts: unknown,
+  req: { name: string; instructions: string; model?: string },
+): Promise<unknown> {
+  const run = toolRunOf(opts);
+  if (!run?.spawnSubagent) throw new Error('agentenkit: spawnSubagent needs an agent with subagents turned on');
+  return run.spawnSubagent(req, opts as object);
 }

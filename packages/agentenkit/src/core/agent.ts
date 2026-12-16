@@ -35,6 +35,9 @@ export interface RegisteredAgent {
   };
   /** The user's generation args — spread first, platform keys last (§3.1). */
   args: Record<string, any>;
+  /** Finds the agents registered beside this one, by name: a session may run
+   *  another agent. Absent outside a runtime. */
+  lookup?: AgentLookup;
 }
 
 /** Normalize the delegation config: `false`/`undefined` = off; `true` = defaults. */
@@ -86,6 +89,7 @@ export function createStreamTextAgent(
 function registered(scope: ScopeFn, agent: RegisteredAgent, agents?: Map<string, RegisteredAgent>): AgentHandle {
   agents?.set(agent.name, agent);
   const lookup: AgentLookup = (name) => agents?.get(name) ?? (name === agent.name ? agent : null);
+  agent.lookup = lookup;
   return createHandle(scope, agent, lookup);
 }
 

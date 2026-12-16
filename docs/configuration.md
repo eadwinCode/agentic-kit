@@ -77,6 +77,14 @@ start from `DefaultConfig()` to keep them on.
 | `subagentMaxSteps` | `10` | Model round trips per child. |
 | `subagentResultCapChars` | `8000` | Characters of a child's result handed to the parent. |
 
+### Sessions
+
+| Setting | Default | Meaning |
+| :--- | ---: | :--- |
+| `sessionMaxDepth` | `2` | How deep sessions go. Go: `SessionMaxDepth`. |
+| `sessionMaxConcurrent` | `3` | Sessions one run has going at a time. Go: `SessionMaxConcurrent`. |
+| `sessionTtlMs` | `3600000` (1 h) | How long a tool waits on a session when it sets no TTL. Go: `SessionTTL`. See [Sessions](./sessions.md). |
+
 ### Built-in tools
 
 | Setting | Default | Meaning |

@@ -1,0 +1,136 @@
+import { useState } from 'react';
+import { useAgentThread, type SessionView } from 'use-agentenkit';
+
+const live = (state: string) => state === 'running' || state === 'waiting';
+
+/** One session, opened on its own sub-thread. It is a second useAgentThread
+ *  bound to the session's thread, so everything the main page shows for a
+ *  thread works here too: the session's messages, its own subagents, the
+ *  approvals it waits on, stopping it and sending it a message. */
+export function SessionPane({ session, onClose }: { session: SessionView; onClose: () => void }) {
+  const {
+    entries,
+    agentState,
+    activity,
+    historyLoading,
+    pendingInputs,
+    subagents,
+    queuedMessages,
+    respondToInput,
+    steer,
+    stop,
+  } = useAgentThread({
+    initialThreadId: session.threadId,
+    // Not the page's thread: keep it out of the URL and the thread list.
+    persistence: false,
+    loadThreadsOnMount: false,
+    threadsRefreshMs: false,
+  });
+  const [text, setText] = useState('');
+  const [interrupt, setInterrupt] = useState(false);
+  const running = agentState === 'QUEUED' || agentState === 'RUNNING' || agentState === 'WAITING_FOR_INPUT';
+
+  const send = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!text.trim()) return;
+    void steer(text.trim(), { interrupt });
+    setText('');
+  };
+
+  return (
+    <aside className="session-pane" aria-label={`Session ${session.name}`}>
+      <div className="session-pane-head">
+        <div>
+          <strong>{session.name}</strong>
+          <span className={`session-state ${session.state}`}>{session.state}</span>
+          <code className="session-thread">{session.threadId}</code>
+        </div>
+        <div className="row">
+          {running && (
+            <button type="button" className="deny" onClick={() => void stop()}>
+              Stop
+            </button>
+          )}
+          <button type="button" onClick={onClose} aria-label="Close session">
+            ✕
+          </button>
+        </div>
+      </div>
+
+      {running && (
+        <p className="session-activity">
+          <span className={`dot ${agentState.toLowerCase()}`} /> {activity.label}
+          {activity.detail ? ` · ${activity.detail}` : ''}
+        </p>
+      )}
+
+      <div className="session-body">
+        {historyLoading && <p className="empty">Loading session…</p>}
+        {entries.map((e) =>
+          e.kind === 'tool' ? (
+            <p key={e.id} className="tool">{e.text}</p>
+          ) : e.kind === 'reasoning' ? null : (
+            <div key={e.id} className={`message ${e.role}`}>
+              <span className="message-role">{e.role === 'user' ? 'Brief' : 'Session'}</span>
+              <div className="bubble">{e.text}</div>
+            </div>
+          ),
+        )}
+
+        {/* The session's own subagents: a session is a full agent run, so it
+            can hand work to subagents like the main agent does. */}
+        {subagents.length > 0 && (
+          <div className="session-subagents">
+            <span className="usage-label">Subagents of this session</span>
+            {subagents.map((s) => (
+              <details key={s.agentId} className={`subagent ${s.status.toLowerCase()}`} open={s.status !== 'COMPLETED'}>
+                <summary>
+                  <span className={`dot ${s.status.toLowerCase()}`} /> {s.name} · {s.status.toLowerCase()}
+                </summary>
+                {s.text && <pre>{s.text}</pre>}
+                {s.error && <p className="subagent-error">✕ {s.error}</p>}
+              </details>
+            ))}
+          </div>
+        )}
+
+        {agentState === 'WAITING_FOR_INPUT' &&
+          pendingInputs
+            .filter((r) => !r.reason || r.reason === 'approval')
+            .map((r) => (
+              <div key={r.toolCallId} className="hitl">
+                <p>
+                  ⏸ the session asks to run <code>{r.toolName}</code>
+                  {r.agentName ? <> (its subagent <strong>{r.agentName}</strong>)</> : null}
+                </p>
+                <pre>{JSON.stringify(r.arguments, null, 2).slice(0, 400)}</pre>
+                <div className="row">
+                  <button className="approve" onClick={() => void respondToInput(r.toolCallId, true)}>
+                    Approve
+                  </button>
+                  <button className="deny" onClick={() => void respondToInput(r.toolCallId, false)}>
+                    Deny
+                  </button>
+                </div>
+              </div>
+            ))}
+
+        {queuedMessages.map((m) => (
+          <p key={m.messageId} className="tool">✉ queued for the session: {m.text}</p>
+        ))}
+      </div>
+
+      {live(session.state) && running && (
+        <form className="session-composer" onSubmit={send}>
+          <input value={text} onChange={(e) => setText(e.target.value)} placeholder="Message this session…" />
+          <label title="Cut its current step and read this now">
+            <input type="checkbox" checked={interrupt} onChange={(e) => setInterrupt(e.target.checked)} /> interrupt
+          </label>
+          <button type="submit" className="send" disabled={!text.trim()}>
+            Send
+          </button>
+        </form>
+      )}
+    </aside>
+  );
+}

@@ -624,6 +624,20 @@ export interface AgentCore {
    *  ticket to carry it on. */
   listThreads(state?: AgentRunState): Promise<ThreadDTO[]>;
 
+  /** The sessions started on a thread, oldest first, with the approvals each
+   *  one waits on. Absent `runId` lists every run's. */
+  listSessions(
+    threadId: string,
+    runId?: string,
+    state?: AgentRunState,
+  ): Promise<import('../core/session.js').SessionInfo[]>;
+
+  /** The main thread a thread belongs to: itself, or for a session's
+   *  sub-thread the top thread its sessions started from. Session threads are
+   *  made by the kit, so your app's own access table has never seen them:
+   *  check a session thread's access against this thread instead. */
+  mainThreadOf(threadId: string, state?: AgentRunState): Promise<string>;
+
   /** One call for UIs / history routes: thread + messages + recent events. */
   getThreadSnapshot(threadId: string, state?: AgentRunState): Promise<ThreadSnapshot | null>;
 

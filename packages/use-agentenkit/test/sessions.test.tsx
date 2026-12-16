@@ -1,0 +1,102 @@
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
+import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
+import { mergeSessions, useAgentThread } from '../src/useAgentThread.js';
+import type { FetchLike } from '../src/config.js';
+import type { SessionView, ThreadSnapshot } from '../src/types.js';
+import { harness } from './helpers.js';
+
+// Sessions: agent runs on their own sub-threads, started by a tool of this
+// thread's run.
+
+afterEach(() => {
+  cleanup();
+  window.localStorage.clear();
+});
+
+beforeEach(() => {
+  window.history.replaceState({}, '', 'http://localhost/');
+});
+
+const running: ThreadSnapshot = {
+  thread: { id: 't1', state: 'WAITING_FOR_INPUT' },
+  messages: [{ id: 'm1', role: 'user', content: 'build the page', agentId: null }],
+  runs: [{ id: 'r1', agent: 'chat', depth: 0, state: 'WAITING_FOR_INPUT', startedAt: '2026-12-16T10:00:00Z' }],
+  lastEventSeq: 4,
+  activeEvents: [],
+};
+
+async function mount(listed: SessionView[] = []) {
+  const h = harness({ snapshot: running });
+  const inner = h.config.fetch!;
+  const fetch: FetchLike = async (input, init) => {
+    if (String(input).includes('/api/agent/sessions')) {
+      h.calls.push({ url: String(input), init });
+      return new Response(JSON.stringify({ sessions: listed }), { headers: { 'Content-Type': 'application/json' } });
+    }
+    return inner(input, init);
+  };
+  const view = renderHook(() => useAgentThread({ initialThreadId: 't1', ...h.config, fetch }));
+  await waitFor(() => expect(view.result.current.historyLoading).toBe(false));
+  return { ...h, view };
+}
+
+const bodyOf = (calls: Array<{ url: string; init?: RequestInit }>, part: string) =>
+  JSON.parse(String(calls.filter((c) => c.url.includes(part)).at(-1)!.init!.body));
+
+describe('sessions', () => {
+  it('reads the sessions with their approvals when the thread opens', async () => {
+    const { view } = await mount([{
+      name: 'hero:design', threadId: 's1', runId: 'sr1', toolCallId: 'c1', state: 'waiting',
+      approvals: [{ toolCallId: 'a1', toolName: 'deploy' }],
+    }]);
+    await waitFor(() => expect(view.result.current.sessions).toHaveLength(1));
+    const s = view.result.current.sessions[0]!;
+    expect(s.state).toBe('waiting');
+    expect(s.approvals?.[0]?.toolName).toBe('deploy');
+  });
+
+  it('keeps the list live from SESSION_* events', async () => {
+    const { view, emit } = await mount();
+    act(() => {
+      emit({ seq: 5, type: 'SESSION_STARTED', payload: { toolCallId: 'c1', threadId: 's1', runId: 'sr1', name: 'hero:design', agent: 'chat', depth: 1, parentRunId: 'r1' } });
+    });
+    await waitFor(() => expect(view.result.current.sessions.map((s) => s.state)).toEqual(['running']));
+    expect(view.result.current.activity.detail).toBe('hero:design');
+    act(() => {
+      emit({ seq: 6, type: 'SESSION_FAILED', payload: { toolCallId: 'c1', threadId: 's1', runId: 'sr1', name: 'hero:design', state: 'cancelled', error: '' } });
+    });
+    await waitFor(() => expect(view.result.current.sessions.map((s) => s.state)).toEqual(['cancelled']));
+  });
+
+  it("stops, answers and messages a session on the session's own thread", async () => {
+    const { view, calls } = await mount();
+    await act(async () => {
+      expect(await view.result.current.stopSession('s1')).toBe(true);
+    });
+    expect(bodyOf(calls, '/api/agent/control')).toEqual({ threadId: 's1' });
+
+    await act(async () => {
+      await view.result.current.answerSession('s1', 'a1', true);
+    });
+    expect(bodyOf(calls, '/api/agent/respond')).toMatchObject({ threadId: 's1', toolCallId: 'a1', approved: true });
+
+    await act(async () => {
+      await view.result.current.messageSession('s1', 'use the blue theme', { interrupt: true });
+    });
+    expect(bodyOf(calls, '/api/agent/steer')).toMatchObject({ threadId: 's1', prompt: 'use the blue theme', mode: 'interrupt' });
+  });
+});
+
+describe('mergeSessions', () => {
+  const s = (runId: string, state: string): SessionView => ({ name: runId, threadId: `t-${runId}`, runId, toolCallId: `c-${runId}`, state });
+
+  it('keeps a session a live event added after the list was read', () => {
+    const merged = mergeSessions([s('a', 'running'), s('b', 'running')], [s('a', 'waiting')]);
+    expect(merged.map((x) => [x.runId, x.state])).toEqual([['a', 'waiting'], ['b', 'running']]);
+  });
+
+  it('does not undo an end an event already showed', () => {
+    const merged = mergeSessions([s('a', 'completed')], [s('a', 'running')]);
+    expect(merged[0]!.state).toBe('completed');
+  });
+});

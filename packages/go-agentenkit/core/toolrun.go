@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sync"
 
 	"github.com/eadwinCode/agentic-kit/packages/go-agentenkit/ports"
@@ -25,6 +26,41 @@ type ToolRun struct {
 	Ledger    *RunLedger
 	// State is the run's state (§2.10), for adapters that pick per tenant.
 	State ports.AgentRunState
+
+	// billRunID is the run tool spend is booked on, when it is not RunID: a
+	// session's spend goes on the main run.
+	billRunID string
+	// sessions starts and controls sessions; nil outside a run.
+	sessions *sessionHost
+	// sub starts subagents (SpawnSubagent); nil when the agent has them off.
+	sub *SubagentCtx
+}
+
+// SpawnSubagent starts a nested subagent from a tool's code, the same way
+// the built-in spawnSubagent tool does: on this thread, inside this call,
+// with the same model choice, caps, billing and events. It returns the
+// subagent's result as the built-in tool would give it to the model: a JSON
+// object with agentId and result, or agentId and error.
+//
+// The agent needs subagents turned on (StreamTextAgentSpec.Subagents).
+func (t ToolRun) SpawnSubagent(ctx context.Context, req SubagentRequest) (string, error) {
+	if t.sub == nil {
+		return "", errors.New("agentenkit: SpawnSubagent needs an agent with subagents turned on")
+	}
+	return spawnSubagent(ctx, t.sub, spawnInput{Name: req.Name, Instructions: req.Instructions, Model: req.Model})
+}
+
+// SubagentRequest is what SpawnSubagent needs: the same fields the model
+// gives the built-in tool.
+type SubagentRequest struct {
+	// Name is the subagent's name, or the profile to use when the agent has
+	// profiles.
+	Name string
+	// Instructions are the subagent's brief.
+	Instructions string
+	// Model is a model registry key. Ignored when Name is a profile, whose
+	// model always wins; empty keeps the subagents config's model.
+	Model string
 }
 
 type toolRunKey struct{}
@@ -54,9 +90,12 @@ func WithToolRun(tools []ports.Tool, run ToolRun) []ports.Tool {
 		name := t.Name
 		wrapped := t
 		wrapped.Execute = func(ctx context.Context, input json.RawMessage) (string, error) {
-			return callWithSandboxHook(ContextWithToolRun(ctx, run), run, name, func(ctx context.Context) (string, error) {
+			ctx, box := contextWithSessionCall(ctx)
+			output, err := callWithSandboxHook(ContextWithToolRun(ctx, run), run, name, func(ctx context.Context) (string, error) {
 				return inner(ctx, input)
 			})
+			afterSessionCall(ctx, run, box, output, err)
+			return output, err
 		}
 		out = append(out, wrapped)
 	}
@@ -115,6 +154,9 @@ func callWithSandboxHook(ctx context.Context, run ToolRun, name string, call fun
 // there is one, so it counts against the run's caps, else stored on its own.
 func RecordToolUsage(ctx context.Context, run ToolRun, u ports.NewUsage) ports.NewUsage {
 	u.RunID = run.RunID
+	if run.billRunID != "" {
+		u.RunID = run.billRunID
+	}
 	u.AgentID = run.AgentID
 	u.AgentName = run.AgentName
 	if run.Ledger != nil {

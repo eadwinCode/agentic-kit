@@ -40,7 +40,9 @@ export class QStashQueue implements Queue {
   constructor(private readonly client: QStashLike, private readonly opts: QStashQueueOptions) {}
 
   async enqueue(job: RunJob, opts?: EnqueueOptions): Promise<void> {
-    const dedupe = opts?.key ? { deduplicationId: opts.key } : {};
+    // QStash refuses a deduplication id with a ':' in it, and the platform's
+    // keys have one ("hitl-resume:<id>"), so it is swapped for '_'.
+    const dedupe = opts?.key ? { deduplicationId: dedupeId(opts.key) } : {};
     // A delayed job goes out as a published message rather than a queued one:
     // QStash rejects Upstash-Delay on enqueue. The trade is that this one
     // message skips the queue's flow control — acceptable for the things that
@@ -65,4 +67,9 @@ export class QStashQueue implements Queue {
   async stats(): Promise<QueueStats> {
     throw new UnsupportedError('QStashQueue.stats');
   }
+}
+
+/** A job key as QStash takes it for a deduplication id: no ':'. */
+export function dedupeId(key: string): string {
+  return key.replaceAll(':', '_');
 }

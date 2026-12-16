@@ -52,13 +52,24 @@ func IsActive(state ports.ExecutionState) bool {
 // does the rest, and the job dispatches back to THIS handle. The worker that
 // picks the job up moves the thread to RUNNING.
 func Run(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgent, input ports.RunInput) (ports.RunResult, error) {
-	return run(ctx, deps, agent, input, false)
+	return run(ctx, deps, agent, input, runOptions{})
+}
+
+// runOptions are run's own options, beyond what a caller sends.
+type runOptions struct {
+	// fromInbox starts a run that answers what waits in the inbox.
+	fromInbox bool
+	// parentRunID and depth link a session's run record to the run that
+	// started it.
+	parentRunID string
+	depth       int
 }
 
 // run is Run. fromInbox starts a run that answers what waits in the thread's
 // inbox (see inboxLook): it has no prompt of its own, so no user turn is
 // appended at dispatch; its segment start takes the inbox instead.
-func run(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgent, input ports.RunInput, fromInbox bool) (result ports.RunResult, runErr error) {
+func run(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgent, input ports.RunInput, opts runOptions) (result ports.RunResult, runErr error) {
+	fromInbox := opts.fromInbox
 	if fromInbox {
 		input.Prompt, input.Attachments, input.EditMessageID, input.IfActive = "", nil, "", ""
 	}
@@ -264,6 +275,7 @@ func run(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgent, i
 		ID: runID, ThreadID: threadID, Agent: agent.Name, Model: model,
 		State: ports.StateQueued, EnqueuedAt: &enqueuedAt,
 		CostBudgetMicros: input.CostBudgetMicros, MaxSteps: maxSteps,
+		ParentRunID: opts.parentRunID, Depth: opts.depth,
 	}
 	start := &ports.ThreadStart{RunID: runID, Agent: agent.Name, Model: model, At: enqueuedAt}
 	if deps.Config.RecordPayloads {

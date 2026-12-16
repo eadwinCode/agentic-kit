@@ -12,6 +12,9 @@ import {
   LocalSandbox,
   markRequiresConfirmation,
   PageReader,
+  parkOnSession,
+  sessionResultOf,
+  startSession,
   pricing,
   PrismaStorage,
   QStashQueue,
@@ -185,6 +188,34 @@ const sandboxTools = sandbox
     })
   : {};
 
+// A session: one page section handed to an agent on its own thread. The tool
+// starts it, parks on it, and runs again with its result. The session may
+// only email (behind an approval), so its approval shows on its own thread.
+const buildSection = tool({
+  description:
+    'Hand one section of a web page to a helper that works on its own thread, and wait for its HTML. ' +
+    'Use it once per section.',
+  inputSchema: z.object({
+    section: z.string().describe('The section name, e.g. "hero"'),
+    brief: z.string().describe('What the section must say and show'),
+  }),
+  execute: async ({ section, brief }, opts) => {
+    const res = sessionResultOf(opts);
+    if (res) return { section, built: res.state === 'completed', state: res.state, html: res.text, error: res.error };
+    const h = await startSession(opts, {
+      name: `${section}:design`,
+      instructions:
+        `Write the HTML for the "${section}" section of a page. Brief: ${brief}. ` +
+        'First hand the copywriting to a subagent with spawnSubagent (ask it for a headline and two lines of text), ' +
+        'then write the HTML with that copy. Answer with the HTML only.',
+      // Its own tools. spawnSubagent comes on top: the chat agent has
+      // subagents turned on, so its sessions can delegate too.
+      tools: ['sendEmail', 'web_search', 'web_fetch'],
+    });
+    throw parkOnSession(h, { detachable: true });
+  },
+});
+
 /** Registered agent handles (§4). The worker dispatches queue jobs back to
  *  these by name (`RunJob.agent`). */
 export const chat = runtime.createStreamTextAgent({
@@ -194,7 +225,8 @@ export const chat = runtime.createStreamTextAgent({
     'You are a helpful assistant. For anything current or that you are unsure of, search the web with ' +
     'web_search, then open the most useful results with web_fetch, passing the result id and a prompt that ' +
     'says what you need from the page. Cite the pages you used. For a research task with several parts, ' +
-    'hand each part to a subagent with spawnSubagent.' +
+    'hand each part to a subagent with spawnSubagent. To build a web page, call buildSection once per ' +
+    'section.' +
     (sandbox
       ? ' You also have a sandbox, a separate machine kept for this conversation: run Python with ' +
         'code_execution to calculate or chart things, use bash for shell commands, and text_editor to ' +
@@ -207,7 +239,7 @@ export const chat = runtime.createStreamTextAgent({
   // children as well: a researcher subagent searches and reads on its own,
   // billed to the same run, and every subagent shares the thread's sandbox.
   subagents: { tools: { sendEmail, ...webTools, ...sandboxTools } },
-  tools: { sendEmail, ...webTools, ...sandboxTools },
+  tools: { sendEmail, buildSection, ...webTools, ...sandboxTools },
 });
 
 /** Local dev without QStash cloud: when INLINE_WORKER=1, the run route

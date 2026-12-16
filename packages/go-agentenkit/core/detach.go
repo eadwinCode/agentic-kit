@@ -65,6 +65,12 @@ func skipPark(ctx context.Context, deps ports.RuntimePorts, threadID string, p P
 	if _, err := Publish(ctx, deps, threadID, "INPUT_EXPIRED", map[string]any{"toolCallId": p.ToolCallID, "reason": "steered"}); err != nil {
 		return err
 	}
+	// Nothing waits on a skipped session any more: it is stopped, once its
+	// park is closed, so its end cannot answer the park too. No agent is at
+	// hand here; the stopped run is settled by the late-settle sweep.
+	if h, ok := sessionOfPark(p); ok {
+		endParkedSession(ctx, deps, h, SessionCancelled, steeredReason, nil)
+	}
 	// The skip marker stays in HitlKey until it lapses: an answer that read
 	// the park as open a moment ago must still lose its write, and be refused.
 	if err := deps.Queue.Cancel(ctx, expiryJobKey(p.ToolCallID)); err != nil {
@@ -233,7 +239,14 @@ func expireDetachedParks(ctx context.Context, deps ports.RuntimePorts, agent *Re
 		if !won {
 			continue
 		}
-		if err := queueParkResult(ctx, deps, threadID, p, parkTimedOut, false, nil); err != nil {
+		status, approved, payload := parkTimedOut, false, json.RawMessage(nil)
+		if h, ok := sessionOfPark(p); ok {
+			// A session out of time is stopped, and its call runs again with
+			// "timed_out", like a session that waits in the foreground.
+			status, approved = parkFinished, true
+			payload = MarshalPayload(timeOutSession(ctx, deps, h, agent.lookupOrSelf))
+		}
+		if err := queueParkResult(ctx, deps, threadID, p, status, approved, payload); err != nil {
 			log.Warn("detached park's timeout not queued; trying again in a minute", "toolCall", p.ToolCallID, "err", err)
 			if err := EnqueueJob(ctx, deps, input.job(agent.Name, ports.JobExpiry), &ports.EnqueueOptions{
 				Delay: time.Minute, Key: expiryJobKey(p.ToolCallID), Priority: ports.PriorityLow,

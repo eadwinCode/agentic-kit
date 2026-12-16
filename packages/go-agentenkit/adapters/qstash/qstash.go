@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/eadwinCode/agentic-kit/packages/go-agentenkit/ports"
@@ -106,7 +107,9 @@ func (q *Queue) Enqueue(ctx context.Context, job ports.RunJob, opts *ports.Enque
 	// minutes, not for as long as the message waits, so a key reused after
 	// that goes out again; every caller treats a second delivery as a no-op.
 	if opts != nil && opts.Key != "" {
-		req.Header.Set("Upstash-Deduplication-Id", opts.Key)
+		// QStash refuses a deduplication id with a ':' in it, and the
+		// platform's keys have one ("hitl-resume:<id>").
+		req.Header.Set("Upstash-Deduplication-Id", strings.ReplaceAll(opts.Key, ":", "_"))
 	}
 	res, err := q.client.HTTP.Do(req)
 	if err != nil {

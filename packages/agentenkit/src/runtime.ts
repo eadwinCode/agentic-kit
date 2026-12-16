@@ -1,4 +1,5 @@
 import { setApprovalMode, threadApprovalMode } from './core/approval.js';
+import { isSessionThread, listAllSessions, mainThreadOf } from './core/session.js';
 import type { ApprovalMode } from './core/types.js';
 import type { AgentEvent } from './core/types.js';
 import { resolveConfig } from './core/types.js';
@@ -150,7 +151,16 @@ export async function setupAgentCore(opts: RuntimeOptions): Promise<AgentCore> {
     // Reads take the run state too (§2.10). A run carries it on its ticket,
     // but a read has no ticket to carry — so a tenant-scoped Storage would see
     // an empty context here and either return nothing or, worse, everything.
-    listThreads: (state) => scope(state).storage.threads.list(),
+    // Session threads (sub-threads a tool started) are left out: reach them
+    // through their main thread with listSessions.
+    listThreads: async (state) => {
+      const deps = scope(state);
+      const all = await deps.storage.threads.list();
+      const sub = await Promise.all(all.map((t) => isSessionThread(deps, t.id)));
+      return all.filter((_, i) => !sub[i]);
+    },
+    listSessions: (threadId, runId, state) => listAllSessions(scope(state), threadId, runId),
+    mainThreadOf: (threadId, state) => mainThreadOf(scope(state), threadId),
 
     deleteThread: (threadId: string, state) => deleteThread(scope(state), threadId),
 
