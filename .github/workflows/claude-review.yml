@@ -11,7 +11,8 @@ concurrency:
 
 jobs:
   review:
-    runs-on: ubuntu-latest
+    # The self-hosted runners on the Mac when CI_RUNNER is set, like ci.yml.
+    runs-on: ${{ github.event.pull_request.head.repo.full_name == github.repository && vars.CI_RUNNER || 'ubuntu-latest' }}
     # Read the code, and post comments on the pull request. The job's own
     # GITHUB_TOKEN does the posting, so no GitHub App or id-token is needed.
     permissions:

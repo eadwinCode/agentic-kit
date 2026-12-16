@@ -11,10 +11,14 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# Pull requests from this repo run on the self-hosted runners on the Mac when
+# the repo variable CI_RUNNER is set (see landing-page-builder deploy/ci-runner).
+# Pull requests from forks and pushes to main stay on GitHub's machines. Delete
+# the variable to move pull requests back to GitHub.
 jobs:
   release-scripts:
     name: release scripts
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.CI_RUNNER || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
       - name: Test Go release tagging
@@ -22,7 +26,7 @@ jobs:
 
   packages:
     name: packages (bun ${{ matrix.bun }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.CI_RUNNER || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -63,6 +67,9 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: ${{ matrix.bun }}
+          # Self-hosted runners skip uploading Bun to GitHub's cache: over a
+          # home connection that upload is slower than downloading Bun again.
+          no-cache: ${{ runner.environment == 'self-hosted' }}
 
       - name: Install
         run: bun install --frozen-lockfile
@@ -84,13 +91,14 @@ jobs:
 
   example:
     name: example app
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.CI_RUNNER || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
 
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
+          no-cache: ${{ runner.environment == 'self-hosted' }}
 
       - name: Install
         run: bun install --frozen-lockfile
@@ -120,7 +128,7 @@ jobs:
 
   go:
     name: go-agentenkit (go ${{ matrix.go }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.CI_RUNNER || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -159,6 +167,8 @@ jobs:
         with:
           go-version: ${{ matrix.go }}
           cache-dependency-path: packages/go-agentenkit/go.sum
+          # Self-hosted runners keep Go's caches on local disk.
+          cache: ${{ runner.environment == 'github-hosted' }}
 
       - name: Format
         run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
