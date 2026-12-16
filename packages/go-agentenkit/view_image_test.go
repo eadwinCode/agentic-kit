@@ -30,12 +30,28 @@ func viewedTurn(params provider.GenerateParams) []string {
 	return urls
 }
 
-func viewImageThread(t *testing.T, opts agentenkit.BuiltinToolOptions, second ...step) (*builtinHarness, string) {
+// toolCount is how many of the tools a call was offered have this name.
+func toolCount(params provider.GenerateParams, name string) int {
+	n := 0
+	for _, td := range params.Tools {
+		if td.Name == name {
+			n++
+		}
+	}
+	return n
+}
+
+// viewImageThread runs two turns: the user attaches a cat, then asks about
+// it again. With opts, the agent brings its own view_image built with them;
+// with nil, it has no tools of its own and gets the default one.
+func viewImageThread(t *testing.T, opts *agentenkit.BuiltinToolOptions, second ...step) (*builtinHarness, string) {
 	t.Helper()
 	h := builtinRuntime(t, scripted(append([]step{{text: "a cat"}}, second...)...), ports.BuiltinToolPorts{}, nil)
-	chat := h.rt.CreateStreamTextAgent(agentenkit.StreamTextAgentSpec{
-		Name: "chat", Tools: h.builtin(t, []string{"view_image"}, opts),
-	})
+	spec := agentenkit.StreamTextAgentSpec{Name: "chat"}
+	if opts != nil {
+		spec.Tools = h.builtin(t, []string{"view_image"}, *opts)
+	}
+	chat := h.rt.CreateStreamTextAgent(spec)
 	first := h.run(t, chat, agentenkit.RunInput{
 		Prompt: "what is this?", Attachments: []agentenkit.Attachment{{URL: "https://cdn.example/cat.png"}},
 	})
@@ -45,8 +61,55 @@ func viewImageThread(t *testing.T, opts agentenkit.BuiltinToolOptions, second ..
 	return h, first.ThreadID
 }
 
+func TestViewImage_EveryAgentHasItByDefault(t *testing.T) {
+	h, _ := viewImageThread(t, nil, step{text: "a cat again"})
+	mustEqual(t, toolCount(h.model.Params()[0], "view_image"), 1, "an agent with no tools of its own")
+}
+
+func TestViewImage_ASubagentHasItByDefault(t *testing.T) {
+	h := makeRuntime(t, scripted(
+		step{calls: []call{{"s1", "spawnSubagent", `{"name":"researcher","instructions":"find it"}`}}},
+		step{text: "child: found"},
+		step{text: "parent: done"},
+	), noCaching)
+	chat := h.rt.CreateStreamTextAgent(agentenkit.StreamTextAgentSpec{
+		Name: "chat", Model: "gpt-4o",
+		Subagents: &agentenkit.SubagentsConfig{Profiles: map[string]agentenkit.SubagentProfile{
+			"researcher": {Description: "finds facts", System: "You research."},
+		}},
+	})
+	h.run(t, chat, agentenkit.RunInput{Prompt: "go"})
+	h.handleNext(t)
+	mustEqual(t, toolCount(h.model.Params()[1], "view_image"), 1, "the child's call, from a profile with no tools")
+}
+
+func TestViewImage_ASubagentUsesItsParentAgentsOwnViewImage(t *testing.T) {
+	h := builtinRuntime(t, scripted(
+		step{calls: []call{{"s1", "spawnSubagent", `{"name":"researcher","instructions":"look at the mockup"}`}}},
+		// the child opens a link only the parent's Allow approves
+		step{calls: []call{{"v1", "view_image", `{"url":"https://app.example/mockup.png"}`}}},
+		step{text: "child: a mockup"},
+		step{text: "parent: done"},
+	), ports.BuiltinToolPorts{}, nil)
+	chat := h.rt.CreateStreamTextAgent(agentenkit.StreamTextAgentSpec{
+		Name: "chat", Model: "gpt-4o",
+		Tools: h.builtin(t, []string{"view_image"}, agentenkit.BuiltinToolOptions{ViewImage: agentenkit.ViewImageOptions{
+			Allow: func(_ context.Context, _ core.ToolRun, url string) (bool, error) {
+				return url == "https://app.example/mockup.png", nil
+			},
+		}}),
+		Subagents: &agentenkit.SubagentsConfig{Profiles: map[string]agentenkit.SubagentProfile{
+			"researcher": {Description: "finds facts", System: "You research."},
+		}},
+	})
+	ran := h.run(t, chat, agentenkit.RunInput{Prompt: "go"})
+	h.handleNext(t)
+	mustEqual(t, toolCount(h.model.Params()[1], "view_image"), 1, "the child has one view_image")
+	mustJSON(t, h.toolResult(t, ran.ThreadID, "v1"), map[string]any{"ok": true, "viewing": "https://app.example/mockup.png"}, "the parent's Allow opens it")
+}
+
 func TestViewImage_AnAttachedImageIsShownOnTheNextStepOnly(t *testing.T) {
-	h, threadID := viewImageThread(t, agentenkit.BuiltinToolOptions{},
+	h, threadID := viewImageThread(t, nil,
 		step{calls: []call{{"v1", "view_image", `{"url":"https://cdn.example/cat.png"}`}}},
 		step{calls: []call{{"v2", "view_image", `{"url":"https://evil.example/x.png"}`}}},
 		step{text: "still a cat"},
@@ -72,11 +135,12 @@ func TestViewImage_AllowOpensALinkTheAppVouchesFor(t *testing.T) {
 			return run.ThreadID != "" && url == "https://app.example/mockup.png", nil
 		},
 	}}
-	h, _ := viewImageThread(t, opts,
+	h, _ := viewImageThread(t, &opts,
 		step{calls: []call{{"v1", "view_image", `{"url":"https://app.example/mockup.png"}`}}},
 		step{text: "a mockup"},
 	)
 	mustEqual(t, strings.Join(viewedTurn(h.model.Params()[2]), ","), "https://app.example/mockup.png", "the app's link opens")
+	mustEqual(t, toolCount(h.model.Params()[2], "view_image"), 1, "the agent's own one, in place of the default")
 }
 
 func TestViewImage_OnlyResultsAfterTheLastAssistantTurnCount(t *testing.T) {

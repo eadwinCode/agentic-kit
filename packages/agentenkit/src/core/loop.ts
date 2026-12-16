@@ -134,6 +134,11 @@ export async function executeStep(
     // summary. The SDK refuses them in `messages` unless told otherwise.
     allowSystemInMessages: true,
     tools: call.tools,
+    // Every agent has view_image; an app's own activeTools list must not hide
+    // it. Go has no such option.
+    ...(Array.isArray(userArgs.activeTools) && call.tools?.view_image && !userArgs.activeTools.includes('view_image')
+      ? { activeTools: [...userArgs.activeTools, 'view_image'] }
+      : {}),
     abortSignal: call.abortSignal,
     stopWhen: isStepCount(1), // the loop owns continuation
     ...(hoistSystem || system === undefined ? {} : { instructions: system }),

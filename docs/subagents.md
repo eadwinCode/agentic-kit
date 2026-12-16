@@ -45,6 +45,11 @@ The built-in [web tools](./web-tools.md) work in children too: pass
 `runtime.builtinTools([...])` under `subagents.tools`, and a researcher child
 searches and reads pages on its own, billed to the parent's run.
 
+Every child also has [`view_image`](./context-and-tokens.md#images), with no
+setup, so it can look again at an image the user attached. A child without
+its own `view_image` gets the parent agent's, so an `allow` set there opens the
+same links in the child.
+
 ## Named profiles
 
 The default child is a generalist with one persona and the shared tools.

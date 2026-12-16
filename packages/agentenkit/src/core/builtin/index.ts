@@ -82,6 +82,22 @@ export function buildBuiltinTools(
   return out;
 }
 
+/** The view_image every agent gets unless it brings its own; built once. It
+ *  needs no port, and opens only images the user attached. */
+let defaultViewImage: Tool | undefined;
+
+/** An agent's tools with view_image added, as every agent has it: the main
+ *  agent and each nested run. A tool of the agent's own with that name
+ *  (`builtinTools(['view_image'], { viewImage: { allow } })`, say) is kept in
+ *  its place. `inherited` is the one to add instead of the default: a nested
+ *  run gets its parent agent's own view_image, so it opens the same links.
+ *  The Go package does the same. */
+export function withDefaultTools<T extends Record<string, unknown>>(tools: T, inherited?: unknown): T {
+  if (Object.hasOwn(tools, 'view_image')) return tools;
+  defaultViewImage ??= buildBuiltinTools({}, ['view_image']).view_image!;
+  return { ...tools, view_image: inherited ?? defaultViewImage };
+}
+
 export { BUILTIN_TOOL_DEFINITIONS, BUILTIN_TOOL_NAMES, type BuiltinToolName } from './definitions.js';
 export type { WebFetchOptions, WebSearchOptions } from './web.js';
 export type { ViewImageOptions } from './image.js';

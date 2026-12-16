@@ -7,13 +7,16 @@ import { MemoryAdminStore } from '../src/admin/memory.js';
 import { MemoryBus, MemoryKv, MemoryQueue, MemoryStorage } from '../src/adapters/memory.js';
 import { withViewedImages } from '../src/core/images.js';
 import { resolveConfig } from '../src/core/types.js';
+import { tool } from 'ai';
+import { z } from 'zod';
 import type { BuiltinToolOptions } from '../src/core/builtin/index.js';
 
 // view_image. The same cases run in the Go package (view_image_test.go).
 
 interface Step {
   text?: string;
-  calls?: Array<{ id: string; url: string }>;
+  /** A view_image call by default; `name` and `args` script any other. */
+  calls?: Array<{ id: string; url?: string; name?: string; args?: unknown }>;
 }
 
 /** The images a call was shown by view_image, empty when none. */
@@ -24,21 +27,24 @@ function viewedTurn(prompt: any[]): string[] {
   return last.content.slice(1).map((p: any) => String(p.image ?? p.data));
 }
 
-async function viewImageThread(second: Step[], options: BuiltinToolOptions = {}) {
-  const steps: Step[] = [{ text: 'a cat' }, ...second];
+/** A model that answers from a script, in call order, and keeps each call's
+ *  prompt and the names of the tools it was offered. */
+function scripted(steps: Step[]) {
   const prompts: any[][] = [];
+  const tools: string[][] = [];
   const model = new MockLanguageModelV1({
     provider: 'mock',
     modelId: 'mock-view',
-    doStream: async ({ prompt }: any) => {
+    doStream: async ({ prompt, mode }: any) => {
       prompts.push(prompt);
+      tools.push((mode?.tools ?? []).map((t: { name: string }) => t.name));
       const s = steps[Math.min(prompts.length - 1, steps.length - 1)]!;
       const chunks: LanguageModelV1StreamPart[] = [];
       if (s.text) chunks.push({ type: 'text-delta', textDelta: s.text });
       for (const c of s.calls ?? []) {
         chunks.push({
-          type: 'tool-call', toolCallType: 'function', toolCallId: c.id, toolName: 'view_image',
-          args: JSON.stringify({ url: c.url }),
+          type: 'tool-call', toolCallType: 'function', toolCallId: c.id, toolName: c.name ?? 'view_image',
+          args: JSON.stringify(c.args ?? { url: c.url }),
         });
       }
       chunks.push({
@@ -48,6 +54,10 @@ async function viewImageThread(second: Step[], options: BuiltinToolOptions = {})
       return { stream: simulateReadableStream({ chunks }), rawCall: { rawPrompt: null, rawSettings: {} } };
     },
   });
+  return { model, prompts, tools };
+}
+
+async function runtimeFor(model: MockLanguageModelV1) {
   const storage = new MemoryStorage();
   const queue = new MemoryQueue();
   const runtime = await setupAgentCore({
@@ -56,7 +66,21 @@ async function viewImageThread(second: Step[], options: BuiltinToolOptions = {})
     config: resolveConfig({ stopPollMs: 5, runRetryBackoffMs: 0, promptCaching: false }),
   });
   const next = async () => runtime.worker.handleJob(queue.items.shift()!);
-  const chat = runtime.createStreamTextAgent({ name: 'chat', tools: runtime.builtinTools(['view_image'], options) });
+  return { runtime, storage, next };
+}
+
+/** How many of a call's tools have this name. */
+const count = (names: string[], name: string) => names.filter((n) => n === name).length;
+
+/** Two turns: the user attaches a cat, then asks about it again. With
+ *  `options`, the agent brings its own view_image built with them; without,
+ *  it has no tools of its own and gets the default one. */
+async function viewImageThread(second: Step[], options?: BuiltinToolOptions) {
+  const { model, prompts, tools } = scripted([{ text: 'a cat' }, ...second]);
+  const { runtime, storage, next } = await runtimeFor(model);
+  const chat = runtime.createStreamTextAgent({
+    name: 'chat', ...(options ? { tools: runtime.builtinTools(['view_image'], options) } : {}),
+  });
   const first = await chat.run({ prompt: 'what is this?', attachments: [{ url: 'https://cdn.example/cat.png' }] });
   await next();
   await chat.run({ threadId: first.threadId, prompt: 'look at the cat again' });
@@ -70,10 +94,67 @@ async function viewImageThread(second: Step[], options: BuiltinToolOptions = {})
     }
     return undefined;
   };
-  return { prompts, stored, toolResult };
+  return { prompts, tools, stored, toolResult };
 }
 
 describe('view_image', () => {
+  it('every agent has view_image by default', async () => {
+    const h = await viewImageThread([{ text: 'a cat again' }]);
+    expect(count(h.tools[0]!, 'view_image')).toBe(1); // an agent with no tools of its own
+  });
+
+  it('a subagent has view_image by default', async () => {
+    const { model, tools } = scripted([
+      { calls: [{ id: 's1', name: 'spawnSubagent', args: { name: 'researcher', instructions: 'find it' } }] },
+      { text: 'child: found' },
+      { text: 'parent: done' },
+    ]);
+    const { runtime, next } = await runtimeFor(model);
+    const chat = runtime.createStreamTextAgent({
+      name: 'chat', model: 'gpt-4o', subagents: { profiles: { researcher: { description: 'finds facts', system: 'You research.' } } },
+    });
+    await chat.run({ prompt: 'go' });
+    await next();
+    expect(count(tools[1]!, 'view_image')).toBe(1); // the child's call, from a profile with no tools
+  });
+
+  it('a subagent uses its parent agent\'s own view_image', async () => {
+    const { model, tools } = scripted([
+      { calls: [{ id: 's1', name: 'spawnSubagent', args: { name: 'researcher', instructions: 'look at the mockup' } }] },
+      { calls: [{ id: 'v1', url: 'https://app.example/mockup.png' }] }, // the child opens a link only the parent's allow approves
+      { text: 'child: a mockup' },
+      { text: 'parent: done' },
+    ]);
+    const { runtime, storage, next } = await runtimeFor(model);
+    const chat = runtime.createStreamTextAgent({
+      name: 'chat', model: 'gpt-4o',
+      tools: runtime.builtinTools(['view_image'], {
+        viewImage: { allow: (url) => url === 'https://app.example/mockup.png' },
+      }),
+      subagents: { profiles: { researcher: { description: 'finds facts', system: 'You research.' } } },
+    });
+    const ran = await chat.run({ prompt: 'go' });
+    await next();
+    expect(count(tools[1]!, 'view_image')).toBe(1);
+    const results = (storage.messages.store.get(ran.threadId) ?? [])
+      .flatMap((m) => (Array.isArray(m.content) ? (m.content as any[]) : []))
+      .filter((p) => p.type === 'tool-result' && p.toolCallId === 'v1');
+    expect(results.map((p) => p.result)).toEqual([{ ok: true, viewing: 'https://app.example/mockup.png' }]);
+  });
+
+  it('an app\'s activeTools list does not hide view_image', async () => {
+    const { model, tools } = scripted([{ text: 'hi' }]);
+    const { runtime, next } = await runtimeFor(model);
+    const chat = runtime.createStreamTextAgent({
+      name: 'chat',
+      tools: { lookup: tool({ description: 'look up', inputSchema: z.object({ q: z.string() }), execute: async () => 'x' }) },
+      activeTools: ['lookup'],
+    } as any);
+    await chat.run({ prompt: 'go' });
+    await next();
+    expect([...tools[0]!].sort()).toEqual(['lookup', 'view_image']);
+  });
+
   it('an attached image is shown on the next step only', async () => {
     const h = await viewImageThread([
       { calls: [{ id: 'v1', url: 'https://cdn.example/cat.png' }] },
@@ -110,6 +191,7 @@ describe('view_image', () => {
       { viewImage: { allow: (url, run) => !!run.threadId && url === 'https://app.example/mockup.png' } },
     );
     expect(viewedTurn(h.prompts[2]!)).toEqual(['https://app.example/mockup.png']);
+    expect(count(h.tools[2]!, 'view_image')).toBe(1); // the agent's own one, in place of the default
   });
 
   it('only results after the last assistant turn count', () => {
