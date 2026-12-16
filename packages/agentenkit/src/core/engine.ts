@@ -47,6 +47,7 @@ import type { StreamEnd } from './stream-events.js';
 import { closeOpenParks, closePark } from './stop.js';
 import { dropInterrupt, loadInbox, staleClaim, steerDecision, type InboxItem, takeInbox, unqueueMessages, type TakeContext } from './inbox.js';
 import { run } from './run.js';
+import { withDefaultTools } from './builtin/index.js';
 import { callOnFinish, isTerminal, runBill, settleEndedRun, settleRun } from './settle.js';
 import { DuplicateJobError, PRIORITY_LOW } from '../ports/queue.js';
 
@@ -780,8 +781,9 @@ export async function execute(
       // From here on the segment does work, and says so on its own stream.
       seg = await openSegment(deps, threadId, runId);
 
-      // Platform-owned toolset: HITL (§2.5) over the user's set; spawnSubagent
-      // added ONLY when the spec opts in (§2.7). rawTools keeps the real
+      // Platform-owned toolset: HITL (§2.5) over the user's set, plus
+      // view_image, which every agent has; spawnSubagent added ONLY when the
+      // spec opts in (§2.7). rawTools keeps the real
       // implementations — the resolved park executes the approved tool.
       const sub = agent.spec.subagents
         ? agent.spec.subagents === true
@@ -818,7 +820,7 @@ export async function execute(
           }
         : null;
       const rawTools: Record<string, any> = {
-        ...(agent.args.tools ?? {}),
+        ...withDefaultTools(agent.args.tools ?? {}),
         ...(subCtx ? { spawnSubagent: spawnSubagentTool(subCtx) } : {}),
       };
       // The main agent's own toolset: nothing is waiting on its parks (§2.7).

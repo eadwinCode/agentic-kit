@@ -5,6 +5,8 @@ import (
 	"embed"
 	"encoding/json"
 	"fmt"
+	"slices"
+	"sync"
 
 	"github.com/zendev-sh/goai"
 
@@ -119,4 +121,27 @@ func BuildBuiltinTools(tp ports.BuiltinToolPorts, names []string, opts BuiltinTo
 		}))
 	}
 	return out, nil
+}
+
+// defaultViewImage is the view_image every agent gets unless it brings its
+// own; built once. It needs no port, and opens only images the user
+// attached.
+var defaultViewImage = sync.OnceValue(func() ports.Tool {
+	tools, err := BuildBuiltinTools(ports.BuiltinToolPorts{}, []string{viewImageTool}, BuiltinToolOptions{})
+	if err != nil {
+		panic(err) // view_image needs no port, so this cannot fail
+	}
+	return tools[0]
+})
+
+// withDefaultTools is an agent's tools with view_image added, as every agent
+// has it: the main agent and each nested run. A tool of the agent's own with
+// that name (BuiltinTools with ViewImageOptions.Allow, say) is kept in its
+// place. The caller's slice is not changed. The TypeScript package does the
+// same.
+func withDefaultTools(tools []ports.Tool) []ports.Tool {
+	if findTool(tools, viewImageTool) != nil {
+		return tools
+	}
+	return append(slices.Clone(tools), defaultViewImage())
 }

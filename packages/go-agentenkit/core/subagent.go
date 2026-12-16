@@ -150,15 +150,16 @@ func profileFor(sctx *SubagentCtx, name string) *ports.SubagentProfile {
 }
 
 // nestedRawTools is the unwrapped toolset a nested run owns: its profile's
-// when it has one, the shared delegation tools otherwise. The resolved park
-// executes the approved tool from here.
+// when it has one, the shared delegation tools otherwise, with view_image,
+// which every agent has. The resolved park executes the approved tool from
+// here.
 func nestedRawTools(sctx *SubagentCtx, d *ports.NestedDescriptor) []ports.Tool {
 	if d != nil {
 		if p := profileFor(sctx, d.Name); p != nil {
-			return p.Tools
+			return withDefaultTools(p.Tools)
 		}
 	}
-	return sctx.Sub.Tools
+	return withDefaultTools(sctx.Sub.Tools)
 }
 
 // nestedModelName picks the child's model. A profile's model always wins:
@@ -370,9 +371,10 @@ func closeNested(ctx context.Context, sctx *SubagentCtx, run *ports.RunRecord, o
 }
 
 // nestedTools is the toolset a nested run sees (§2.7): the delegation
-// config's extra tools, HITL-wrapped exactly like the parent's, plus nesting
-// while depth allows. Default is spawnSubagent alone; destructive tools reach
-// a child only when a workflow grants them.
+// config's extra tools, HITL-wrapped exactly like the parent's, plus
+// view_image and nesting while depth allows. Default is view_image and
+// spawnSubagent alone; destructive tools reach a child only when a workflow
+// grants them.
 func nestedTools(sctx *SubagentCtx, d ports.NestedDescriptor, frames []HitlFrame) []ports.Tool {
 	child := *sctx
 	child.Depth = d.Depth

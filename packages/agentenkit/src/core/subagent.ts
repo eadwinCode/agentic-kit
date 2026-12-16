@@ -20,6 +20,7 @@ import { withToolTimeout } from './steplimit.js';
 import { markPromptCaching } from './cache.js';
 import { promptHistory, promptMessages, repairDanglingToolCalls } from './messages.js';
 import { trimOldImages } from './images.js';
+import { withDefaultTools } from './builtin/index.js';
 import { runLoop, type LoopOutcome, type RunLedger } from './loop.js';
 import { compactContext, compactionLine, historyTokens } from './context.js';
 
@@ -138,10 +139,10 @@ function profileFor(ctx: SubagentCtx, name: string | undefined): SubagentProfile
 }
 
 /** The unwrapped toolset a nested run owns: its profile's when it has one,
- *  the shared delegation tools otherwise. The resolved park executes the
- *  approved tool from here. */
+ *  the shared delegation tools otherwise, with view_image, which every agent
+ *  has. The resolved park executes the approved tool from here. */
 export function nestedRawTools(ctx: SubagentCtx, d: NestedDescriptor | undefined): Record<string, any> {
-  return ((d && profileFor(ctx, d.name)?.tools) ?? ctx.sub.tools ?? {}) as Record<string, any>;
+  return withDefaultTools(((d && profileFor(ctx, d.name)?.tools) ?? ctx.sub.tools ?? {}) as Record<string, any>);
 }
 
 /** The child's model. A profile's model always wins: the app chose it, and a
@@ -356,9 +357,9 @@ export async function closeNested(
 }
 
 /** The toolset a nested run sees (§2.7): the delegation config's extra tools,
- *  HITL-wrapped exactly like the parent's, plus nesting while depth allows.
- *  Default is `spawnSubagent` alone — destructive tools reach a child only
- *  when a workflow grants them. */
+ *  HITL-wrapped exactly like the parent's, plus view_image and nesting while
+ *  depth allows. Default is `view_image` and `spawnSubagent` alone —
+ *  destructive tools reach a child only when a workflow grants them. */
 function nestedTools(
   ctx: SubagentCtx,
   d: NestedDescriptor,

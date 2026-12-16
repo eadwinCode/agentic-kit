@@ -90,13 +90,16 @@ keep their images.
 config: { keepImageTurns: 1 } // Go: AgentConfig{KeepImageTurns: 1}
 ```
 
-Give the agent the built-in `view_image` tool so it can look at an older image
-again when it needs to. It takes the link from the line, and the image is shown
-on the model's next call only, as a user turn added to that one prompt and
-never stored. If the run stops before that call, the image shows on the first
-call of the next run. It opens images a user attached anywhere in the thread; `allow`
-(Go: `ViewImageOptions.Allow`) can open other links your app vouches for, such
-as images it made. Leave it out for a model that cannot read images.
+Every agent has the built-in `view_image` tool, the main agent and each
+subagent alike, with nothing to set up, so it can look at an older image again
+when it needs to. It takes the link from the line, and the image is shown on
+the model's next call only, as a user turn added to that one prompt and never
+stored. If the run stops before that call, the image shows on the first call of
+the next run. It opens images a user attached anywhere in the thread.
+
+To open other links your app vouches for, such as images it made, give the
+agent its own `view_image` with `allow` (Go: `ViewImageOptions.Allow`). It
+takes the place of the default one:
 
 ```ts
 tools: { ...runtime.builtinTools(['view_image'], {

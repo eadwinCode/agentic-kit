@@ -1037,8 +1037,9 @@ func Execute(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 	// From here on the segment does work, and says so on its own stream.
 	seg = OpenSegment(ctx, deps, threadID, runID)
 
-	// Platform-owned toolset: HITL (§2.5) over the user's set; spawnSubagent
-	// added ONLY when the spec opts in (§2.7). rawTools keeps the real
+	// Platform-owned toolset: HITL (§2.5) over the user's set, plus
+	// view_image, which every agent has; spawnSubagent added ONLY when the
+	// spec opts in (§2.7). rawTools keeps the real
 	// implementations: the resolved park executes the approved tool.
 	// Parks raised during this segment wait here until the step that raised
 	// them is saved (see ParkBox).
@@ -1054,7 +1055,7 @@ func Execute(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 			ProviderOptions: providerOptions, Aborted: aborted, Fenced: lease.Lost, Parks: parks, State: input.State,
 		}
 	}
-	rawTools := slices.Clone(agent.Args.Tools)
+	rawTools := slices.Clone(withDefaultTools(agent.Args.Tools))
 	if subCtx != nil {
 		rawTools = append(rawTools, SpawnSubagentTool(subCtx))
 	}
