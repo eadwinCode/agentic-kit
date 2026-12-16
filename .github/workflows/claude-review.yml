@@ -1,0 +1,63 @@
+name: Claude review
+
+on:
+  pull_request:
+    types: [opened, synchronize]
+
+# A new push to the same pull request cancels the review still in flight.
+concurrency:
+  group: claude-review-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    # Read the code, and post comments on the pull request. The job's own
+    # GITHUB_TOKEN does the posting, so no GitHub App or id-token is needed.
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      # The action skips pull requests from forks (its default), and only
+      # runs for authors with write access to this repo.
+      - uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          prompt: |
+            REPO: ${{ github.repository }}
+            PR NUMBER: ${{ github.event.pull_request.number }}
+
+            Review this pull request. The PR branch is already checked out in
+            the current folder. Run `gh pr diff` to see the change.
+
+            This repo is agentic-kit, an agent runtime with two versions that
+            must behave the same: Go in packages/go-agentenkit and TypeScript
+            in packages/agentenkit. There is also a React hook in
+            packages/use-agentenkit and example apps in examples/.
+
+            Look for:
+            1. Bugs: wrong logic, missed edge cases, races, leaks, bad error
+               handling.
+            2. Go/TS parity gaps: a change to one runtime that the other one
+               does not have, or where the two now behave differently. Name
+               the file in the other runtime that needs the same change.
+            3. Missing tests: new or changed behaviour with no test, in
+               either runtime.
+
+            Only report real problems you are fairly sure of. Skip style
+            nits. If you find nothing, say so in one line.
+
+            Write in plain, simple English: short words, short sentences.
+
+            Use `mcp__github_inline_comment__create_inline_comment` (with
+            `confirmed: true`) for a problem on a specific line. Use
+            `gh pr comment` once for a short summary. Only post GitHub
+            comments; don't send the review as a chat message.
+
+          claude_args: |
+            --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*)"
