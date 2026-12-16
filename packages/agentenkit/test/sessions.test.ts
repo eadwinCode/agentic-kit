@@ -386,8 +386,12 @@ describe('session fixes', () => {
     await r.chat.run({ threadId: ran.threadId, prompt: 'deploy too' });
     await r.drain();
     expect((await r.chat.stop(ran.threadId)).accepted).toBe(true);
+    const asked = r.prompts.length;
     await r.drain();
     expect(await r.state(s!.threadId)).toBe('CANCELLED');
+    // The stopped session's report does not start the main thread again.
+    expect(await r.state(ran.threadId)).toBe('CANCELLED');
+    expect(r.prompts.length).toBe(asked);
   });
 
   it('sessionMaxConcurrent counts the whole thread', async () => {

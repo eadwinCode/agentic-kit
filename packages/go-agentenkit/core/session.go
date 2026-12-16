@@ -734,10 +734,9 @@ func sessionParked(ctx context.Context, deps ports.RuntimePorts, threadID, toolC
 // reportSession tells the main thread a session ended, as a message: queued
 // for its running run, or a new run when it has none.
 func reportSession(ctx context.Context, deps ports.RuntimePorts, link *sessionLink, res SessionResult, lookup func(string) *RegisteredAgent) {
-	// A main run the user stopped, or that failed, is not started again by
-	// a report: its sessions were stopped with it.
-	if rec, err := deps.Admin.Runs().Get(ctx, link.ParentRunID); err == nil && rec != nil &&
-		(rec.State == ports.StateCancelled || rec.State == ports.StateFailed) {
+	// A main thread the user stopped, or whose run failed, is not started
+	// again by a report: its sessions were stopped with it.
+	if mainStopped(ctx, deps, link) {
 		return
 	}
 	won, err := deps.Kv.Set(ctx, sessionDoneKey(link.RunID)+":report", "1", ports.SetOptions{Expiry: sessionKeyTTL, OnlyIfNotExists: true})
@@ -1123,6 +1122,10 @@ type sessionResume struct {
 // task does). Nil when the thread is not a session's. A non-empty reason is
 // a refusal.
 func prepareSessionResume(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgent, threadID string) (*sessionResume, string, string, error) {
+	// Most threads are not sessions: the marker is one cheap read.
+	if is, err := IsSessionThread(ctx, deps, threadID); err != nil || !is {
+		return nil, "", "", err
+	}
 	link, err := loadSessionLink(ctx, deps, threadID)
 	if err != nil || link == nil {
 		return nil, "", "", err
@@ -1214,9 +1217,8 @@ func reportToMainTool(deps ports.RuntimePorts, threadID string, link *sessionLin
 			if !slices.Contains(SessionStatuses, status) {
 				return jsonString(map[string]any{"sent": false, "error": "status must be one of " + strings.Join(SessionStatuses, ", ")}), nil
 			}
-			if rec, err := deps.Admin.Runs().Get(ctx, link.ParentRunID); err == nil && rec != nil &&
-				(rec.State == ports.StateCancelled || rec.State == ports.StateFailed) {
-				return jsonString(map[string]any{"sent": false, "error": "The main run was stopped; nothing was sent"}), nil
+			if mainStopped(ctx, deps, link) {
+				return jsonString(map[string]any{"sent": false, "error": "The main thread was stopped; nothing was sent"}), nil
 			}
 			var agent *RegisteredAgent
 			if lookup != nil {
@@ -1248,4 +1250,16 @@ func reportToMainTool(deps ports.RuntimePorts, threadID string, link *sessionLin
 			}
 			return jsonString(map[string]any{"sent": true, "woke": true}), nil
 		}))
+}
+
+// mainStopped says whether the session's main thread was stopped or failed:
+// its own state now, or the run that started the session. Then nothing from
+// the session may start the main thread again.
+func mainStopped(ctx context.Context, deps ports.RuntimePorts, link *sessionLink) bool {
+	if th, err := deps.Storage.Threads.Get(ctx, link.ParentThreadID); err == nil && th != nil &&
+		(th.State == ports.StateCancelled || th.State == ports.StateFailed) {
+		return true
+	}
+	rec, err := deps.Admin.Runs().Get(ctx, link.ParentRunID)
+	return err == nil && rec != nil && (rec.State == ports.StateCancelled || rec.State == ports.StateFailed)
 }

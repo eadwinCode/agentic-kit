@@ -121,8 +121,8 @@ reportToMain({ status?: 'done' | 'waiting' | 'working' | 'problem' | 'question',
 - The main thread gets a user message that starts with `[session status]`,
   delivered like the first report: queued into its run, or starting one.
 - The main thread also gets a `SESSION_STATUS` event.
-- Nothing is sent once the main run that started the session was stopped or
-  failed.
+- Nothing is sent once the main thread was stopped or its run failed, so a
+  stopped main thread is never started again by a session.
 - Only a session gets this tool. A main thread does not.
 
 The other way, main thread to session, is `manageSessions` `message` (see

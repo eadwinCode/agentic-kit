@@ -529,8 +529,7 @@ export async function sessionParked(deps: RuntimePorts, threadId: string, toolCa
 async function reportSession(deps: RuntimePorts, link: SessionLink, res: SessionResult, lookup?: AgentLookup) {
   // A main run the user stopped, or that failed, is not started again by a
   // report: its sessions were stopped with it.
-  const parent = await deps.admin.runs.get(link.parentRunId).catch(() => null);
-  if (parent && (parent.state === 'CANCELLED' || parent.state === 'FAILED')) return;
+  if (await mainStopped(deps, link)) return;
   const won = await deps.kv.set(`${sessionDoneKey(link.runId)}:report`, '1', {
     exSeconds: SESSION_KEY_TTL_SECONDS, onlyIfNotExists: true,
   });
@@ -787,6 +786,8 @@ export async function prepareSessionResume(
   agent: RegisteredAgent,
   threadId: string,
 ): Promise<SessionResume | { reason: 'session_closed' | 'session_limit'; error: string } | null> {
+  // Most threads are not sessions: the marker is one cheap read.
+  if (!(await isSessionThread(deps, threadId))) return null;
   const link = await loadSessionLink(deps, threadId);
   if (!link) return null;
   // A main run the user stopped, or that failed, stopped its sessions on
@@ -853,9 +854,8 @@ export function reportToMainTool(deps: RuntimePorts, threadId: string, link: Ses
       const text = input.text?.trim();
       if (!text) return { sent: false, error: 'text is empty' };
       const status = input.status ?? 'working';
-      const parent = await deps.admin.runs.get(link.parentRunId).catch(() => null);
-      if (parent && (parent.state === 'CANCELLED' || parent.state === 'FAILED')) {
-        return { sent: false, error: 'The main run was stopped; nothing was sent' };
+      if (await mainStopped(deps, link)) {
+        return { sent: false, error: 'The main thread was stopped; nothing was sent' };
       }
       const agent = lookup(link.parentAgent);
       if (!agent) return { sent: false, error: "The main thread's agent is not registered here" };
@@ -871,4 +871,15 @@ export function reportToMainTool(deps: RuntimePorts, threadId: string, link: Ses
       return { sent: true, ...(r.steered ? { queued: true } : { woke: true }) };
     },
   } as any);
+}
+
+/** Whether the session's main thread was stopped or failed: its own state
+ *  now, or the run that started the session. Then nothing from the session
+ *  may start the main thread again. */
+async function mainStopped(deps: RuntimePorts, link: SessionLink): Promise<boolean> {
+  const stopped = (s?: string) => s === 'CANCELLED' || s === 'FAILED';
+  const thread = await deps.storage.threads.get(link.parentThreadId).catch(() => null);
+  if (stopped(thread?.state)) return true;
+  const parent = await deps.admin.runs.get(link.parentRunId).catch(() => null);
+  return stopped(parent?.state);
 }

@@ -726,8 +726,12 @@ func TestSession_StopTheMainThreadStopsEarlierSessions(t *testing.T) {
 	if stop, err := chat.Stop(h.ctx, ran.ThreadID, nil); err != nil || !stop.Accepted {
 		t.Fatalf("stop: %v %+v", err, stop)
 	}
+	asked := len(model.Params())
 	h.drain(t)
 	mustEqual(t, h.thread(t, s.ThreadID).State, agentenkit.StateCancelled, "the earlier run's session stopped")
+	// The stopped session's report does not start the main thread again.
+	mustEqual(t, h.thread(t, ran.ThreadID).State, agentenkit.StateCancelled, "the main thread stays stopped")
+	mustEqual(t, len(model.Params()), asked, "no new main run")
 }
 
 // SessionMaxConcurrent counts the whole thread.
