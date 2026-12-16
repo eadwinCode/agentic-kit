@@ -332,6 +332,35 @@ describe('session fixes', () => {
     expect(msgs.some((m) => m.role === 'user' && JSON.stringify(m.content).includes('[session status]'))).toBe(true);
   });
 
+  it('reportToMain refuses an empty text or an unknown status, and sends nothing', async () => {
+    const r = await setup([
+      calls('c1', 'design'), text('started it'),
+      calls('r1', 'reportToMain', { text: '   ' }),
+      calls('r2', 'reportToMain', { status: 'nope', text: 'x' }),
+      text('v1'), text('noted'),
+    ]);
+    const ran = await r.chat.run({ prompt: 'go' });
+    await r.drain();
+    expect(r.events(ran.threadId, 'SESSION_STATUS')).toHaveLength(0);
+    expect(JSON.stringify(r.prompts[3])).toContain('text is empty');
+  });
+
+  it('carrying a session on is refused past sessionMaxConcurrent', async () => {
+    const r = await setup([
+      calls('c1', 'design'), text('started it'), // main
+      text('v1'), // session A ends
+      calls('c2', 'design'), text('noted'), // the report wakes main: it starts B
+      calls('s1', 'deploy'), // session B waits
+    ], { config: { sessionMaxConcurrent: 1 } });
+    const ran = await r.chat.run({ prompt: 'go' });
+    await r.drain();
+    const list = await r.sessions(ran.threadId);
+    expect(list.map((s) => s.state)).toEqual(['completed', 'waiting']);
+    const again = await r.chat.run({ threadId: list[0]!.threadId, prompt: 'carry on' });
+    expect(again.accepted).toBe(false);
+    expect(again.reason).toBe('session_limit');
+  });
+
   it('manageSessions resume carries an ended session on', async () => {
     // The step is built when it runs: by then the session's run id is known.
     const at: { started?: () => string } = {};
