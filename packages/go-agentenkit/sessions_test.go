@@ -82,6 +82,14 @@ func TestSession_StartParkResume(t *testing.T) {
 		}
 	}
 	mustEqual(t, len(threads), 1, "only the main thread is listed")
+	// Its access is checked against the main thread.
+	for _, id := range []string{res.ThreadID, ran.ThreadID} {
+		main, err := h.rt.MainThreadOf(h.ctx, id, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mustEqual(t, main, ran.ThreadID, "main thread of "+id)
+	}
 
 	// Its run is linked to the main run and runs on the main run's model.
 	rec, err := h.rt.Admin.GetRun(h.ctx, res.RunID)

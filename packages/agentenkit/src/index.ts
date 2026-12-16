@@ -140,6 +140,7 @@ export {
   listSessions,
   listAllSessions,
   isSessionThread,
+  mainThreadOf,
   REASON_SESSION,
   type SessionRequest,
   type SessionHandle,

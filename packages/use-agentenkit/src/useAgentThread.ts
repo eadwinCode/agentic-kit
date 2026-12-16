@@ -527,7 +527,10 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
       const res = await request(routeUrl(cfg.routes.sessions, { threadId: target }, cfg.baseUrl));
       if (!res.ok) return;
       const data = (await res.json()) as { sessions?: SessionView[] };
-      if (threadRef.current === target && Array.isArray(data.sessions)) setSessions(data.sessions);
+      if (threadRef.current === target && Array.isArray(data.sessions)) {
+        const listed = data.sessions;
+        setSessions((prev) => mergeSessions(prev, listed));
+      }
     } catch {
       // a read-only extra — never break the conversation over it
     }
@@ -970,7 +973,6 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
           break;
         }
 
-        // The run took the result; its notice shows in the conversation.
         // Sessions: agent runs on their own sub-threads.
         case 'SESSION_STARTED': {
           if (typeof p.runId !== 'string') break;
@@ -998,6 +1000,7 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
           break;
         }
 
+        // The run took the result; its notice shows in the conversation.
         case 'PARK_RESULT_DELIVERED':
           setBackgroundJobs((prev) => prev.filter((j) => j.toolCallId !== p.toolCallId));
           break;
@@ -1805,4 +1808,20 @@ function refusal(response: Response, data: Record<string, unknown> | null, fallb
     ...(reason ? { reason } : {}),
     ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
   };
+}
+
+/** The sessions route's answer, merged into what events already showed. The
+ *  answer may have left before a live event arrived, so a session it does not
+ *  know yet is kept, and an end an event already showed is not undone. */
+export function mergeSessions(prev: SessionView[], listed: SessionView[]): SessionView[] {
+  const ended = (s: SessionView) => s.state !== 'running' && s.state !== 'waiting';
+  const known = new Map(prev.map((s) => [s.runId, s]));
+  const out = listed.map((s) => {
+    const seen = known.get(s.runId);
+    if (seen && ended(seen) && !ended(s)) return seen;
+    return s;
+  });
+  const listedIds = new Set(listed.map((s) => s.runId));
+  for (const s of prev) if (!listedIds.has(s.runId)) out.push(s);
+  return out;
 }

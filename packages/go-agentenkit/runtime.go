@@ -173,6 +173,14 @@ func (c *AgentCore) ListSessions(ctx context.Context, threadID, runID string, st
 	return core.ListAllSessions(ctx, c.scope(state, ""), threadID, runID)
 }
 
+// MainThreadOf returns the main thread a thread belongs to: itself, or for a
+// session's sub-thread the top thread its sessions started from. Session
+// threads are made by the kit, so your app's own access table has never seen
+// them: check a session thread's access against this thread instead.
+func (c *AgentCore) MainThreadOf(ctx context.Context, threadID string, state AgentRunState) (string, error) {
+	return core.MainThreadOf(ctx, c.scope(state, ""), threadID)
+}
+
 // DeleteThread deletes a thread and everything that follows it (§3.2).
 // Refused while a run is active; Stop first.
 func (c *AgentCore) DeleteThread(ctx context.Context, threadID string, state AgentRunState) (DeleteThreadResult, error) {

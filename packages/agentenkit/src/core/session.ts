@@ -138,6 +138,21 @@ export async function loadSessionLink(deps: RuntimePorts, threadId: string): Pro
   return link?.parentThreadId ? link : null;
 }
 
+/** The main thread a thread belongs to: the thread itself, or, for a
+ *  session's sub-thread, the top thread its chain of sessions started from.
+ *  Check access to a session thread against this thread's owner. Read from
+ *  the stored link, so it holds even when the KV marker is gone. */
+export async function mainThreadOf(deps: RuntimePorts, threadId: string): Promise<string> {
+  let id = threadId;
+  // Sessions nest only sessionMaxDepth deep; the bound guards a bad link.
+  for (let i = 0; i < 16; i++) {
+    const link = await loadSessionLink(deps, id);
+    if (!link) return id;
+    id = link.parentThreadId;
+  }
+  throw new Error(`agentenkit: session links of thread ${threadId} do not end`);
+}
+
 /** Whether a thread is a session's sub-thread. */
 export async function isSessionThread(deps: RuntimePorts, threadId: string): Promise<boolean> {
   return (await deps.kv.get(sessionThreadKey(threadId))) !== null;

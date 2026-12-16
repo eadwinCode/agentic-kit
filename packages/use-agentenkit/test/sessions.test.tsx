@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
-import { useAgentThread } from '../src/useAgentThread.js';
+import { mergeSessions, useAgentThread } from '../src/useAgentThread.js';
 import type { FetchLike } from '../src/config.js';
 import type { SessionView, ThreadSnapshot } from '../src/types.js';
 import { harness } from './helpers.js';
@@ -84,5 +84,19 @@ describe('sessions', () => {
       await view.result.current.messageSession('s1', 'use the blue theme', { interrupt: true });
     });
     expect(bodyOf(calls, '/api/agent/steer')).toMatchObject({ threadId: 's1', prompt: 'use the blue theme', mode: 'interrupt' });
+  });
+});
+
+describe('mergeSessions', () => {
+  const s = (runId: string, state: string): SessionView => ({ name: runId, threadId: `t-${runId}`, runId, toolCallId: `c-${runId}`, state });
+
+  it('keeps a session a live event added after the list was read', () => {
+    const merged = mergeSessions([s('a', 'running'), s('b', 'running')], [s('a', 'waiting')]);
+    expect(merged.map((x) => [x.runId, x.state])).toEqual([['a', 'waiting'], ['b', 'running']]);
+  });
+
+  it('does not undo an end an event already showed', () => {
+    const merged = mergeSessions([s('a', 'completed')], [s('a', 'running')]);
+    expect(merged[0]!.state).toBe('completed');
   });
 });

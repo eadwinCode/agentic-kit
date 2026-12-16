@@ -260,7 +260,9 @@ const { sessions, stopSession, answerSession, messageSession, loadSessions } = u
   Each control call also re-reads them.
 - `stopSession`, `answerSession` and `messageSession` post to the usual `stop`,
   `respond` and `steer` routes with the **session's** thread id. They return
-  `false` and set `error` when the call does not go through.
+  `false` and set `error` when the call does not go through. Your routes see
+  the session's thread id there: check access with `runtime.mainThreadOf`
+  (see [Who may control a session](./sessions.md#who-may-control-a-session)).
 - To show a session in full, mount a second hook on its thread:
   `useAgentThread({ initialThreadId: s.threadId, persistence: false })`.
 

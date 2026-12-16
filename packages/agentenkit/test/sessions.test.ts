@@ -113,6 +113,9 @@ describe('sessions', () => {
     // Hidden from the thread list.
     const threads = await r.runtime.listThreads();
     expect(threads.map((t) => t.id)).toEqual([ran.threadId]);
+    // Its access is checked against the main thread.
+    expect(await r.runtime.mainThreadOf(res.threadId)).toBe(ran.threadId);
+    expect(await r.runtime.mainThreadOf(ran.threadId)).toBe(ran.threadId);
 
     // Linked to the main run, on its model.
     const rec = await r.runtime.admin.getRun(res.runId);

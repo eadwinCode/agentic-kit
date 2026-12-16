@@ -211,6 +211,26 @@ list, err := rt.ListSessions(ctx, threadID, "", nil) // runID, state
 Each entry has `name`, `threadId`, `runId`, `toolCallId`, `agent`, `state`
 (`running`, `waiting`, or how it ended), `error` and `approvals`.
 
+## Who may control a session
+
+The kit makes a session's thread, so your app's own access table has never
+seen its id. A user who stops, answers or messages a session sends that id to
+your `stop`, `respond` and `steer` routes. Check access against the thread
+the session belongs to instead:
+
+```ts
+const owner = await runtime.mainThreadOf(threadId); // the thread itself, or its main thread
+if (!(await userOwnsThread(user, owner))) return forbidden();
+```
+
+```go
+owner, err := rt.MainThreadOf(ctx, threadID, nil)
+```
+
+`mainThreadOf` walks up to the top thread, so a session started by another
+session resolves too. For a normal thread it gives the thread back, so every
+route can call it.
+
 ## Events
 
 On the main thread (stored in the thread record):

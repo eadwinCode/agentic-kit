@@ -177,6 +177,27 @@ func loadSessionLink(ctx context.Context, deps ports.RuntimePorts, threadID stri
 	return &link, nil
 }
 
+// MainThreadOf returns the main thread a thread belongs to: the thread
+// itself, or, for a session's sub-thread, the top thread its chain of
+// sessions started from. Check access to a session thread against this
+// thread's owner. Read from the stored link, so it holds even when the KV
+// marker is gone.
+func MainThreadOf(ctx context.Context, deps ports.RuntimePorts, threadID string) (string, error) {
+	id := threadID
+	// Sessions nest only SessionMaxDepth deep; the bound guards a bad link.
+	for i := 0; i < 16; i++ {
+		link, err := loadSessionLink(ctx, deps, id)
+		if err != nil {
+			return "", err
+		}
+		if link == nil {
+			return id, nil
+		}
+		id = link.ParentThreadID
+	}
+	return "", fmt.Errorf("agentenkit: session links of thread %s do not end", threadID)
+}
+
 // IsSessionThread reports whether a thread is a session's sub-thread.
 func IsSessionThread(ctx context.Context, deps ports.RuntimePorts, threadID string) (bool, error) {
 	_, found, err := deps.Kv.Get(ctx, sessionThreadKey(threadID))

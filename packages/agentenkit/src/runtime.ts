@@ -1,5 +1,5 @@
 import { setApprovalMode, threadApprovalMode } from './core/approval.js';
-import { isSessionThread, listAllSessions } from './core/session.js';
+import { isSessionThread, listAllSessions, mainThreadOf } from './core/session.js';
 import type { ApprovalMode } from './core/types.js';
 import type { AgentEvent } from './core/types.js';
 import { resolveConfig } from './core/types.js';
@@ -160,6 +160,7 @@ export async function setupAgentCore(opts: RuntimeOptions): Promise<AgentCore> {
       return all.filter((_, i) => !sub[i]);
     },
     listSessions: (threadId, runId, state) => listAllSessions(scope(state), threadId, runId),
+    mainThreadOf: (threadId, state) => mainThreadOf(scope(state), threadId),
 
     deleteThread: (threadId: string, state) => deleteThread(scope(state), threadId),
 
