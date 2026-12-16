@@ -155,26 +155,24 @@ export function SessionPane({ session, onClose }: { session: SessionView; onClos
           This session {endedText[session.state] ?? `ended (${session.state})`}. A new message starts a follow-up chat here.
         </p>
       )}
-      {(
-        <form className="session-composer" onSubmit={(e) => void send(e)}>
-          <input
-            value={text}
-            onChange={(e) => {
-              setText(e.target.value);
-              if (sendError) setSendError(null);
-            }}
-            placeholder="Message this session…"
-          />
-          {running && (
+      <form className="session-composer" onSubmit={(e) => void send(e)}>
+        <input
+          value={text}
+          onChange={(e) => {
+            setText(e.target.value);
+            if (sendError) setSendError(null);
+          }}
+          placeholder="Message this session…"
+        />
+        {working && (
           <label title="Cut its current step and read this now">
             <input type="checkbox" checked={interrupt} onChange={(e) => setInterrupt(e.target.checked)} /> interrupt
           </label>
-          )}
-          <button type="submit" className="composer-action send" disabled={!text.trim()} aria-label="Send to session" title="Send">
-            ↑
-          </button>
-        </form>
-      )}
+        )}
+        <button type="submit" className="composer-action send" disabled={!text.trim()} aria-label="Send to session" title="Send">
+          ↑
+        </button>
+      </form>
     </aside>
   );
 }
