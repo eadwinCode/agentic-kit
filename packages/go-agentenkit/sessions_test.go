@@ -126,11 +126,12 @@ func kickoffAgent(h *harness, extra ...agentenkit.Tool) *agentenkit.AgentHandle 
 	return h.rt.CreateStreamTextAgent(agentenkit.StreamTextAgentSpec{Name: "chat", Model: "gpt-4o", Tools: tools})
 }
 
-// A main run the user stopped is not started again by a session's report.
-func TestSession_NoReportToAStoppedMainRun(t *testing.T) {
+// A session still reports to a main thread the user stopped, and wakes it.
+func TestSession_ReportsToAStoppedMainThread(t *testing.T) {
 	model := scripted(
 		step{calls: []call{{"c1", "kickoff", `{}`}}},
 		step{calls: []call{{"c2", "deploy", `{}`}}}, // the main run waits on an approval
+		step{text: "noted"},
 	)
 	h := makeRuntime(t, model, func(c *agentenkit.AgentConfig) { c.HITLTTL = time.Hour })
 	deploy := agentenkit.MarkRequiresConfirmation(tool("deploy", func(context.Context, map[string]any) (string, error) { return "ok", nil }))
@@ -141,12 +142,10 @@ func TestSession_NoReportToAStoppedMainRun(t *testing.T) {
 		t.Fatalf("stop: %v %+v", err, stop)
 	}
 	h.drain(t)
-	mustEqual(t, h.thread(t, ran.ThreadID).State, agentenkit.StateCancelled, "the main thread stays stopped")
-	for _, m := range h.storage.MessageRows(ran.ThreadID) {
-		if strings.Contains(string(m.Content), "[session report]") {
-			t.Fatal("a stopped main run got a session report")
-		}
+	if !hasUserMessage(h, ran.ThreadID, "ended: cancelled") {
+		t.Fatal("the stopped session reported")
 	}
+	mustEqual(t, h.thread(t, ran.ThreadID).State, agentenkit.StateCompleted, "the report woke the main thread")
 }
 
 // A session started earlier in a segment shows in the main agent's prompt
@@ -712,6 +711,7 @@ func TestSession_StopTheMainThreadStopsEarlierSessions(t *testing.T) {
 		step{text: "started it"},
 		step{calls: []call{{"s1", "deploy", `{}`}}}, // the session waits
 		step{calls: []call{{"m2", "deploy", `{}`}}}, // a later main run waits too
+		step{text: "noted"},                         // the main thread, woken by the report
 	)
 	h := makeRuntime(t, model, func(c *agentenkit.AgentConfig) { c.HITLTTL = time.Hour })
 	var results []agentenkit.SessionResult
@@ -726,12 +726,12 @@ func TestSession_StopTheMainThreadStopsEarlierSessions(t *testing.T) {
 	if stop, err := chat.Stop(h.ctx, ran.ThreadID, nil); err != nil || !stop.Accepted {
 		t.Fatalf("stop: %v %+v", err, stop)
 	}
-	asked := len(model.Params())
 	h.drain(t)
 	mustEqual(t, h.thread(t, s.ThreadID).State, agentenkit.StateCancelled, "the earlier run's session stopped")
-	// The stopped session's report does not start the main thread again.
-	mustEqual(t, h.thread(t, ran.ThreadID).State, agentenkit.StateCancelled, "the main thread stays stopped")
-	mustEqual(t, len(model.Params()), asked, "no new main run")
+	// The stopped session still reports, and wakes the main thread.
+	if !hasUserMessage(h, ran.ThreadID, "ended: cancelled") {
+		t.Fatal("the stopped session reported")
+	}
 }
 
 // SessionMaxConcurrent counts the whole thread.

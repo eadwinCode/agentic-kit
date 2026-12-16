@@ -250,15 +250,15 @@ describe('session fixes', () => {
     return r;
   }
 
-  it('a stopped main run gets no session report', async () => {
-    const r = await kickoff([calls('c1', 'design'), calls('c2', 'deploy')]);
+  it('a session still reports to a main thread the user stopped, and wakes it', async () => {
+    const r = await kickoff([calls('c1', 'design'), calls('c2', 'deploy'), text('noted')]);
     const ran = await r.chat.run({ prompt: 'go' });
     await r.runtime.worker.handleJob(r.queue.items.shift()!); // the main run, up to its park
     expect((await r.chat.stop(ran.threadId)).accepted).toBe(true);
     await r.drain();
-    expect(await r.state(ran.threadId)).toBe('CANCELLED');
     const msgs = r.storage.messages.store.get(ran.threadId)!;
-    expect(msgs.some((m) => JSON.stringify(m.content).includes('[session report]'))).toBe(false);
+    expect(msgs.some((m) => JSON.stringify(m.content).includes('ended: cancelled'))).toBe(true);
+    expect(await r.state(ran.threadId)).toBe('COMPLETED');
   });
 
   it('a session started earlier in a segment shows in the next step', async () => {
@@ -379,6 +379,7 @@ describe('session fixes', () => {
     const r = await setup([
       calls('c1', 'design'), text('started it'), calls('s1', 'deploy'), // the session waits
       calls('m2', 'deploy'), // a later main run waits too
+      text('noted'), // the main thread, woken by the stopped session's report
     ]);
     const ran = await r.chat.run({ prompt: 'go' });
     await r.drain();
@@ -386,12 +387,10 @@ describe('session fixes', () => {
     await r.chat.run({ threadId: ran.threadId, prompt: 'deploy too' });
     await r.drain();
     expect((await r.chat.stop(ran.threadId)).accepted).toBe(true);
-    const asked = r.prompts.length;
     await r.drain();
     expect(await r.state(s!.threadId)).toBe('CANCELLED');
-    // The stopped session's report does not start the main thread again.
-    expect(await r.state(ran.threadId)).toBe('CANCELLED');
-    expect(r.prompts.length).toBe(asked);
+    // The stopped session still reports, and wakes the main thread.
+    expect(JSON.stringify(r.prompts.at(-1))).toContain('ended: cancelled');
   });
 
   it('sessionMaxConcurrent counts the whole thread', async () => {

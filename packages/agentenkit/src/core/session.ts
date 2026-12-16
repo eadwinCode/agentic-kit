@@ -527,9 +527,8 @@ export async function sessionParked(deps: RuntimePorts, threadId: string, toolCa
 /** Tell the main thread a session ended, as a message: queued for its running
  *  run, or a new run when it has none. */
 async function reportSession(deps: RuntimePorts, link: SessionLink, res: SessionResult, lookup?: AgentLookup) {
-  // A main run the user stopped, or that failed, is not started again by a
-  // report: its sessions were stopped with it.
-  if (await mainStopped(deps, link)) return;
+  // Always sent, even to a main thread the user stopped: the report wakes
+  // it like any idle thread.
   const won = await deps.kv.set(`${sessionDoneKey(link.runId)}:report`, '1', {
     exSeconds: SESSION_KEY_TTL_SECONDS, onlyIfNotExists: true,
   });
@@ -854,9 +853,6 @@ export function reportToMainTool(deps: RuntimePorts, threadId: string, link: Ses
       const text = input.text?.trim();
       if (!text) return { sent: false, error: 'text is empty' };
       const status = input.status ?? 'working';
-      if (await mainStopped(deps, link)) {
-        return { sent: false, error: 'The main thread was stopped; nothing was sent' };
-      }
       const agent = lookup(link.parentAgent);
       if (!agent) return { sent: false, error: "The main thread's agent is not registered here" };
       await publish(deps, link.parentThreadId, 'SESSION_STATUS', {
@@ -871,15 +867,4 @@ export function reportToMainTool(deps: RuntimePorts, threadId: string, link: Ses
       return { sent: true, ...(r.steered ? { queued: true } : { woke: true }) };
     },
   } as any);
-}
-
-/** Whether the session's main thread was stopped or failed: its own state
- *  now, or the run that started the session. Then nothing from the session
- *  may start the main thread again. */
-async function mainStopped(deps: RuntimePorts, link: SessionLink): Promise<boolean> {
-  const stopped = (s?: string) => s === 'CANCELLED' || s === 'FAILED';
-  const thread = await deps.storage.threads.get(link.parentThreadId).catch(() => null);
-  if (stopped(thread?.state)) return true;
-  const parent = await deps.admin.runs.get(link.parentRunId).catch(() => null);
-  return stopped(parent?.state);
 }
