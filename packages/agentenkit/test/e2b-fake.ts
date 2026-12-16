@@ -43,6 +43,9 @@ export async function startFakeE2B(): Promise<FakeE2B> {
 
   const server = Bun.serve({
     port: 0,
+    // Other suites can run for longer than the default 10s between two
+    // requests; a connection closed meanwhile is reused by fetch and resets.
+    idleTimeout: 0,
     async fetch(req) {
       const url = new URL(req.url);
       const path = url.pathname;
