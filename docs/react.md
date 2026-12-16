@@ -257,7 +257,7 @@ const { sessions, stopSession, answerSession, messageSession, loadSessions } = u
   `SESSION_FAILED`.
 - Key sessions by `threadId`. A session that
   [carries on](./sessions.md#carrying-on-after-it-ends) keeps its thread and
-  gets a new `runId` (the old one is in `previousRunId`).
+  gets a new `runId`.
 - A session's reports and status updates arrive in the main thread's chat as
   normal messages; the hook keeps no copy.
 - The `waiting` state and `approvals` come only from the route. Nothing on the

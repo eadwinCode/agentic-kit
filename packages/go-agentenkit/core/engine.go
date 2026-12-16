@@ -164,9 +164,13 @@ func runApprovedCall(ctx, genCtx context.Context, deps ports.RuntimePorts, threa
 		var err error
 		// The approved call is a sandbox call like a live one: the hook runs
 		// after it the same way.
-		output, err = callWithSandboxHook(toolCtx, toolRun, pending.ToolName, func(ctx context.Context) (string, error) {
+		// Through the session hook too: an approved call may start a
+		// session, and its park gives a placeholder, as on a live call.
+		sctx, box := contextWithSessionCall(toolCtx)
+		output, err = callWithSandboxHook(sctx, toolRun, pending.ToolName, func(ctx context.Context) (string, error) {
 			return target.Execute(ctx, args)
 		})
+		output, err = afterSessionCall(sctx, toolRun, box, output, err)
 		return err
 	}); err != nil {
 		result = MarshalPayload(map[string]any{"error": err.Error()})

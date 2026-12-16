@@ -1904,6 +1904,18 @@ function retryBackoffMs(deps: RuntimePorts, attempt: number): number {
 function sessionSystemFn(args: Record<string, any>) {
   return async (threadId: string, state: AgentRunState): Promise<string> => {
     const own = args.systemFn ? await args.systemFn(threadId, state) : (args.instructions ?? args.system);
-    return typeof own === 'string' && own ? `${SESSION_PROMPT}\n\n${own}` : SESSION_PROMPT;
+    const text = systemText(own);
+    return text ? `${SESSION_PROMPT}\n\n${text}` : SESSION_PROMPT;
   };
+}
+
+/** A system prompt as text: a string, or the text of system messages (the
+ *  AI SDK also takes a list of them). */
+function systemText(system: unknown): string {
+  if (typeof system === 'string') return system;
+  const list = Array.isArray(system) ? system : system && typeof system === 'object' ? [system] : [];
+  return list
+    .map((m: any) => (typeof m?.content === 'string' ? m.content : ''))
+    .filter(Boolean)
+    .join('\n\n');
 }

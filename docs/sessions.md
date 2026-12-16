@@ -121,14 +121,22 @@ reportToMain({ status?: 'done' | 'waiting' | 'working' | 'problem' | 'question',
 - The main thread gets a user message that starts with `[session status]`,
   delivered like the first report: queued into its run, or starting one.
 - The main thread also gets a `SESSION_STATUS` event.
-- One session run may call it `sessionMaxReports` times (default 5). Past
-  that, the tool gives back an error the model can read.
 - Nothing is sent once the main run that started the session was stopped or
   failed.
 - Only a session gets this tool. A main thread does not.
 
 The other way, main thread to session, is `manageSessions` `message` (see
 [The main agent's control](#the-main-agents-control)).
+
+## Limits
+
+| Setting | Default | Meaning |
+| :--- | ---: | :--- |
+| `sessionMaxConcurrent` | `3` | Sessions one main thread has going at a time, whichever run started them. |
+| `sessionMaxDepth` | `2` | How deep sessions go (a session's tool may start one more). |
+
+The main agent's "Your sessions" note lists every live session, and only the
+5 most recent ended ones; it says how many it left out.
 
 ## Billing
 
@@ -146,8 +154,9 @@ to the main run and its `depth`.
 
 - Stop a session by stopping its thread: `stop(sessionThreadId)`. If it was
   on its first task, the main thread gets a report that it was `cancelled`.
-- Stopping the main run, or the main run failing, stops the sessions it
-  started that are still going.
+- Stopping the main thread stops every session on it that is still going,
+  whichever run started it. A main run that fails stops the sessions it
+  started.
 - When the main run completes, its sessions keep going. They report when
   their first task is done.
 
@@ -178,8 +187,11 @@ session**. It is not a plain chat on its thread. The session:
 - the main run that started it was stopped or failed (reason
   `session_closed`): its sessions were stopped on purpose;
 - the session's agent is not registered on this runtime (`session_closed`);
-- the main run already has `sessionMaxConcurrent` sessions going
+- the main thread already has `sessionMaxConcurrent` sessions going
   (`session_limit`).
+
+A message that waited in the session's inbox for its last run to end
+carries it on the same way.
 
 ## The main agent's control
 
@@ -250,7 +262,7 @@ On the main thread (stored in the thread record):
 | Event | Fields |
 | :--- | :--- |
 | `SESSION_STARTED` | `toolCallId`, `threadId`, `runId`, `name`, `agent`, `depth`, `parentRunId` |
-| `SESSION_RESUMED` | `toolCallId`, `threadId`, `runId` (the new run), `previousRunId`, `name`, `agent`, `parentRunId` |
+| `SESSION_RESUMED` | `toolCallId`, `threadId`, `runId` (the new run), `name`, `agent`, `parentRunId` |
 | `SESSION_STATUS` | `toolCallId`, `threadId`, `runId`, `name`, `status`, `text`, `parentRunId` |
 | `SESSION_COMPLETED` / `SESSION_FAILED` | `toolCallId`, `threadId`, `runId`, `name`, `parentRunId`, `state`, `error` |
 

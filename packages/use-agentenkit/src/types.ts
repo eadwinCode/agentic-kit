@@ -264,8 +264,6 @@ export interface SessionView {
   /** The approvals it waits on, from the sessions route. Answer one with
    *  `answerSession`. */
   approvals?: Array<{ toolCallId: string; toolName: string; arguments?: unknown }>;
-  /** Set once the session was reopened: its run before this one. */
-  previousRunId?: string;
 }
 
 /** What the steer route answers. */

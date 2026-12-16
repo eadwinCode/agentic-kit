@@ -187,7 +187,6 @@ type sessionLink struct {
 func sessionThreadKey(threadID string) string { return "agent:session-thread:" + threadID }
 func sessionCallKey(toolCallID string) string { return "agent:session-call:" + toolCallID }
 func sessionDoneKey(runID string) string      { return "agent:session-done:" + runID }
-func sessionReportsKey(runID string) string   { return "agent:session-reports:" + runID }
 func sessionResultKey(toolCallID string) string {
 	return "agent:session-result:" + toolCallID
 }
@@ -303,10 +302,6 @@ func contextWithSessionCall(ctx context.Context) (context.Context, *sessionCall)
 // did not park on it is marked, so the session reports to the main thread
 // with a message when it ends. A session that already ended reports now.
 func afterSessionCall(ctx context.Context, run ToolRun, box *sessionCall, output string, err error) (string, error) {
-	// A resumed call has already been answered: nothing waits on a report.
-	if ApprovalFromContext(ctx) != nil {
-		return output, err
-	}
 	// A park on a session never blocks: the call gets its placeholder now,
 	// and the session reports with a message when it is done.
 	if sh, placeholder, ok := sessionParkOf(output, err); ok {
@@ -410,12 +405,13 @@ func (t ToolRun) StartSession(ctx context.Context, req SessionRequest) (SessionH
 	// start sessions side by side see each other.
 	host.mu.Lock()
 	defer host.mu.Unlock()
-	running, err := runningSessions(ioCtx, deps, t.ThreadID, host.runID)
+	// Counted over the thread: sessions outlive the run that started them.
+	running, err := runningSessions(ioCtx, deps, t.ThreadID, "")
 	if err != nil {
 		return SessionHandle{}, err
 	}
 	if running >= deps.Config.SessionMaxConcurrent {
-		return SessionHandle{}, fmt.Errorf("agentenkit: this run already has %d sessions going (SessionMaxConcurrent)", running)
+		return SessionHandle{}, fmt.Errorf("agentenkit: this thread already has %d sessions going (SessionMaxConcurrent)", running)
 	}
 	// Claimed before anything is made, so two deliveries of one call cannot
 	// both start one.
@@ -804,9 +800,6 @@ func stopSessionThread(ctx context.Context, deps ports.RuntimePorts, threadID st
 
 // stopChildSessions stops every session a run started that is still going.
 func stopChildSessions(ctx context.Context, deps ports.RuntimePorts, threadID, runID string, lookup func(string) *RegisteredAgent) {
-	if runID == "" {
-		return
-	}
 	ctx = context.WithoutCancel(ctx)
 	list, err := ListSessions(ctx, deps, threadID, runID)
 	if err != nil {
@@ -879,9 +872,29 @@ func endParkedSession(ctx context.Context, deps ports.RuntimePorts, h SessionHan
 
 // sessionNote is the short list of a run's sessions the main agent sees each
 // step, as a system message at the end of its prompt.
-func sessionNote(list []SessionInfo) string {
-	if len(list) == 0 {
+// noteEndedMax is how many ended sessions the note lists, newest first.
+// Live ones are always listed.
+const noteEndedMax = 5
+
+func sessionNote(all []SessionInfo) string {
+	if len(all) == 0 {
 		return ""
+	}
+	live := func(s SessionInfo) bool { return s.State == "running" || s.State == "waiting" }
+	ended := 0
+	for _, s := range all {
+		if !live(s) {
+			ended++
+		}
+	}
+	skip := max(0, ended-noteEndedMax) // the oldest ended ones
+	list := make([]SessionInfo, 0, len(all))
+	for _, s := range all {
+		if !live(s) && skip > 0 {
+			skip--
+			continue
+		}
+		list = append(list, s)
 	}
 	var b strings.Builder
 	b.WriteString("Your sessions (sub-threads you started; the manageSessions tool, when you have it, controls them):\n")
@@ -896,6 +909,9 @@ func sessionNote(list []SessionInfo) string {
 			b.WriteString(", waiting on approval of " + strings.Join(names, ", "))
 		}
 		b.WriteString("\n")
+	}
+	if hidden := len(all) - len(list); hidden > 0 {
+		fmt.Fprintf(&b, "(%d older ended sessions not shown; manageSessions list has them all)\n", hidden)
 	}
 	return b.String()
 }
@@ -1074,7 +1090,11 @@ func afterRunEnds(ctx context.Context, deps ports.RuntimePorts, agent *Registere
 	if agent != nil {
 		lookup = agent.lookupOrSelf
 	}
-	if state != ports.StateCompleted {
+	// A user stop on the main thread stops every session still going on it:
+	// sessions outlive the run that started them. A failed run stops its own.
+	if state == ports.StateCancelled {
+		stopChildSessions(ctx, deps, info.ThreadID, "", lookup)
+	} else if state != ports.StateCompleted {
 		stopChildSessions(ctx, deps, info.ThreadID, info.RunID, lookup)
 	}
 	finishSession(ctx, deps, info.ThreadID, info.RunID, state, errMsg, lookup)
@@ -1117,7 +1137,17 @@ func prepareSessionResume(ctx context.Context, deps ports.RuntimePorts, agent *R
 	if target == nil {
 		return nil, ports.RefusedSessionClosed, fmt.Sprintf("The session's agent %q is not registered here", link.Agent), nil
 	}
-	list, err := ListSessions(ctx, deps, link.ParentThreadID, link.ParentRunID)
+	// The run before this one may have ended a moment ago, before its end
+	// was handled. Handle it now, so its end (and a first task's report) is
+	// not lost when the link moves to the new run.
+	if _, done, err := deps.Kv.Get(ctx, sessionDoneKey(link.RunID)); err == nil && !done {
+		state := ports.StateCompleted
+		if th, err := deps.Storage.Threads.Get(ctx, threadID); err == nil && th != nil {
+			state = th.State
+		}
+		finishSession(ctx, deps, threadID, link.RunID, state, "", agent.lookupOrSelf)
+	}
+	list, err := ListSessions(ctx, deps, link.ParentThreadID, "")
 	if err != nil {
 		return nil, "", "", err
 	}
@@ -1128,7 +1158,7 @@ func prepareSessionResume(ctx context.Context, deps ports.RuntimePorts, agent *R
 		}
 	}
 	if running >= deps.Config.SessionMaxConcurrent {
-		return nil, ports.RefusedSessionLimit, fmt.Sprintf("The main run already has %d sessions going (SessionMaxConcurrent)", running), nil
+		return nil, ports.RefusedSessionLimit, fmt.Sprintf("The main thread already has %d sessions going (SessionMaxConcurrent)", running), nil
 	}
 	return &sessionResume{agent: target, link: link}, "", "", nil
 }
@@ -1144,7 +1174,7 @@ func markSessionResumed(ctx context.Context, deps ports.RuntimePorts, threadID s
 		return err
 	}
 	_, err := PublishFor(ctx, deps, prev.ParentThreadID, prev.ParentRunID, "SESSION_RESUMED", map[string]any{
-		"toolCallId": prev.ToolCallID, "threadId": threadID, "runId": runID, "previousRunId": prev.RunID,
+		"toolCallId": prev.ToolCallID, "threadId": threadID, "runId": runID,
 		"name": prev.Name, "agent": prev.Agent, "parentRunId": prev.ParentRunID,
 	})
 	return err
@@ -1183,13 +1213,6 @@ func reportToMainTool(deps ports.RuntimePorts, threadID string, link *sessionLin
 			}
 			if !slices.Contains(SessionStatuses, status) {
 				return jsonString(map[string]any{"sent": false, "error": "status must be one of " + strings.Join(SessionStatuses, ", ")}), nil
-			}
-			n, err := deps.Kv.IncrWithExpiry(ctx, sessionReportsKey(link.RunID), sessionKeyTTL)
-			if err != nil {
-				return "", err
-			}
-			if n > int64(deps.Config.SessionMaxReports) {
-				return jsonString(map[string]any{"sent": false, "error": fmt.Sprintf("You may send at most %d updates to the main thread per run", deps.Config.SessionMaxReports)}), nil
 			}
 			if rec, err := deps.Admin.Runs().Get(ctx, link.ParentRunID); err == nil && rec != nil &&
 				(rec.State == ports.StateCancelled || rec.State == ports.StateFailed) {

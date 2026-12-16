@@ -992,12 +992,11 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
         // A session that ended was reopened: same thread, a new run.
         case 'SESSION_RESUMED': {
           if (typeof p.runId !== 'string' || typeof p.threadId !== 'string') break;
-          const previousRunId = typeof p.previousRunId === 'string' ? p.previousRunId : undefined;
           setSessions((prev) =>
             prev.map((s) => {
               if (s.threadId !== p.threadId) return s;
               const { approvals: _a, error: _e, ...rest } = s;
-              return { ...rest, runId: p.runId as string, state: 'running', ...(previousRunId ? { previousRunId } : {}) };
+              return { ...rest, runId: p.runId as string, state: 'running' };
             }),
           );
           setActivity({ phase: 'tool-call', label: labels.sessionWorking, detail: String(p.name ?? '') });
@@ -1704,20 +1703,33 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
     [sessionAction],
   );
   const messageSession = useCallback(
-    (sessionThreadId: string, text: string, options: { interrupt?: boolean } = {}) => {
+    async (sessionThreadId: string, text: string, options: { interrupt?: boolean } = {}) => {
+      const cfg = cfgRef.current;
+      const clientMessageId = newClientMessageId();
+      const steerIt = { url: cfg.routes.steer, body: { threadId: sessionThreadId, prompt: text, mode: options.interrupt ? 'interrupt' : 'queue', clientMessageId } };
+      // An ended session is carried on by a new run on its thread.
+      const runIt = { url: cfg.routes.run, body: { threadId: sessionThreadId, prompt: text, clientMessageId } };
       const s = sessionsRef.current.find((x) => x.threadId === sessionThreadId);
-      // An ended session is reopened by a new run on its thread.
-      if (s && s.state !== 'running' && s.state !== 'waiting') {
-        return sessionAction(cfgRef.current.routes.run, {
-          threadId: sessionThreadId, prompt: text, clientMessageId: newClientMessageId(),
-        }, 'accepted');
+      const ended = !!s && s.state !== 'running' && s.state !== 'waiting';
+      const [first, second] = ended ? [runIt, steerIt] : [steerIt, runIt];
+      try {
+        let response = await postJson(cfg.baseUrl + first.url, first.body);
+        const data = (await response.clone().json().catch(() => null)) as { reason?: string } | null;
+        // The list can be a moment behind: a session that just ended has no
+        // run to steer, and one that just started cannot take a new run.
+        // Then the other way is tried once.
+        if (data?.reason === (ended ? 'active_run' : 'no_active_run')) {
+          response = await postJson(cfg.baseUrl + second.url, second.body);
+        }
+        await checkControlResponse(response, 'accepted', cfg.labels.sessionActionFailed);
+        void loadSessions();
+        return true;
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+        return false;
       }
-      return sessionAction(cfgRef.current.routes.steer, {
-        threadId: sessionThreadId, prompt: text, mode: options.interrupt ? 'interrupt' : 'queue',
-        clientMessageId: newClientMessageId(),
-      }, 'accepted');
     },
-    [sessionAction],
+    [postJson, loadSessions],
   );
 
   const setApprovalMode = useCallback(
@@ -1846,12 +1858,11 @@ export function mergeSessions(prev: SessionView[], listed: SessionView[]): Sessi
   const out = listed.map((s) => {
     const seen = known.get(s.threadId);
     if (!seen) return s;
-    // A live-only field the route does not send.
-    const extra = seen.previousRunId ? { previousRunId: seen.previousRunId } : {};
-    if (seen.runId === s.runId) return ended(seen) && !ended(s) ? seen : { ...s, ...extra };
-    // An event already showed a newer run than the answer knew.
-    if (seen.previousRunId === s.runId) return seen;
-    return { ...s, ...extra };
+    if (seen.runId === s.runId) return ended(seen) && !ended(s) ? seen : s;
+    // A different run: an event showed the session carried on after the
+    // answer left. The run going is the newer one.
+    if (!ended(seen) && ended(s)) return seen;
+    return s;
   });
   const listedIds = new Set(listed.map((s) => s.threadId));
   for (const s of prev) if (!listedIds.has(s.threadId)) out.push(s);

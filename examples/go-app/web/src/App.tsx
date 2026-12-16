@@ -80,7 +80,7 @@ export function App() {
   }, [threadId, refreshCredit]);
 
   const [prompt, setPrompt] = useState('');
-  // The session open in the side pane, by run id.
+  // The session open in the side pane, by its thread id.
   const [openSession, setOpenSession] = useState<string | null>(null);
   const shownSession = sessions.find((s) => s.threadId === openSession);
   // Nothing on this thread says a session now waits on an approval, so the

@@ -183,8 +183,10 @@ func run(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgent, i
 	// plain chat): the session's own agent runs, linked and billed to the
 	// main thread. StartSession's own first run names its parent and skips
 	// this.
+	// An inbox run (a message that waited for the last run to end) carries
+	// the session on too.
 	var resume *sessionResume
-	if opts.parentRunID == "" && !fromInbox {
+	if opts.parentRunID == "" {
 		r, reason, msg, err := prepareSessionResume(ctx, deps, agent, threadID)
 		if err != nil {
 			return ports.RunResult{}, err
@@ -266,6 +268,7 @@ func run(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgent, i
 		return refuseFor(ports.RefusedActiveRun, "Thread has an active run")
 	}
 	installed := false
+	resumeMarked := false
 	defer func() {
 		if runErr == nil {
 			return
@@ -276,6 +279,11 @@ func run(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgent, i
 			prior = &previousRunID
 		}
 		cleanupErr := failDispatch(context.WithoutCancel(ctx), deps, threadID, runID, model, original, prior)
+		// The session was marked as carried on, but its run never got
+		// queued: end it, so it does not stay "running".
+		if resumeMarked {
+			finishSession(context.WithoutCancel(ctx), deps, threadID, runID, ports.StateFailed, original, nil)
+		}
 		runErr = errors.Join(runErr, cleanupErr)
 		result = ports.RunResult{Accepted: false, ThreadID: threadID, RunID: runID, Error: original}
 		if errors.Is(runErr, ports.ErrQueueFull) {
@@ -287,12 +295,6 @@ func run(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgent, i
 	}
 	installed = true
 	// Before the job is queued, so the worker finds the link naming this run.
-	if resume != nil {
-		if err := markSessionResumed(ctx, deps, threadID, resume, runID); err != nil {
-			return ports.RunResult{}, err
-		}
-	}
-
 	// The run's durable record opens here (§2.9), QUEUED: no worker has it
 	// yet. The record remembers when it was enqueued, so the wait is visible
 	// while it lasts and measurable once it ends.
@@ -381,6 +383,15 @@ func run(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgent, i
 		return ports.RunResult{}, err
 	} else if !active {
 		return refuse("Run was stopped before dispatch")
+	}
+	// Last, just before the job is queued: the worker must find the link
+	// naming this run, and a run refused before here leaves the session as
+	// it was.
+	if resume != nil {
+		if err := markSessionResumed(ctx, deps, threadID, resume, runID); err != nil {
+			return ports.RunResult{}, err
+		}
+		resumeMarked = true
 	}
 	if err := EnqueueJob(ctx, deps, ports.RunJob{
 		ThreadID: threadID, RunID: runID, Model: model, Agent: agent.Name,

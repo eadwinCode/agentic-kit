@@ -1,3 +1,4 @@
+import { withSessionCall } from './session.js';
 import { randomUUID } from 'node:crypto';
 import type { RuntimePorts } from '../ports/runtime.js';
 import type { RespondInput, RespondResult } from '../ports/runtime.js';
@@ -310,15 +311,16 @@ export function withHitl(
             if (opts?.toolCallId) ctx.toolErrors?.set(opts.toolCallId, message);
             return `error: ${message}`;
           }
+          // A session is never waited on: no park, the call has its
+          // placeholder now. Also on a resumed call (one that ran after its
+          // approval): it does not park.
+          if (err.request.reason === 'session') {
+            return { [SESSION_PARK]: err.request.payload, placeholder: err.request.placeholder };
+          }
           // A resumed call that parks again has nowhere to go: the verdict
           // for this call is being consumed right now.
           if (opts?.approval) {
             throw new Error(`tool ${name} parked again on resume; a resumed call must return`);
-          }
-          // A session is never waited on: no park, the call has its
-          // placeholder now.
-          if (err.request.reason === 'session') {
-            return { [SESSION_PARK]: err.request.payload, placeholder: err.request.placeholder };
           }
           return park(opts?.toolCallId ?? randomUUID(), err.request.payload ?? null, err.request, (opts as any)?.abortSignal);
         }
@@ -879,7 +881,9 @@ export async function runApprovedTool(
     // The approved call is a sandbox call like a live one: the hook runs
     // after it the same way.
     result = await callWithSandboxHook(toolRun, call.toolName, call.toolCallId, () => false, (run) =>
-      target.execute!(call.arguments, {
+      // Through the session wrapper too: an approved call may start a
+      // session, and its park gives a placeholder, as on a live call.
+      withSessionCall(run ?? toolRun, {
         toolCallId: call.toolCallId,
         abortSignal: signal,
         // The resumed tool gets the same context a live one does (§2.10).
@@ -892,7 +896,7 @@ export async function runApprovedTool(
         threadId,
         runId: toolRun.runId,
         [TOOL_RUN]: run ?? toolRun,
-      }));
+      }, (o) => target.execute!(call.arguments, o)));
   } catch (err) {
     result = { error: err instanceof Error ? err.message : String(err) };
   }

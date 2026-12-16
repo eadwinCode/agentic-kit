@@ -48,6 +48,7 @@ function scripted(steps: Step[]) {
 
 async function setup(steps: Step[], opts: {
   park?: ParkOnSessionOptions; config?: Partial<AgentConfig>; noPark?: boolean; subagents?: boolean;
+  system?: unknown;
 } = {}) {
   const { model, prompts, tools } = scripted(steps);
   const storage = new MemoryStorage();
@@ -66,7 +67,16 @@ async function setup(steps: Step[], opts: {
     name: 'chat',
     model: 'gpt-4o',
     ...(opts.subagents ? { subagents: true } : {}),
+    ...(opts.system !== undefined ? { system: opts.system as any } : {}),
     tools: {
+      // Starts a session only after the user approved it.
+      designAfterOk: markRequiresConfirmation(tool({
+        inputSchema: z.object({}),
+        execute: async (_: unknown, o: any): Promise<unknown> => {
+          const h = await startSession(o, { name: 'ok:design', instructions: 'Build it.' });
+          throw parkOnSession(h);
+        },
+      })),
       design: tool({
         inputSchema: z.object({}),
         execute: async (_: unknown, o: any) => {
@@ -275,7 +285,6 @@ describe('session fixes', () => {
 
     const resumed = r.events(ran.threadId, 'SESSION_RESUMED');
     expect(resumed).toHaveLength(1);
-    expect((resumed[0]!.payload as any).previousRunId).toBe(s!.runId);
     const [s2] = await r.sessions(ran.threadId);
     expect(s2!.runId).toBe(again.runId!);
     expect(s2!.state).toBe('completed');
@@ -323,19 +332,6 @@ describe('session fixes', () => {
     expect(msgs.some((m) => m.role === 'user' && JSON.stringify(m.content).includes('[session status]'))).toBe(true);
   });
 
-  it('reportToMain stops past sessionMaxReports', async () => {
-    const r = await setup([
-      calls('c1', 'design'), text('started it'),
-      calls('r1', 'reportToMain', { text: 'one' }),
-      calls('r2', 'reportToMain', { text: 'two' }),
-      text('v1'), text('extra'), text('extra'), text('extra'),
-    ], { config: { sessionMaxReports: 1 } });
-    const ran = await r.chat.run({ prompt: 'go' });
-    await r.drain();
-    expect(r.events(ran.threadId, 'SESSION_STATUS')).toHaveLength(1);
-    expect(JSON.stringify(r.prompts[4])).toContain('at most 1 updates');
-  });
-
   it('manageSessions resume carries an ended session on', async () => {
     // The step is built when it runs: by then the session's run id is known.
     const at: { started?: () => string } = {};
@@ -351,5 +347,80 @@ describe('session fixes', () => {
     expect(r.events(ran.threadId, 'SESSION_RESUMED')).toHaveLength(1);
     const [s] = await r.sessions(ran.threadId);
     expect(s!.runId).not.toBe(at.started());
+  });
+
+  it('a tool behind an approval can start a session', async () => {
+    const r = await setup([calls('c1', 'designAfterOk'), text('started it'), text('built it'), text('noted')]);
+    const ran = await r.chat.run({ prompt: 'go' });
+    await r.drain();
+    expect(await r.state(ran.threadId)).toBe('WAITING_FOR_INPUT');
+    expect((await r.runtime.hitl.respond({ threadId: ran.threadId, toolCallId: 'c1', approved: true })).delivered).toBe(true);
+    await r.drain();
+    const msgs = r.storage.messages.store.get(ran.threadId)!;
+    expect(msgs.some((m) => m.role === 'tool' && JSON.stringify(m.content).includes('works on its own'))).toBe(true);
+    expect(msgs.some((m) => m.role === 'user' && JSON.stringify(m.content).includes('built it'))).toBe(true);
+  });
+
+  it('a carry-on run that is never queued ends the session, not leaves it running', async () => {
+    const r = await setup([calls('c1', 'design'), text('started it'), text('v1'), text('noted')]);
+    const ran = await r.chat.run({ prompt: 'go' });
+    await r.drain();
+    const [s] = await r.sessions(ran.threadId);
+    const enqueue = r.queue.enqueue.bind(r.queue);
+    r.queue.enqueue = async () => { throw new Error('queue down'); };
+    const again = await r.chat.run({ threadId: s!.threadId, prompt: 'carry on' });
+    r.queue.enqueue = enqueue;
+    expect(again.accepted).toBe(false);
+    const [s2] = await r.sessions(ran.threadId);
+    expect(s2!.state).toBe('failed');
+  });
+
+  it('stopping the main thread stops sessions an earlier run started', async () => {
+    const r = await setup([
+      calls('c1', 'design'), text('started it'), calls('s1', 'deploy'), // the session waits
+      calls('m2', 'deploy'), // a later main run waits too
+    ]);
+    const ran = await r.chat.run({ prompt: 'go' });
+    await r.drain();
+    const [s] = await r.sessions(ran.threadId);
+    await r.chat.run({ threadId: ran.threadId, prompt: 'deploy too' });
+    await r.drain();
+    expect((await r.chat.stop(ran.threadId)).accepted).toBe(true);
+    await r.drain();
+    expect(await r.state(s!.threadId)).toBe('CANCELLED');
+  });
+
+  it('sessionMaxConcurrent counts the whole thread', async () => {
+    const r = await setup([
+      calls('c1', 'design'), text('started it'), calls('s1', 'deploy'), // the session waits
+      calls('c2', 'design'), text('could not start another'), // a later main run
+    ], { config: { sessionMaxConcurrent: 1 } });
+    const ran = await r.chat.run({ prompt: 'go' });
+    await r.drain();
+    await r.chat.run({ threadId: ran.threadId, prompt: 'one more section' });
+    await r.drain();
+    expect(r.events(ran.threadId, 'SESSION_STARTED')).toHaveLength(1);
+    expect(JSON.stringify(r.prompts[4])).toContain('sessionMaxConcurrent');
+  });
+
+  it('a session keeps its agent\'s own system prompt, given as messages', async () => {
+    const r = await setup([calls('c1', 'design'), text('started it'), text('v1'), text('noted')], {
+      system: [{ role: 'system', content: 'You write tidy HTML.' }],
+    });
+    await r.chat.run({ prompt: 'go' });
+    await r.drain();
+    const session = JSON.stringify(r.prompts[2]);
+    expect(session).toContain('You are a session');
+    expect(session).toContain('You write tidy HTML.');
+  });
+
+  it('the session note lists live sessions and only the last few ended ones', async () => {
+    const { sessionNote } = await import('../src/core/session.js');
+    const one = (i: number, state: string) => ({ name: `s${i}`, threadId: `t${i}`, runId: `r${i}`, toolCallId: `c${i}`, state });
+    const note = sessionNote([...Array.from({ length: 8 }, (_, i) => one(i, 'completed')), one(8, 'running')]);
+    expect(note).toContain('s8');
+    expect(note).not.toContain('- s0:');
+    expect(note).toContain('s7');
+    expect(note).toContain('3 older ended sessions not shown');
   });
 });

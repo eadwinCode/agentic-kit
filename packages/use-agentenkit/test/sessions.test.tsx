@@ -97,7 +97,6 @@ describe('sessions', () => {
     const s = view.result.current.sessions[0]!;
     expect(s.runId).toBe('sr2');
     expect(s.state).toBe('running');
-    expect(s.previousRunId).toBe('sr1');
     // The old run's end, read late, does not end the new run.
     act(() => {
       emit({ seq: 9, type: 'SESSION_COMPLETED', payload: { threadId: 's1', runId: 'sr1', state: 'completed' } });
@@ -116,6 +115,33 @@ describe('sessions', () => {
       await view.result.current.messageSession('s1', 'shorter please');
     });
     expect(bodyOf(calls, '/api/agent/run')).toMatchObject({ threadId: 's1', prompt: 'shorter please' });
+  });
+});
+
+describe('messageSession when the list is behind', () => {
+  it('steers first, and starts a run when the session had just ended', async () => {
+    const h = harness({ snapshot: running });
+    const inner = h.config.fetch!;
+    const fetch: FetchLike = async (input, init) => {
+      const url = String(input);
+      if (url.includes('/api/agent/sessions')) {
+        return new Response(JSON.stringify({ sessions: [{ name: 's', threadId: 's1', runId: 'sr1', toolCallId: 'c1', state: 'running' }] }), { headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url.includes('/api/agent/steer')) {
+        h.calls.push({ url, init });
+        return new Response(JSON.stringify({ accepted: false, reason: 'no_active_run' }), { status: 409, headers: { 'Content-Type': 'application/json' } });
+      }
+      return inner(input, init);
+    };
+    const view = renderHook(() => useAgentThread({ initialThreadId: 't1', ...h.config, fetch }));
+    await waitFor(() => expect(view.result.current.sessions).toHaveLength(1));
+    let ok = false;
+    await act(async () => {
+      ok = await view.result.current.messageSession('s1', 'carry on');
+    });
+    expect(h.calls.some((c) => c.url.includes('/api/agent/steer'))).toBe(true);
+    expect(bodyOf(h.calls, '/api/agent/run')).toMatchObject({ threadId: 's1', prompt: 'carry on' });
+    expect(ok).toBe(true);
   });
 });
 
@@ -138,7 +164,7 @@ describe('mergeSessions', () => {
     const listedNew = { ...old, runId: 'a2', state: 'running' };
     expect(mergeSessions([old], [listedNew])[0]!.runId).toBe('a2');
     // An event showed the new run; the answer still has the old one.
-    const seenNew = { ...old, runId: 'a2', state: 'running', previousRunId: 'a' };
+    const seenNew = { ...old, runId: 'a2', state: 'running' };
     expect(mergeSessions([seenNew], [old])[0]!.runId).toBe('a2');
   });
 });

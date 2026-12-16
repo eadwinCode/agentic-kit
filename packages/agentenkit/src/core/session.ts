@@ -137,7 +137,6 @@ const sessionCallKey = (toolCallId: string) => `agent:session-call:${toolCallId}
 const sessionDoneKey = (runId: string) => `agent:session-done:${runId}`;
 const sessionResultKey = (toolCallId: string) => `agent:session-result:${toolCallId}`;
 const sessionUnparkedKey = (toolCallId: string) => `agent:session-unparked:${toolCallId}`;
-const sessionReportsKey = (runId: string) => `agent:session-reports:${runId}`;
 /** How long the session keys live: far past any wait. */
 const SESSION_KEY_TTL_SECONDS = 7 * 24 * 3600;
 
@@ -221,8 +220,6 @@ export async function withSessionCall(
   call: (opts: object) => Promise<unknown>,
 ): Promise<unknown> {
   const box: SessionCall = {};
-  // A resumed call has already been answered: nothing waits on a report.
-  if ((opts as { approval?: unknown }).approval !== undefined) return call(opts);
   let result: unknown;
   try {
     result = await call({ ...opts, [SESSION_CALL]: box });
@@ -295,9 +292,10 @@ export async function startSession(opts: unknown, req: SessionRequest): Promise<
   host.lock = new Promise<void>((r) => (unlock = r));
   await prior.catch(() => undefined);
   try {
-    const running = (await listSessions(deps, t.threadId, host.runId)).filter((s) => s.state === 'running').length;
+    // Counted over the thread: sessions outlive the run that started them.
+    const running = (await listSessions(deps, t.threadId)).filter((s) => s.state === 'running').length;
     if (running >= deps.config.sessionMaxConcurrent) {
-      throw new Error(`agentenkit: this run already has ${running} sessions going (sessionMaxConcurrent)`);
+      throw new Error(`agentenkit: this thread already has ${running} sessions going (sessionMaxConcurrent)`);
     }
     // Claimed before anything is made, so two deliveries of one call cannot
     // both start one.
@@ -571,9 +569,9 @@ export function stopSessionThread(deps: RuntimePorts, threadId: string, lookup?:
   return stop(deps, threadId, lookup ? { agent: lookup } : {});
 }
 
-/** Stop every session a run started that is still going. */
+/** Stop every session a run started that is still going. Absent runId
+ *  stops every session of the thread. */
 export async function stopChildSessions(deps: RuntimePorts, threadId: string, runId: string | undefined, lookup?: AgentLookup) {
-  if (!runId) return;
   let list: SessionInfo[];
   try {
     list = await listSessions(deps, threadId, runId);
@@ -652,13 +650,24 @@ export async function afterRunEnds(
     error = hookError instanceof Error ? hookError.message : String(hookError);
   }
   const lookup = agentLookup(agent);
-  if (state !== 'COMPLETED') await stopChildSessions(deps, info.threadId, info.runId, lookup);
+  // A user stop on the main thread stops every session still going on it:
+  // sessions outlive the run that started them. A failed run stops its own.
+  if (state === 'CANCELLED') await stopChildSessions(deps, info.threadId, undefined, lookup);
+  else if (state !== 'COMPLETED') await stopChildSessions(deps, info.threadId, info.runId, lookup);
   await finishSession(deps, info.threadId, info.runId, state, error, lookup);
 }
 
 /** The short list of a run's sessions the main agent sees each step. */
-export function sessionNote(list: SessionInfo[]): string {
-  if (list.length === 0) return '';
+/** How many ended sessions the note lists, newest first. Live ones are
+ *  always listed. */
+const NOTE_ENDED_MAX = 5;
+
+export function sessionNote(all: SessionInfo[]): string {
+  if (all.length === 0) return '';
+  const live = (s: SessionInfo) => s.state === 'running' || s.state === 'waiting';
+  const ended = all.filter((s) => !live(s));
+  const shownEnded = new Set(ended.slice(-NOTE_ENDED_MAX));
+  const list = all.filter((s) => live(s) || shownEnded.has(s));
   let out = 'Your sessions (sub-threads you started; the manageSessions tool, when you have it, controls them):\n';
   for (const s of list) {
     out += `- ${s.name}: run ${s.runId}, ${s.state}`;
@@ -668,6 +677,8 @@ export function sessionNote(list: SessionInfo[]): string {
     }
     out += '\n';
   }
+  const hidden = all.length - list.length;
+  if (hidden > 0) out += `(${hidden} older ended sessions not shown; manageSessions list has them all)\n`;
   return out;
 }
 
@@ -788,10 +799,17 @@ export async function prepareSessionResume(
   if (!target) {
     return { reason: 'session_closed', error: `The session's agent ${JSON.stringify(link.agent)} is not registered here` };
   }
-  const running = (await listSessions(deps, link.parentThreadId, link.parentRunId))
+  // The run before this one may have ended a moment ago, before its end was
+  // handled. Handle it now, so its end (and a first task's report) is not
+  // lost when the link moves to the new run.
+  if ((await deps.kv.get(sessionDoneKey(link.runId))) === null) {
+    const thread = await deps.storage.threads.get(threadId).catch(() => null);
+    await finishSession(deps, threadId, link.runId, thread?.state ?? 'COMPLETED', undefined, agentLookup(agent));
+  }
+  const running = (await listSessions(deps, link.parentThreadId))
     .filter((s) => s.state === 'running' && s.threadId !== threadId).length;
   if (running >= deps.config.sessionMaxConcurrent) {
-    return { reason: 'session_limit', error: `The main run already has ${running} sessions going (sessionMaxConcurrent)` };
+    return { reason: 'session_limit', error: `The main thread already has ${running} sessions going (sessionMaxConcurrent)` };
   }
   return { agent: target, link };
 }
@@ -802,7 +820,7 @@ export async function markSessionResumed(deps: RuntimePorts, threadId: string, r
   const prev = resume.link;
   await publish(deps, threadId, 'SESSION_LINK', { ...prev, runId });
   await publish(deps, prev.parentThreadId, 'SESSION_RESUMED', {
-    toolCallId: prev.toolCallId, threadId, runId, previousRunId: prev.runId, name: prev.name,
+    toolCallId: prev.toolCallId, threadId, runId, name: prev.name,
     agent: prev.agent, parentRunId: prev.parentRunId,
   }, prev.parentRunId);
 }
@@ -835,10 +853,6 @@ export function reportToMainTool(deps: RuntimePorts, threadId: string, link: Ses
       const text = input.text?.trim();
       if (!text) return { sent: false, error: 'text is empty' };
       const status = input.status ?? 'working';
-      const n = await deps.kv.incrWithExpiry(sessionReportsKey(link.runId), SESSION_KEY_TTL_SECONDS);
-      if (n > deps.config.sessionMaxReports) {
-        return { sent: false, error: `You may send at most ${deps.config.sessionMaxReports} updates to the main thread per run` };
-      }
       const parent = await deps.admin.runs.get(link.parentRunId).catch(() => null);
       if (parent && (parent.state === 'CANCELLED' || parent.state === 'FAILED')) {
         return { sent: false, error: 'The main run was stopped; nothing was sent' };

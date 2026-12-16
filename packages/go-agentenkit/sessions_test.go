@@ -9,6 +9,8 @@ import (
 	"time"
 
 	agentenkit "github.com/eadwinCode/agentic-kit/packages/go-agentenkit"
+	"github.com/eadwinCode/agentic-kit/packages/go-agentenkit/adapters/memory"
+	"github.com/eadwinCode/agentic-kit/packages/go-agentenkit/ports"
 )
 
 // sessionAgent is a main agent whose "design" tool hands one section to a
@@ -509,7 +511,6 @@ func TestSession_CarryOnAfterItEnds(t *testing.T) {
 
 	resumed := h.events(ran.ThreadID, "SESSION_RESUMED")
 	mustEqual(t, len(resumed), 1, "SESSION_RESUMED")
-	mustEqual(t, payload(resumed[0])["previousRunId"], s.RunID, "previousRunId")
 	s2 := sessionsOf(t, h, ran.ThreadID)[0]
 	mustEqual(t, s2.RunID, again.RunID, "the list follows the new run")
 	mustEqual(t, s2.State, "completed", "second task")
@@ -595,29 +596,6 @@ func TestSession_ReportToMain(t *testing.T) {
 	}
 }
 
-// reportToMain stops past SessionMaxReports.
-func TestSession_ReportToMainCap(t *testing.T) {
-	model := scripted(
-		step{calls: []call{{"c1", "design", `{}`}}},
-		step{text: "started it"},
-		step{calls: []call{{"r1", "reportToMain", `{"text":"one"}`}}},
-		step{calls: []call{{"r2", "reportToMain", `{"text":"two"}`}}},
-		step{text: "v1"},
-		step{text: "extra"},
-	)
-	h := makeRuntime(t, model, func(c *agentenkit.AgentConfig) { c.SessionMaxReports = 1 })
-	var results []agentenkit.SessionResult
-	starts := 0
-	chat := sessionAgent(h, agentenkit.ParkOnSessionOptions{}, &results, &starts)
-	ran := h.run(t, chat, agentenkit.RunInput{Prompt: "go"})
-	h.drain(t)
-	mustEqual(t, len(h.events(ran.ThreadID, "SESSION_STATUS")), 1, "one update sent")
-	raw, _ := json.Marshal(model.Params()[4].Messages)
-	if !strings.Contains(string(raw), "at most 1 updates") {
-		t.Fatal("the second call is refused with a reason the model reads")
-	}
-}
-
 // The main agent carries an ended session on with manageSessions resume.
 func TestSession_ManageSessionsResume(t *testing.T) {
 	var started func() string
@@ -642,5 +620,170 @@ func TestSession_ManageSessionsResume(t *testing.T) {
 	mustEqual(t, len(h.events(ran.ThreadID, "SESSION_RESUMED")), 1, "SESSION_RESUMED")
 	if sessionsOf(t, h, ran.ThreadID)[0].RunID == started() {
 		t.Fatal("the session runs again on a new run")
+	}
+}
+
+// A tool behind an approval can start a session: after the approval, the
+// call gets the placeholder and the session reports.
+func TestSession_ApprovedToolStartsASession(t *testing.T) {
+	model := scripted(
+		step{calls: []call{{"c1", "designAfterOk", `{}`}}},
+		step{text: "started it"},
+		step{text: "built it"},
+		step{text: "noted"},
+	)
+	h := makeRuntime(t, model, func(c *agentenkit.AgentConfig) { c.HITLTTL = time.Hour })
+	designAfterOk := agentenkit.MarkRequiresConfirmation(tool("designAfterOk", func(ctx context.Context, _ map[string]any) (string, error) {
+		run, _ := agentenkit.ToolRunFromContext(ctx)
+		hd, err := run.StartSession(ctx, agentenkit.SessionRequest{Name: "ok:design", Instructions: "Build it."})
+		if err != nil {
+			return "", err
+		}
+		return "", agentenkit.ParkOnSession(hd, agentenkit.ParkOnSessionOptions{})
+	}))
+	chat := h.rt.CreateStreamTextAgent(agentenkit.StreamTextAgentSpec{Name: "chat", Model: "gpt-4o", Tools: []agentenkit.Tool{designAfterOk}})
+	ran := h.run(t, chat, agentenkit.RunInput{Prompt: "go"})
+	h.drain(t)
+	mustEqual(t, h.thread(t, ran.ThreadID).State, agentenkit.StateWaitingForInput, "waits on the approval")
+	if r, err := h.rt.HITL.Respond(h.ctx, agentenkit.RespondInput{ThreadID: ran.ThreadID, ToolCallID: "c1", Approved: true}); err != nil || !r.Delivered {
+		t.Fatalf("respond: %v %+v", err, r)
+	}
+	h.drain(t)
+	placeholder := false
+	for _, m := range h.storage.MessageRows(ran.ThreadID) {
+		if m.Role == agentenkit.RoleTool && strings.Contains(string(m.Content), "works on its own") {
+			placeholder = true
+		}
+		if strings.Contains(string(m.Content), "__agentenkit_session_park__") {
+			t.Fatal("the model must never see the session park box")
+		}
+	}
+	if !placeholder {
+		t.Fatal("the approved call has the placeholder")
+	}
+	if !hasUserMessage(h, ran.ThreadID, "built it") {
+		t.Fatal("the session reported")
+	}
+}
+
+// flakyQueue fails Enqueue while fail is set.
+type flakyQueue struct {
+	*memory.Queue
+	fail *bool
+}
+
+func (q flakyQueue) Enqueue(ctx context.Context, job ports.RunJob, opts *ports.EnqueueOptions) error {
+	if *q.fail {
+		return errors.New("queue down")
+	}
+	return q.Queue.Enqueue(ctx, job, opts)
+}
+
+// A carry-on run that is never queued ends the session; it does not stay
+// "running".
+func TestSession_CarryOnNeverQueuedEndsTheSession(t *testing.T) {
+	model := scripted(
+		step{calls: []call{{"c1", "design", `{}`}}},
+		step{text: "started it"},
+		step{text: "v1"},
+		step{text: "noted"},
+	)
+	fail := false
+	h := makeRuntimeOpts(t, model, func(o *agentenkit.RuntimeOptions) {
+		o.Queue = flakyQueue{Queue: o.Queue.(*memory.Queue), fail: &fail}
+	})
+	var results []agentenkit.SessionResult
+	starts := 0
+	chat := sessionAgent(h, agentenkit.ParkOnSessionOptions{}, &results, &starts)
+	ran := h.run(t, chat, agentenkit.RunInput{Prompt: "go"})
+	h.drain(t)
+	s := sessionsOf(t, h, ran.ThreadID)[0]
+	fail = true
+	again, _ := chat.Run(h.ctx, agentenkit.RunInput{ThreadID: s.ThreadID, Prompt: "carry on"})
+	fail = false
+	mustEqual(t, again.Accepted, false, "not queued")
+	mustEqual(t, sessionsOf(t, h, ran.ThreadID)[0].State, "failed", "the session ended")
+}
+
+// Stopping the main thread stops sessions an earlier run started.
+func TestSession_StopTheMainThreadStopsEarlierSessions(t *testing.T) {
+	model := scripted(
+		step{calls: []call{{"c1", "design", `{}`}}},
+		step{text: "started it"},
+		step{calls: []call{{"s1", "deploy", `{}`}}}, // the session waits
+		step{calls: []call{{"m2", "deploy", `{}`}}}, // a later main run waits too
+	)
+	h := makeRuntime(t, model, func(c *agentenkit.AgentConfig) { c.HITLTTL = time.Hour })
+	var results []agentenkit.SessionResult
+	starts := 0
+	deploy := agentenkit.MarkRequiresConfirmation(tool("deploy", func(context.Context, map[string]any) (string, error) { return "ok", nil }))
+	chat := sessionAgent(h, agentenkit.ParkOnSessionOptions{}, &results, &starts, deploy)
+	ran := h.run(t, chat, agentenkit.RunInput{Prompt: "go"})
+	h.drain(t)
+	s := sessionsOf(t, h, ran.ThreadID)[0]
+	h.run(t, chat, agentenkit.RunInput{ThreadID: ran.ThreadID, Prompt: "deploy too"})
+	h.drain(t)
+	if stop, err := chat.Stop(h.ctx, ran.ThreadID, nil); err != nil || !stop.Accepted {
+		t.Fatalf("stop: %v %+v", err, stop)
+	}
+	h.drain(t)
+	mustEqual(t, h.thread(t, s.ThreadID).State, agentenkit.StateCancelled, "the earlier run's session stopped")
+}
+
+// SessionMaxConcurrent counts the whole thread.
+func TestSession_MaxConcurrentCountsTheThread(t *testing.T) {
+	model := scripted(
+		step{calls: []call{{"c1", "design", `{}`}}},
+		step{text: "started it"},
+		step{calls: []call{{"s1", "deploy", `{}`}}}, // the session waits
+		step{calls: []call{{"c2", "design", `{}`}}}, // a later main run
+		step{text: "could not start another"},
+	)
+	h := makeRuntime(t, model, func(c *agentenkit.AgentConfig) {
+		c.HITLTTL = time.Hour
+		c.SessionMaxConcurrent = 1
+	})
+	var results []agentenkit.SessionResult
+	starts := 0
+	deploy := agentenkit.MarkRequiresConfirmation(tool("deploy", func(context.Context, map[string]any) (string, error) { return "ok", nil }))
+	chat := sessionAgent(h, agentenkit.ParkOnSessionOptions{}, &results, &starts, deploy)
+	ran := h.run(t, chat, agentenkit.RunInput{Prompt: "go"})
+	h.drain(t)
+	h.run(t, chat, agentenkit.RunInput{ThreadID: ran.ThreadID, Prompt: "one more section"})
+	h.drain(t)
+	mustEqual(t, len(h.events(ran.ThreadID, "SESSION_STARTED")), 1, "only one session started")
+	raw, _ := json.Marshal(model.Params()[4].Messages)
+	if !strings.Contains(string(raw), "SessionMaxConcurrent") {
+		t.Fatal("the second start is refused with a reason the model reads")
+	}
+}
+
+// A session keeps its agent's own system prompt after the session prompt.
+func TestSession_KeepsItsOwnSystemPrompt(t *testing.T) {
+	model := scripted(
+		step{calls: []call{{"c1", "design", `{}`}}},
+		step{text: "started it"},
+		step{text: "v1"},
+		step{text: "noted"},
+	)
+	h := makeRuntime(t, model)
+	starts := 0
+	design := tool("design", func(ctx context.Context, _ map[string]any) (string, error) {
+		run, _ := agentenkit.ToolRunFromContext(ctx)
+		hd, err := run.StartSession(ctx, agentenkit.SessionRequest{Name: "hero:design", Instructions: "Build it."})
+		if err != nil {
+			return "", err
+		}
+		starts++
+		return "", agentenkit.ParkOnSession(hd, agentenkit.ParkOnSessionOptions{})
+	})
+	chat := h.rt.CreateStreamTextAgent(agentenkit.StreamTextAgentSpec{Name: "chat", Model: "gpt-4o", System: "You write tidy HTML.", Tools: []agentenkit.Tool{design}})
+	h.run(t, chat, agentenkit.RunInput{Prompt: "go"})
+	h.drain(t)
+	p := model.Params()[2]
+	raw, _ := json.Marshal(p.Messages)
+	prompt := p.System + string(raw)
+	if !strings.Contains(prompt, "You are a session") || !strings.Contains(prompt, "You write tidy HTML.") {
+		t.Fatal("a session has the session prompt and its own")
 	}
 }
