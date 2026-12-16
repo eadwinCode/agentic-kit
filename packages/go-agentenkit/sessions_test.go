@@ -922,3 +922,62 @@ func TestSession_KeepsItsOwnSystemPrompt(t *testing.T) {
 		t.Fatal("a session has the session prompt and its own")
 	}
 }
+
+// reportToMain refuses an empty text or an unknown status, and sends nothing.
+func TestSession_ReportToMainRefusesBadInput(t *testing.T) {
+	model := scripted(
+		step{calls: []call{{"c1", "design", `{}`}}},
+		step{text: "started it"},
+		step{calls: []call{{"r1", "reportToMain", `{"text":"   "}`}}},
+		step{calls: []call{{"r2", "reportToMain", `{"status":"nope","text":"x"}`}}},
+		step{text: "v1"},
+		step{text: "noted"},
+	)
+	h := makeRuntime(t, model)
+	var results []agentenkit.SessionResult
+	starts := 0
+	chat := sessionAgent(h, agentenkit.ParkOnSessionOptions{}, &results, &starts)
+	ran := h.run(t, chat, agentenkit.RunInput{Prompt: "go"})
+	h.drain(t)
+	mustEqual(t, len(h.events(ran.ThreadID, "SESSION_STATUS")), 0, "nothing sent")
+	raw, _ := json.Marshal(model.Params()[3].Messages)
+	if !strings.Contains(string(raw), "text is empty") {
+		t.Fatal("the model reads why an empty text was refused")
+	}
+	raw, _ = json.Marshal(model.Params()[4].Messages)
+	if !strings.Contains(string(raw), "status must be one of") {
+		t.Fatal("the model reads why an unknown status was refused")
+	}
+}
+
+// Carrying a session on is refused past SessionMaxConcurrent.
+func TestSession_CarryOnRefusedPastTheLimit(t *testing.T) {
+	model := scripted(
+		step{calls: []call{{"c1", "design", `{}`}}},
+		step{text: "started it"},
+		step{text: "v1"},                            // session A ends
+		step{calls: []call{{"c2", "design", `{}`}}}, // the report wakes main: it starts B
+		step{text: "noted"},
+		step{calls: []call{{"s1", "deploy", `{}`}}}, // session B waits
+	)
+	h := makeRuntime(t, model, func(c *agentenkit.AgentConfig) {
+		c.HITLTTL = time.Hour
+		c.SessionMaxConcurrent = 1
+	})
+	var results []agentenkit.SessionResult
+	starts := 0
+	deploy := agentenkit.MarkRequiresConfirmation(tool("deploy", func(context.Context, map[string]any) (string, error) { return "ok", nil }))
+	chat := sessionAgent(h, agentenkit.ParkOnSessionOptions{}, &results, &starts, deploy)
+	ran := h.run(t, chat, agentenkit.RunInput{Prompt: "go"})
+	h.drain(t)
+	list := sessionsOf(t, h, ran.ThreadID)
+	mustEqual(t, len(list), 2, "two sessions")
+	mustEqual(t, list[0].State, "completed", "A ended")
+	mustEqual(t, list[1].State, "waiting", "B waits")
+	again, err := chat.Run(h.ctx, agentenkit.RunInput{ThreadID: list[0].ThreadID, Prompt: "carry on"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustEqual(t, again.Accepted, false, "refused")
+	mustEqual(t, again.Reason, ports.RefusedSessionLimit, "session_limit")
+}
