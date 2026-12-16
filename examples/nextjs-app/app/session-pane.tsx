@@ -1,9 +1,17 @@
 'use client';
 
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useAgentThread, type SessionView } from 'use-agentenkit';
 
 const live = (state: string) => state === 'running' || state === 'waiting';
+
+const endedText: Record<string, string> = {
+  completed: 'finished',
+  failed: 'failed',
+  cancelled: 'was cancelled',
+  stopped: 'was stopped',
+  timed_out: 'timed out',
+};
 
 /** One session, opened on its own sub-thread. It is a second useAgentThread
  *  bound to the session's thread, so everything the main page shows for a
@@ -30,13 +38,23 @@ export function SessionPane({ session, onClose }: { session: SessionView; onClos
   });
   const [text, setText] = useState('');
   const [interrupt, setInterrupt] = useState(false);
+  const [sendError, setSendError] = useState<string | null>(null);
+  // The brief is the first user message; later ones are yours.
+  const briefId = useMemo(() => entries.find((x) => x.role === 'user')?.id, [entries]);
   const running = agentState === 'QUEUED' || agentState === 'RUNNING' || agentState === 'WAITING_FOR_INPUT';
 
-  const send = (e: React.FormEvent) => {
+  const send = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!text.trim()) return;
-    void steer(text.trim(), { interrupt });
+    const msg = text.trim();
+    if (!msg) return;
     setText('');
+    setSendError(null);
+    const res = await steer(msg, { interrupt });
+    if (!res.accepted) {
+      // Refused (the session may have just ended): give the text back.
+      setText(msg);
+      setSendError(res.error ?? res.reason ?? 'The session did not take this message.');
+    }
   };
 
   return (
@@ -68,12 +86,12 @@ export function SessionPane({ session, onClose }: { session: SessionView; onClos
 
       <div className="session-body">
         {historyLoading && <p className="empty">Loading session…</p>}
-        {entries.map((e, i) =>
+        {entries.map((e) =>
           e.kind === 'tool' ? (
             <p key={e.id} className="tool">{e.text}</p>
           ) : e.kind === 'reasoning' ? null : (
             <div key={e.id} className={`message ${e.role}`}>
-              <span className="message-role">{e.role !== 'user' ? 'Session' : entries.findIndex((x) => x.role === 'user') === i ? 'Brief' : 'You'}</span>
+              <span className="message-role">{e.role !== 'user' ? 'Session' : e.id === briefId ? 'Brief' : 'You'}</span>
               <div className="bubble">{e.text}</div>
             </div>
           ),
@@ -124,8 +142,9 @@ export function SessionPane({ session, onClose }: { session: SessionView; onClos
 
       {/* The chat box: send the session a message. While it works, the
           message is read at its next step (or now, with interrupt). */}
+      {sendError && <p className="session-ended">✕ {sendError}</p>}
       {live(session.state) ? (
-        <form className="session-composer" onSubmit={send}>
+        <form className="session-composer" onSubmit={(e) => void send(e)}>
           <input value={text} onChange={(e) => setText(e.target.value)} placeholder="Message this session…" />
           <label title="Cut its current step and read this now">
             <input type="checkbox" checked={interrupt} onChange={(e) => setInterrupt(e.target.checked)} /> interrupt
@@ -135,7 +154,7 @@ export function SessionPane({ session, onClose }: { session: SessionView; onClos
           </button>
         </form>
       ) : (
-        <p className="session-ended">This session has {session.state}. It can no longer get messages.</p>
+        <p className="session-ended">This session {endedText[session.state] ?? `ended (${session.state})`}. It can no longer get messages.</p>
       )}
     </aside>
   );
