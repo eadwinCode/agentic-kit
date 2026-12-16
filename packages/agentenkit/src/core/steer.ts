@@ -11,7 +11,7 @@ import type { ExecutionState } from './types.js';
 import { reclaimIfOrphaned } from './reclaim.js';
 import { currentRunId, interruptKey, setInboxHint, THREAD_KEY_TTL_SECONDS } from './keys.js';
 import { ACTIVE_STATES, publish, publishEvent, publishNotice } from './publish.js';
-import { userContent } from './messages.js';
+import { inputContent } from './messages.js';
 import { poke } from './hitl.js';
 import { dropInterrupt, readInbox, unqueueMessage } from './inbox.js';
 
@@ -81,7 +81,7 @@ export async function steer(deps: RuntimePorts, agent: RegisteredAgent, input: S
     messageId,
     runId: runId ?? '',
     mode,
-    content: userContent(input.prompt, input.attachments),
+    content: inputContent(input),
     ...(input.clientMessageId ? { clientMessageId: input.clientMessageId } : {}),
     queuedAt: new Date().toISOString(),
   });

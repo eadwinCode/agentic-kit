@@ -208,7 +208,7 @@ const buildSection = tool({
         `Write the HTML for the "${section}" section of a page. Brief: ${brief}. ` +
         'First hand the copywriting to a subagent with spawnSubagent (ask it for a headline and two lines of text), ' +
         'then write the HTML with that copy. Answer with the HTML only. ' +
-        'If you need to ask the main thread something, or tell it about a change, use reportToMain.',
+        'When the user asks you to update the main thread, use reportToMain.',
       // Its own tools. spawnSubagent comes on top: the chat agent has
       // subagents turned on, so its sessions can delegate too.
       tools: ['sendEmail', 'web_search', 'web_fetch'],

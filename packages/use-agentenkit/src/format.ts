@@ -32,6 +32,7 @@ export function contentToText(content: unknown, format: EntryFormat): string {
       }
       if (part?.type === 'tool-result') return format.toolResult(undefined, part.result);
       if (part?.type === 'park-result') return parkResultLine(part, format);
+      if (part?.type === 'session-report') return typeof part.text === 'string' ? part.text : '';
       return '';
     })
     .filter(Boolean)
@@ -51,6 +52,14 @@ function parkResultLine(part: any, format: EntryFormat): string {
   const toolName = typeof part?.toolName === 'string' ? part.toolName : 'tool';
   const line = format.parkResult ?? defaultFormat.parkResult;
   return line(toolName, parkStatus(part?.status), part?.result);
+}
+
+/** The session-report part of stored content, if it has one: a session
+ *  agent's report to its main thread, stored on a user turn. */
+export function sessionReportOf(content: unknown): { session: string; status: string } | null {
+  if (!Array.isArray(content)) return null;
+  const part = content.find((p: any) => p?.type === 'session-report') as any;
+  return part ? { session: String(part.session ?? ''), status: String(part.status ?? '') } : null;
 }
 
 /** Whether stored content holds a background job's result. Such a turn is
@@ -152,6 +161,14 @@ export function contentToParts(
           result: part.result,
         });
         break;
+      case 'session-report':
+        out.push({
+          type: 'session-report',
+          session: String(part.session ?? ''),
+          status: String(part.status ?? ''),
+          text: typeof part.text === 'string' ? part.text : '',
+        });
+        break;
       case 'park-result':
         out.push({
           type: 'park-result',
@@ -184,7 +201,9 @@ export function messageToEntry(
   const containsToolActivity = parts.some(
     (part: any) => part?.type === 'tool-call' || part?.type === 'tool-result',
   );
-  const role = isParkResultContent(message.content) ? 'system' : message.role;
+  const report = sessionReportOf(message.content);
+  // A session's report is the session agent speaking, not the user.
+  const role = report ? 'assistant' : isParkResultContent(message.content) ? 'system' : message.role;
   return {
     id: message.id,
     kind:
@@ -196,6 +215,7 @@ export function messageToEntry(
     role,
     text,
     agentId: message.agentId ?? null,
+    ...(report ? { session: report.session } : {}),
     parts: structured,
   };
 }

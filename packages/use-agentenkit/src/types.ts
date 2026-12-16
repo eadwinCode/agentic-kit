@@ -41,7 +41,11 @@ export type EntryPart =
       toolName: string;
       status: ParkResultStatus;
       result: unknown;
-    };
+    }
+  /** A session's report or status update to its main thread. The model
+   *  reads it as a user turn, but the session agent sent it: the entry that
+   *  holds it is an `assistant` entry with `session` set. */
+  | { type: 'session-report'; session: string; status: string; text: string };
 
 /** How a background job (a detached park) ended. */
 export type ParkResultStatus = 'finished' | 'denied' | 'timed_out';
@@ -54,6 +58,9 @@ export interface ChatEntry {
   role: MessageRole;
   text: string;
   agentId?: string | null;
+  /** Set when a session agent sent this entry (its report to the main
+   *  thread): the session's name. */
+  session?: string;
   /** The entry's structured parts. `text` stays the flat rendering. */
   parts: EntryPart[];
 }

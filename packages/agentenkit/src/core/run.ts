@@ -11,7 +11,7 @@ import { randomUUID } from 'node:crypto';
 import { ACTIVE_STATES, publish, publishEvent, publishNotice, transition } from './publish.js';
 import { mergeProviderOptions, type ExecutionState } from './types.js';
 import { enqueueJob } from './lease.js';
-import { userContent } from './messages.js';
+import { inputContent, SESSION_REPORT } from './messages.js';
 import { steer } from './steer.js';
 
 export { userContent } from './messages.js';
@@ -91,6 +91,8 @@ export async function run(
         ...(input.attachments ? { attachments: input.attachments } : {}),
         ...(input.clientMessageId ? { clientMessageId: input.clientMessageId } : {}),
         ...(input.state ? { state: input.state } : {}),
+        // A session's report stays one when it is queued.
+        ...(SESSION_REPORT in input ? { [SESSION_REPORT]: (input as any)[SESSION_REPORT] } : {}),
       });
       return {
         accepted: steered.accepted, threadId,
@@ -245,7 +247,7 @@ export async function run(
     if (!fromInbox) {
       const userMessage = await deps.storage.messages.append(threadId, {
         role: 'user',
-        content: userContent(input.prompt, input.attachments),
+        content: inputContent(input),
       });
 
       // The user's turn goes on the bus like everything else (§2.2). Without it

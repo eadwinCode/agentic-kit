@@ -755,7 +755,7 @@ func reportSession(ctx context.Context, deps ports.RuntimePorts, link *sessionLi
 	if res.Text != "" {
 		text += "\nResult:\n" + res.Text
 	}
-	r, err := Run(ctx, deps, agent, ports.RunInput{ThreadID: link.ParentThreadID, Prompt: text, IfActive: ports.SteerModeQueue})
+	r, err := Run(withSessionReport(ctx, link.Name, res.State, text), deps, agent, ports.RunInput{ThreadID: link.ParentThreadID, Prompt: text, IfActive: ports.SteerModeQueue})
 	if err != nil || !r.Accepted {
 		msg := r.Error
 		if err != nil {
@@ -914,7 +914,7 @@ func sessionNote(all []SessionInfo) string {
 
 // manageSessionsInput is the manageSessions tool's input.
 type manageSessionsInput struct {
-	Action     string `json:"action" jsonschema:"enum=list,enum=stop,enum=message,enum=cancel_message,enum=answer,enum=resume,description=What to do: list your sessions; stop one; send one a message; take back a message it has not read yet; answer one of its approvals; or resume one that ended with a new message"`
+	Action     string `json:"action" jsonschema:"enum=list,enum=stop,enum=message,enum=cancel_message,enum=answer,enum=resume,description=What to do: list your sessions; stop one; send one a message; take back a message it has not read yet; answer one of its approvals; or resume one with a new message (an ended one carries on; one still going gets it as a message)"`
 	RunID      string `json:"runId,omitempty" jsonschema:"description=The session's run id (from list). Needed for every action but list"`
 	Message    string `json:"message,omitempty" jsonschema:"description=For message and resume: the text to send"`
 	Interrupt  bool   `json:"interrupt,omitempty" jsonschema:"description=For message: cut the session's current step and read the message now, instead of after the step"`
@@ -978,14 +978,12 @@ func manageSessionsTool(deps ports.RuntimePorts, threadID string, host *sessionH
 				}
 				return string(MarshalPayload(r)), nil
 			case "resume":
-				if target.State == "running" || target.State == "waiting" {
-					return jsonString(map[string]any{"error": "This session is still going: use message"}), nil
-				}
 				if strings.TrimSpace(in.Message) == "" {
 					return jsonString(map[string]any{"error": "resume needs a message"}), nil
 				}
-				// Run sees the session link and reopens it as a session.
-				r, err := Run(ctx, deps, host.agent, ports.RunInput{ThreadID: target.ThreadID, Prompt: in.Message, State: state})
+				// Run sees the session link and reopens an ended session; one
+				// still going gets the message queued into its run.
+				r, err := Run(ctx, deps, host.agent, ports.RunInput{ThreadID: target.ThreadID, Prompt: in.Message, IfActive: "queue", State: state})
 				if err != nil {
 					return "", err
 				}
@@ -1185,7 +1183,10 @@ func markSessionResumed(ctx context.Context, deps ports.RuntimePorts, threadID s
 const SessionPrompt = "You are a session: an independent worker started by a main thread. Work on your own. " +
 	"When you finish the task you were started for, the main thread hears about it by itself. " +
 	"Use the reportToMain tool when the user asks you to update the main thread, " +
-	"or when something the main thread must know has changed."
+	"or when something the main thread must know has changed. " +
+	"reportToMain does not wait for a reply: after you send an update, carry on with your task. " +
+	"Never send the same update twice. If you cannot go on without an answer, send one question " +
+	"and end your turn: the answer comes to you as a new message."
 
 // SessionStatuses are the kinds of status a session sends its main thread.
 var SessionStatuses = []string{"done", "waiting", "working", "problem", "question"}
@@ -1228,7 +1229,7 @@ func reportToMainTool(deps ports.RuntimePorts, threadID string, link *sessionLin
 				Logger(deps).Warn("session status not published on the main thread", "err", err)
 			}
 			prompt := fmt.Sprintf("[session status] Session %q (run %s): %s\n%s", link.Name, link.RunID, status, text)
-			r, err := Run(ctx, deps, agent, ports.RunInput{ThreadID: link.ParentThreadID, Prompt: prompt, IfActive: ports.SteerModeQueue, State: state})
+			r, err := Run(withSessionReport(ctx, link.Name, status, prompt), deps, agent, ports.RunInput{ThreadID: link.ParentThreadID, Prompt: prompt, IfActive: ports.SteerModeQueue, State: state})
 			if err != nil {
 				return "", err
 			}

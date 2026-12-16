@@ -282,6 +282,11 @@ const sessions = await runtime.listSessions(threadId);
 return Response.json({ sessions });
 ```
 
+A session's report to the main thread (its first-task report, or a
+`reportToMain` update) is the session agent speaking. Its entry has
+`role: 'assistant'` and `session` set to the session's name, so show it under
+that name, not as the user. It never shows in `queued`.
+
 ## Routes
 
 | Route | Method | Default |

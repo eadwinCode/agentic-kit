@@ -4,6 +4,8 @@ import { mergeSessions, useAgentThread } from '../src/useAgentThread.js';
 import type { FetchLike } from '../src/config.js';
 import type { SessionView, ThreadSnapshot } from '../src/types.js';
 import { harness } from './helpers.js';
+import { messageToEntry } from '../src/format.js';
+import { defaultFormat } from '../src/config.js';
 
 // Sessions: agent runs on their own sub-threads, started by a tool of this
 // thread's run.
@@ -142,6 +144,16 @@ describe('messageSession when the list is behind', () => {
     expect(h.calls.some((c) => c.url.includes('/api/agent/steer'))).toBe(true);
     expect(bodyOf(h.calls, '/api/agent/run')).toMatchObject({ threadId: 's1', prompt: 'carry on' });
     expect(ok).toBe(true);
+  });
+});
+
+describe('a session report', () => {
+  it('is the session agent speaking, not the user', () => {
+    const entry = messageToEntry({
+      id: 'm1', role: 'user',
+      content: [{ type: 'session-report', session: 'hero:design', status: 'completed', text: '[session report] done' }],
+    }, defaultFormat);
+    expect(entry).toMatchObject({ role: 'assistant', session: 'hero:design', kind: 'text', text: '[session report] done' });
   });
 });
 

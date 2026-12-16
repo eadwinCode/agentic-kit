@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"strings"
 
@@ -45,6 +46,8 @@ type ContentPart struct {
 	// Image is an image part's URL (or data: URL), the AI SDK field name.
 	Image    string `json:"image,omitempty"`
 	MimeType string `json:"mimeType,omitempty"`
+	// Session is a session-report part's session name.
+	Session string `json:"session,omitempty"`
 	// Status is a park-result part's outcome: "finished", "denied" or
 	// "timed_out" (see parkResultContent).
 	Status string `json:"status,omitempty"`
@@ -106,6 +109,26 @@ func loadedOptions(stored map[string]any, extra map[string]any) map[string]any {
 
 // UserContent encodes a user turn: plain text alone, or text plus the
 // images attached to it (§5.1).
+// sessionReportCtxKey carries a session's report part on a Run or Steer
+// context, so its prompt is stored as the report, not as text the user typed.
+type sessionReportCtxKey struct{}
+
+// withSessionReport marks a Run as a session's report to its main thread.
+// The model reads it as a user turn, but the session agent sent it: the
+// stored part says so, and a UI shows it as the session speaking.
+func withSessionReport(ctx context.Context, session, status, text string) context.Context {
+	return context.WithValue(ctx, sessionReportCtxKey{}, ContentPart{Type: "session-report", Session: session, Status: status, Text: text})
+}
+
+// inputContent is a run or steer input's stored content: the session report
+// part the context carries, else the user's text and images.
+func inputContent(ctx context.Context, text string, attachments []ports.Attachment) json.RawMessage {
+	if p, ok := ctx.Value(sessionReportCtxKey{}).(ContentPart); ok {
+		return PartsContent([]ContentPart{p})
+	}
+	return UserContent(text, attachments)
+}
+
 func UserContent(text string, attachments []ports.Attachment) json.RawMessage {
 	if len(attachments) == 0 {
 		return TextContent(text)
@@ -373,6 +396,9 @@ func MessageFromDTO(m ports.MessageDTO) provider.Message {
 			}
 		case "park-result":
 			out.Content = append(out.Content, provider.Part{Type: provider.PartText, Text: parkResultText(p)})
+		case "session-report":
+			// A session's report: the model reads its text.
+			out.Content = append(out.Content, provider.Part{Type: provider.PartText, Text: p.Text})
 		}
 	}
 	return out

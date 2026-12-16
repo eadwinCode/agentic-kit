@@ -62,7 +62,7 @@ func isUserTurn(m ports.MessageDTO) bool {
 	}
 	parts := ParseContent(m.Content)
 	for _, p := range parts {
-		if p.Type != "park-result" {
+		if p.Type != "park-result" && p.Type != "session-report" {
 			return true
 		}
 	}

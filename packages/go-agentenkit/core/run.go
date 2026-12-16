@@ -338,7 +338,7 @@ func run(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgent, i
 	// the inbox's.
 	if !fromInbox {
 		userMessage, err := deps.Storage.Messages.Append(ctx, threadID, ports.NewMessage{
-			Role: ports.RoleUser, Content: UserContent(input.Prompt, input.Attachments),
+			Role: ports.RoleUser, Content: inputContent(ctx, input.Prompt, input.Attachments),
 		})
 		if err != nil {
 			return ports.RunResult{}, err

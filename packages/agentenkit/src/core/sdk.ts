@@ -107,6 +107,9 @@ function toModelPart(raw: unknown): unknown {
     // A detached park's result: the model reads it as one line of text.
     case 'park-result':
       return { type: 'text', text: parkResultText(p) };
+    // A session's report: the model reads its text.
+    case 'session-report':
+      return { type: 'text', text: String(p.text ?? '') };
     case 'redacted-reasoning': {
       const { data, type: _t, ...rest } = p;
       return {

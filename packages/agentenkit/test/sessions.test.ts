@@ -349,6 +349,35 @@ describe('session fixes', () => {
     expect(s!.runId).not.toBe(at.started());
   });
 
+  it('manageSessions resume on a session still going queues the message', async () => {
+    const at: { started?: () => string } = {};
+    const r = await setup([
+      calls('c1', 'design'), text('started it'), calls('s1', 'deploy'), // the session waits
+      () => calls('m1', 'manageSessions', { action: 'resume', runId: at.started!(), message: 'go on' }),
+      text('sent'),
+    ]);
+    const ran = await r.chat.run({ prompt: 'go' });
+    at.started = () => (r.events(ran.threadId, 'SESSION_STARTED')[0]!.payload as any).runId;
+    await r.drain();
+    await r.chat.run({ threadId: ran.threadId, prompt: 'tell it to go on' });
+    await r.drain();
+    const msgs = r.storage.messages.store.get(ran.threadId)!;
+    const result = msgs.find((m) => m.role === 'tool' && JSON.stringify(m.content).includes('manageSessions'));
+    expect(JSON.stringify(result!.content)).toContain('steered');
+    expect(r.events(ran.threadId, 'SESSION_RESUMED')).toHaveLength(0);
+  });
+
+  it('a report is stored as the session agent\'s, and the model reads its text', async () => {
+    const r = await setup([calls('c1', 'design'), text('started it'), text('built it'), text('noted')]);
+    const ran = await r.chat.run({ prompt: 'go' });
+    await r.drain();
+    const msgs = r.storage.messages.store.get(ran.threadId)!;
+    const report = msgs.find((m) => Array.isArray(m.content) && (m.content as any[])[0]?.type === 'session-report')!;
+    expect(report.role).toBe('user');
+    expect((report.content as any[])[0]).toMatchObject({ session: 'hero:design', status: 'completed' });
+    expect(JSON.stringify(r.prompts[3])).toContain('[session report]');
+  });
+
   it('a tool behind an approval can start a session', async () => {
     const r = await setup([calls('c1', 'designAfterOk'), text('started it'), text('built it'), text('noted')]);
     const ran = await r.chat.run({ prompt: 'go' });

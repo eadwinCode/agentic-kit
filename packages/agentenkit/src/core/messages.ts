@@ -144,6 +144,31 @@ export function userContent(text: string, attachments?: Array<{ url: string; med
   ];
 }
 
+/** A session's report or status update as it is stored: a part on a user
+ *  turn, because the model only reads user, assistant and tool turns. The
+ *  user did not type it: a UI shows it as a notice from the session. */
+export interface SessionReportPart {
+  type: 'session-report';
+  /** The session's name. */
+  session: string;
+  /** How its run ended (completed, failed, cancelled) for a report, or the
+   *  status it sent (done, working, question, ...) for an update. */
+  status: string;
+  /** What the model reads: the whole report, as text. */
+  text: string;
+}
+
+/** Set on a run's input (never by an app) so its prompt is stored as a
+ *  session report instead of as text the user typed. */
+export const SESSION_REPORT = Symbol.for('agentenkit.sessionReport');
+
+/** A run or steer input's stored content: a session report part when the
+ *  input carries one, else the user's text and images. */
+export function inputContent(input: { prompt: string; attachments?: Array<{ url: string; mediaType?: string }> }): unknown {
+  const report = (input as { [SESSION_REPORT]?: SessionReportPart })[SESSION_REPORT];
+  return report ? [report] : userContent(input.prompt, input.attachments);
+}
+
 /** A detached park's result as it is stored: a part on a user turn, so the
  *  run can carry on while the job works and hear back from it later. */
 export interface ParkResultPart {

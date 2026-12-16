@@ -75,7 +75,9 @@ When an agent runs as a session, the kit puts a short, fixed prompt before
 its own system prompt (`SESSION_PROMPT`, Go: `SessionPrompt`). It tells the
 model it is an independent worker, that its first task reports by itself,
 and to use `reportToMain` when asked or when something the main thread must
-know has changed. Apps do not set it.
+know has changed. It also says `reportToMain` does not wait for a reply: the
+session carries on, never sends the same update twice, and when it cannot go
+on without an answer it asks once and ends its turn. Apps do not set it.
 
 ### Rules
 
@@ -99,6 +101,13 @@ says how the run ended (`completed`, `failed` or `cancelled`) and, when it
 completed, its last answer. If the main thread has a run going, the message
 is queued for it. If the thread is idle, a new run starts, so the main agent
 can react.
+
+The report is the session agent speaking, not the user. The model reads it as
+a user turn (providers take only user, assistant and tool turns), but it is
+stored with one `session-report` part: `{ type, session, status, text }`.
+The React hook shows it as an `assistant` entry with `session` set, so a UI
+labels it with the session's name. `reportToMain` updates are stored the same
+way.
 
 After that, the session does not report by itself.
 
@@ -206,7 +215,8 @@ report wakes can still control them):
     session's step (a steer interrupt); without it, the message is queued;
   - `cancel_message`: take back a message the session has not read yet;
   - `answer`: approve or deny one of a session's approvals;
-  - `resume`: carry on a session that ended, with a new `message`.
+  - `resume`: send a session a new `message`. One that ended carries on;
+    one still going gets the message queued into its run.
 - a short "Your sessions" note at the end of its prompt, each step.
 
 > **Warning.** `answer` lets the model approve a session's actions with no

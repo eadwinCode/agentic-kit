@@ -36,6 +36,7 @@ export {
   formatCost,
   isToolError,
   isParkResultContent,
+  sessionReportOf,
   isToolParked,
   messageToEntry,
   messageToEntries,

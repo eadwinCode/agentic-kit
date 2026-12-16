@@ -622,6 +622,74 @@ func TestSession_ManageSessionsResume(t *testing.T) {
 	}
 }
 
+// manageSessions resume on a session still going queues the message into
+// its run.
+func TestSession_ManageSessionsResumeRunning(t *testing.T) {
+	var started func() string
+	model := scripted(
+		step{calls: []call{{"c1", "design", `{}`}}},
+		step{text: "started it"},
+		step{calls: []call{{"s1", "deploy", `{}`}}}, // the session waits
+		step{build: func() step {
+			return step{calls: []call{{"m1", "manageSessions", `{"action":"resume","runId":"` + started() + `","message":"go on"}`}}}
+		}},
+		step{text: "sent"},
+	)
+	h := makeRuntime(t, model, func(c *agentenkit.AgentConfig) { c.HITLTTL = time.Hour })
+	var results []agentenkit.SessionResult
+	starts := 0
+	deploy := agentenkit.MarkRequiresConfirmation(tool("deploy", func(context.Context, map[string]any) (string, error) { return "ok", nil }))
+	chat := sessionAgent(h, agentenkit.ParkOnSessionOptions{}, &results, &starts, deploy)
+	ran := h.run(t, chat, agentenkit.RunInput{Prompt: "go"})
+	started = func() string { return payload(h.events(ran.ThreadID, "SESSION_STARTED")[0])["runId"].(string) }
+	h.drain(t)
+	h.run(t, chat, agentenkit.RunInput{ThreadID: ran.ThreadID, Prompt: "tell it to go on"})
+	h.drain(t)
+	steered := false
+	for _, m := range h.storage.MessageRows(ran.ThreadID) {
+		if m.Role == agentenkit.RoleTool && strings.Contains(string(m.Content), "manageSessions") && strings.Contains(string(m.Content), "steered") {
+			steered = true
+		}
+	}
+	if !steered {
+		t.Fatal("the message was queued into the running session")
+	}
+	mustEqual(t, len(h.events(ran.ThreadID, "SESSION_RESUMED")), 0, "no new run")
+}
+
+// A report is stored as the session agent's, and the model reads its text.
+func TestSession_ReportIsTheSessionAgents(t *testing.T) {
+	model := scripted(
+		step{calls: []call{{"c1", "design", `{}`}}},
+		step{text: "started it"},
+		step{text: "built it"},
+		step{text: "noted"},
+	)
+	h := makeRuntime(t, model)
+	var results []agentenkit.SessionResult
+	starts := 0
+	chat := sessionAgent(h, agentenkit.ParkOnSessionOptions{}, &results, &starts)
+	ran := h.run(t, chat, agentenkit.RunInput{Prompt: "go"})
+	h.drain(t)
+	found := false
+	for _, m := range h.storage.MessageRows(ran.ThreadID) {
+		if strings.Contains(string(m.Content), `"type":"session-report"`) {
+			found = true
+			mustEqual(t, m.Role, agentenkit.RoleUser, "a user turn for the model")
+			if !strings.Contains(string(m.Content), `"session":"hero:design"`) || !strings.Contains(string(m.Content), `"status":"completed"`) {
+				t.Fatalf("the part names the session and how it ended: %s", m.Content)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("the report is a session-report part")
+	}
+	raw, _ := json.Marshal(model.Params()[3].Messages)
+	if !strings.Contains(string(raw), "[session report]") {
+		t.Fatal("the model reads the report's text")
+	}
+}
+
 // A tool behind an approval can start a session: after the approval, the
 // call gets the placeholder and the session reports.
 func TestSession_ApprovedToolStartsASession(t *testing.T) {

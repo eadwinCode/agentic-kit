@@ -223,7 +223,7 @@ export function App() {
               </div>
             ) : (
               <div key={e.id} className={`message ${e.role}`}>
-                <span className="message-role">{e.role === 'user' ? 'You' : 'Agent'}</span>
+                <span className="message-role">{e.session ? `Session · ${e.session}` : e.role === 'user' ? 'You' : 'Agent'}</span>
                 {editing?.id === e.id ? (
                   <form className="bubble editing" onSubmit={submitEdit}>
                     <textarea

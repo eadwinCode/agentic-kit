@@ -18,8 +18,7 @@ import {
   messageToEntry,
   stateActivity,
   toolCallOutcomes,
-  toolCallResults,
-} from './format.js';
+  toolCallResults, sessionReportOf } from './format.js';
 import { formatCursor, streamItemEvents } from './frames.js';
 import type {
   AgentActivity,
@@ -897,6 +896,9 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
         // The sender's own copy is found by the id it gave the message.
         case 'MESSAGE_QUEUED': {
           if (typeof p.messageId !== 'string') break;
+          // A session's report is not the user's to see queued or take
+          // back: it shows when it lands.
+          if (sessionReportOf(p.content)) break;
           const clientMessageId = typeof p.clientMessageId === 'string' ? p.clientMessageId : undefined;
           const item: QueuedMessage = {
             messageId: p.messageId,

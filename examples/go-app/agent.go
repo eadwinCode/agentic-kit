@@ -280,7 +280,7 @@ func (a *app) buildSection() agentenkit.Tool {
 				Instructions: fmt.Sprintf("Write the HTML for the %q section of a page. Brief: %s. ", in.Section, in.Brief) +
 					"First hand the copywriting to a subagent with spawnSubagent (ask it for a headline and two lines of text), " +
 					"then write the HTML with that copy. Answer with the HTML only. " +
-					"If you need to ask the main thread something, or tell it about a change, use reportToMain.",
+					"When the user asks you to update the main thread, use reportToMain.",
 				Tools: []string{"sendEmail", "web_search", "web_fetch"},
 			})
 			if err != nil {

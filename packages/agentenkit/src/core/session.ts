@@ -1,3 +1,5 @@
+import { SESSION_REPORT } from './messages.js';
+import type { RunInput } from '../ports/runtime.js';
 import { randomUUID } from 'node:crypto';
 import { tool } from 'ai';
 import { z } from 'zod';
@@ -541,7 +543,10 @@ async function reportSession(deps: RuntimePorts, link: SessionLink, res: Session
   let text = `[session report] Session ${JSON.stringify(link.name)} (run ${res.runId}) ended: ${res.state}.`;
   if (res.error) text += `\nError: ${res.error}`;
   if (res.text) text += `\nResult:\n${res.text}`;
-  const r = await run(deps, agent, { threadId: link.parentThreadId, prompt: text, ifActive: 'queue' });
+  const r = await run(deps, agent, {
+    threadId: link.parentThreadId, prompt: text, ifActive: 'queue',
+    [SESSION_REPORT]: { type: 'session-report', session: link.name, status: res.state, text },
+  } as RunInput);
   if (!r.accepted) warn(deps, 'session report not sent', { session: link.runId, err: r.error });
 }
 
@@ -717,7 +722,7 @@ export function manageSessionsTool(deps: RuntimePorts, threadId: string, host: S
       'See and control the sessions (sub-threads) this thread started: list them, stop one, send one a message, take back a message, answer an approval one waits on, or reopen one that ended.',
     inputSchema: z.object({
       action: z.enum(['list', 'stop', 'message', 'cancel_message', 'answer', 'resume'])
-        .describe('What to do: list your sessions; stop one; send one a message; take back a message it has not read yet; answer one of its approvals; or resume one that ended with a new message'),
+        .describe('What to do: list your sessions; stop one; send one a message; take back a message it has not read yet; answer one of its approvals; or resume one with a new message (an ended one carries on; one still going gets it as a message)'),
       runId: z.string().optional().describe("The session's run id (from list). Needed for every action but list"),
       message: z.string().optional().describe('For message and resume: the text to send'),
       interrupt: z.boolean().optional()
@@ -748,13 +753,11 @@ export function manageSessionsTool(deps: RuntimePorts, threadId: string, host: S
         case 'cancel_message':
           return cancelSteer(deps, { threadId: target.threadId, messageId: input.messageId ?? '', ...(state ? { state } : {}) });
         case 'resume': {
-          if (target.state === 'running' || target.state === 'waiting') {
-            return { error: 'This session is still going: use message' };
-          }
           if (!input.message?.trim()) return { error: 'resume needs a message' };
-          // run() sees the session link and reopens it as a session.
+          // run() sees the session link and reopens an ended session; one
+          // still going gets the message queued into its run.
           return run(deps, host.agent, {
-            threadId: target.threadId, prompt: input.message, ...(state ? { state } : {}),
+            threadId: target.threadId, prompt: input.message, ifActive: 'queue', ...(state ? { state } : {}),
           });
         }
         case 'answer':
@@ -831,7 +834,10 @@ export const SESSION_PROMPT =
   'You are a session: an independent worker started by a main thread. Work on your own. ' +
   'When you finish the task you were started for, the main thread hears about it by itself. ' +
   'Use the reportToMain tool when the user asks you to update the main thread, ' +
-  'or when something the main thread must know has changed.';
+  'or when something the main thread must know has changed. ' +
+  'reportToMain does not wait for a reply: after you send an update, carry on with your task. ' +
+  'Never send the same update twice. If you cannot go on without an answer, send one question ' +
+  'and end your turn: the answer comes to you as a new message.';
 
 /** The kinds of status a session sends its main thread. */
 export const SESSION_STATUSES = ['done', 'waiting', 'working', 'problem', 'question'] as const;
@@ -862,7 +868,8 @@ export function reportToMainTool(deps: RuntimePorts, threadId: string, link: Ses
       const prompt = `[session status] Session ${JSON.stringify(link.name)} (run ${link.runId}): ${status}\n${text}`;
       const r = await run(deps, agent, {
         threadId: link.parentThreadId, prompt, ifActive: 'queue', ...(state ? { state } : {}),
-      });
+        [SESSION_REPORT]: { type: 'session-report', session: link.name, status, text: prompt },
+      } as RunInput);
       if (!r.accepted) return { sent: false, error: r.error ?? 'not sent' };
       return { sent: true, ...(r.steered ? { queued: true } : { woke: true }) };
     },
