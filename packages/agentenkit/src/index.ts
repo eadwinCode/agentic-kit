@@ -164,6 +164,7 @@ export { reclaimIfOrphaned } from './core/reclaim.js';
 export {
   contextBudget, contextUsage, compactContext, compactionLine, historyTokens, isContextOverflow, CONTEXT_TOKEN_CEILING, type CompactOptions,
 } from './core/context.js';
+export { trimOldImages, imagePlaceholder, withViewedImages, IMAGE_TOKEN_ESTIMATE } from './core/images.js';
 export { Semaphore, runNestedAgent, spawnSubagentTool, type SubagentCtx } from './core/subagent.js';
 export { run } from './core/run.js';
 export { steer, cancelSteer, STEER_MODE_QUEUE, STEER_MODE_INTERRUPT } from './core/steer.js';
@@ -241,5 +242,5 @@ export {
   BUILTIN_TOOL_DEFINITIONS, BUILTIN_TOOL_NAMES, type BuiltinToolName, type BuiltinToolOptions,
   type WebFetchOptions, type WebSearchOptions,
   type ApprovalRule, type BashInput, type BashOptions, type CodeExecutionInput, type CodeExecutionOptions,
-  type TextEditorInput, type TextEditorOptions,
+  type TextEditorInput, type TextEditorOptions, type ViewImageOptions,
 } from './core/builtin/index.js';

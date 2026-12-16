@@ -19,6 +19,7 @@ import { withToolRun } from './builtin/run.js';
 import { withToolTimeout } from './steplimit.js';
 import { markPromptCaching } from './cache.js';
 import { promptHistory, promptMessages, repairDanglingToolCalls } from './messages.js';
+import { trimOldImages } from './images.js';
 import { runLoop, type LoopOutcome, type RunLedger } from './loop.js';
 import { compactContext, compactionLine, historyTokens } from './context.js';
 
@@ -486,7 +487,7 @@ export async function runNestedAgent(
       'nested run could not compact when it started; going on without it', {
         threadId, agentId: d.agentId, err: err instanceof Error ? err.message : String(err),
       });
-    const history = promptHistory(persisted);
+    const history = trimOldImages(promptHistory(persisted), ports.config.keepImageTurns);
     start = {
       messages: maybeCache(ports, repairDanglingToolCalls(promptMessages(history) as any[])),
       tokens: historyTokens(history),

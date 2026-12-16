@@ -5,6 +5,7 @@ import { publish } from './publish.js';
 import { fillTokens, providerMeta, recordCall, type RunLedger } from './usage.js';
 import { wireId } from './types.js';
 import { promptHistory, summaryOf, summaryUserTurn } from './messages.js';
+import { contentTokens, trimOldImages } from './images.js';
 
 /** Universal context ceiling across all models (§2.6) */
 export const CONTEXT_TOKEN_CEILING = 265_000;
@@ -50,7 +51,10 @@ export async function contextUsage(
 ): Promise<ContextUsage> {
   const { budget, line } = compactionLine(deps, model);
   // The main agent's stream only — a nested run's turns are its own (§2.7)
-  const history = promptHistory(await deps.storage.messages.list(threadId, { agentId: null }));
+  const history = trimOldImages(
+    promptHistory(await deps.storage.messages.list(threadId, { agentId: null })),
+    deps.config.keepImageTurns,
+  );
   return {
     usedTokens: historyTokens(history),
     budgetTokens: budget,
@@ -71,9 +75,10 @@ export function compactionLine(deps: RuntimePorts, model: string): { budget: num
   };
 }
 
-/** The size of a stored history, counted the way compaction counts it. */
+/** The size of a stored history, counted the way compaction counts it: each
+ *  image as IMAGE_TOKEN_ESTIMATE. */
 export const historyTokens = (history: Array<{ content: unknown }>) =>
-  history.reduce((sum, m) => sum + estimateTokens(m.content), 0);
+  history.reduce((sum, m) => sum + contentTokens(m.content), 0);
 
 /** What a compaction needs to know about the run it serves. */
 export interface CompactOptions {
@@ -118,7 +123,10 @@ export async function compactContext(
   // Scoped to one agent's stream: unscoped, delegated turns would be
   // compacted into — and then fed back through — the parent's prompt (§2.7)
   const agentId = opts.agentId ?? null;
-  const history = promptHistory(await deps.storage.messages.list(threadId, { agentId }));
+  const history = trimOldImages(
+    promptHistory(await deps.storage.messages.list(threadId, { agentId })),
+    deps.config.keepImageTurns,
+  );
 
   const total = historyTokens(history);
   if (!opts.force && !opts.due && total <= line) return history;
@@ -127,7 +135,7 @@ export async function compactContext(
   let tailStart = history.length;
   let tailTokens = 0;
   for (let i = history.length - 1; i >= 0; i -= 1) {
-    const t = estimateTokens(history[i]!.content);
+    const t = contentTokens(history[i]!.content);
     if (tailTokens + t > tailBudget) break;
     tailStart = i;
     tailTokens += t;
@@ -169,7 +177,7 @@ export async function compactContext(
   // share: a turn larger than that is what made the prompt too big, and
   // keeping it would send the same prompt again.
   const latest = tail.some((m) => m.role === 'user') ? undefined : latestUserTurn(older);
-  const userTurn = latest !== undefined && estimateTokens(latest) <= tailBudget ? latest : undefined;
+  const userTurn = latest !== undefined && contentTokens(latest) <= tailBudget ? latest : undefined;
   const summary = await deps.storage.messages.append(threadId, {
     role: 'system',
     content: { type: 'CONTEXT_SUMMARY', text, coversUpTo, ...(userTurn !== undefined ? { userTurn } : {}) },

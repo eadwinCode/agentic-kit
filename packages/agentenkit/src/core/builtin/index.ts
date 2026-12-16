@@ -11,6 +11,7 @@ import {
   type CodeExecutionOptions,
   type TextEditorOptions,
 } from './sandbox-tools.js';
+import { runViewImage, type ViewImageOptions } from './image.js';
 
 export interface BuiltinToolOptions {
   webSearch?: WebSearchOptions;
@@ -18,15 +19,18 @@ export interface BuiltinToolOptions {
   bash?: BashOptions;
   codeExecution?: CodeExecutionOptions;
   textEditor?: TextEditorOptions;
+  viewImage?: ViewImageOptions;
 }
 
-/** The port each tool needs, as `setupAgentCore({ tools })` names it. */
-const NEEDS: Record<BuiltinToolName, keyof BuiltinToolPorts> = {
+/** The port each tool needs, as `setupAgentCore({ tools })` names it; null
+ *  for one that needs none. */
+const NEEDS: Record<BuiltinToolName, keyof BuiltinToolPorts | null> = {
   web_search: 'search',
   web_fetch: 'fetcher',
   bash: 'sandbox',
   code_execution: 'sandbox',
   text_editor: 'sandbox',
+  view_image: null,
 };
 
 /** The built-in tools, ready for an agent's `tools`. Each is an ordinary AI
@@ -44,7 +48,7 @@ export function buildBuiltinTools(
       throw new Error(`builtinTools: no built-in tool is called ${JSON.stringify(name)}`);
     }
     const port = NEEDS[name];
-    if (!ports[port]) {
+    if (port && !ports[port]) {
       throw new Error(`builtinTools: ${name} needs setupAgentCore({ tools: { ${port} } })`);
     }
     const def = BUILTIN_TOOL_DEFINITIONS[name];
@@ -69,6 +73,8 @@ export function buildBuiltinTools(
             return runCodeExecution(options.codeExecution ?? {}, a, run, opts);
           case 'text_editor':
             return runTextEditor(options.textEditor ?? {}, a, run, opts);
+          case 'view_image':
+            return runViewImage(options.viewImage ?? {}, a, run);
         }
       },
     });
@@ -78,6 +84,7 @@ export function buildBuiltinTools(
 
 export { BUILTIN_TOOL_DEFINITIONS, BUILTIN_TOOL_NAMES, type BuiltinToolName } from './definitions.js';
 export type { WebFetchOptions, WebSearchOptions } from './web.js';
+export type { ViewImageOptions } from './image.js';
 export type {
   ApprovalRule, BashInput, BashOptions, CodeExecutionInput, CodeExecutionOptions, TextEditorInput, TextEditorOptions,
 } from './sandbox-tools.js';

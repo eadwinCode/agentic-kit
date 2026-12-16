@@ -48,27 +48,37 @@ func ContextBudget(deps ports.RuntimePorts, model string) int {
 // JavaScript string's length counts. Counting bytes instead would make the
 // two runtimes compact the same thread at different points.
 func estimateTokens(content []byte) int {
+	return (utf16Units(string(content)) + 3) / 4
+}
+
+// utf16Units is a string's length as JavaScript counts it.
+func utf16Units(s string) int {
 	units := 0
-	for _, r := range string(content) {
+	for _, r := range s {
 		if r >= 0x10000 {
 			units += 2
 		} else {
 			units++
 		}
 	}
-	return (units + 3) / 4
+	return units
 }
 
-// EstimateMessages is estimateTokens over a prompt. The platform uses it in
-// the two places no real count exists: how full the context is (§2.6), and
-// the prompt of a call that was cut off before the provider reported one
-// (§4). One rule for both, so the two can never disagree.
+// EstimateMessages is estimateTokens over a prompt, each image counted as
+// ImageTokenEstimate. The platform uses it in the two places no real count
+// exists: how full the context is (§2.6), and the prompt of a call that was
+// cut off before the provider reported one (§4). One rule for both, so the
+// two can never disagree.
 func EstimateMessages(messages []provider.Message) int {
 	raw, err := json.Marshal(messages)
 	if err != nil {
 		return 0
 	}
-	return estimateTokens(raw)
+	images, imageUnits := promptImages(messages)
+	if images == 0 {
+		return estimateTokens(raw)
+	}
+	return withImages(utf16Units(string(raw)), images, imageUnits)
 }
 
 // ContextUsage is the read-only view of the §2.6 budget math: what
@@ -80,7 +90,7 @@ func ContextUsage(ctx context.Context, deps ports.RuntimePorts, threadID, model 
 	if err != nil {
 		return ports.ContextUsage{}, err
 	}
-	history = PromptHistory(history)
+	history = TrimOldImages(PromptHistory(history), deps.Config.KeepImageTurns)
 	return ports.ContextUsage{
 		UsedTokens: HistoryTokens(history), BudgetTokens: budget,
 		CompactAtTokens: line,
@@ -100,11 +110,11 @@ func CompactionLine(deps ports.RuntimePorts, model string) (budget, line, tail i
 }
 
 // HistoryTokens is the size of a stored history, counted the way compaction
-// counts it.
+// counts it: each image as ImageTokenEstimate.
 func HistoryTokens(history []ports.MessageDTO) int {
 	used := 0
 	for _, m := range history {
-		used += estimateTokens(m.Content)
+		used += contentTokens(m.Content)
 	}
 	return used
 }
@@ -155,7 +165,7 @@ func CompactContext(ctx context.Context, deps ports.RuntimePorts, threadID, mode
 	if err != nil {
 		return nil, err
 	}
-	history := PromptHistory(stored)
+	history := TrimOldImages(PromptHistory(stored), deps.Config.KeepImageTurns)
 	total := HistoryTokens(history)
 	if !opts.Force && !opts.Due && total <= line {
 		return history, nil
@@ -165,7 +175,7 @@ func CompactContext(ctx context.Context, deps ports.RuntimePorts, threadID, mode
 	tailStart := len(history)
 	tailTokens := 0
 	for i := len(history) - 1; i >= 0; i-- {
-		t := estimateTokens(history[i].Content)
+		t := contentTokens(history[i].Content)
 		if tailTokens+t > tailBudget {
 			break
 		}
@@ -228,7 +238,7 @@ func CompactContext(ctx context.Context, deps ports.RuntimePorts, threadID, mode
 	// too big, and keeping it would send the same prompt again.
 	var userTurn json.RawMessage
 	if !hasUserTurn(tail) {
-		if turn := latestUserTurn(older); turn != nil && estimateTokens(turn) <= tailBudget {
+		if turn := latestUserTurn(older); turn != nil && contentTokens(turn) <= tailBudget {
 			userTurn = turn
 		}
 	}

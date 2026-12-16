@@ -73,6 +73,39 @@ kept one is no longer shown, since it is no longer the latest request.
 | `compactionTrigger` | 0.8 | Compact past this share of budget |
 | `contextTailShare` | 0.25 | Share kept verbatim |
 | `compactionModel` | gpt-4o-mini | Registry key of the model that writes the summary |
+| `keepImageTurns` | 0 | Images stay in the prompt for the latest this many user turns; 0 keeps all |
+
+### Images
+
+An image costs the same tokens on every step it stays in the prompt, and a
+user's attachment stays in the history for good. With `keepImageTurns: 1`,
+only the images of the latest user turn go to the model; each older one goes
+as a line of text with its link, "[An image from an earlier turn, not shown
+again: https://…]". A `data:` URL is the image itself, so its line leaves the
+data out. Only the prompt changes: the stored turns, and what clients show,
+keep their images.
+
+```ts
+config: { keepImageTurns: 1 } // Go: AgentConfig{KeepImageTurns: 1}
+```
+
+Give the agent the built-in `view_image` tool so it can look at an older image
+again when it needs to. It takes the link from the line, and the image is shown
+on the model's next step only, as a user turn added to that one prompt and
+never stored. It opens images a user attached anywhere in the thread; `allow`
+(Go: `ViewImageOptions.Allow`) can open other links your app vouches for, such
+as images it made. Leave it out for a model that cannot read images.
+
+```ts
+tools: { ...runtime.builtinTools(['view_image'], {
+  viewImage: { allow: (url) => url.startsWith('https://assets.example/') },
+}) }
+```
+
+The estimate counts each image as 1,600 tokens (`IMAGE_TOKEN_ESTIMATE`, Go:
+`ImageTokenEstimate`), about the most Claude bills for one, rather than the
+length of its link or data. A short link no longer looks free, and a `data:`
+URL no longer looks like a book.
 
 The summary is written by a cheap model, and that model is resolved through
 your own `resolveModel` — so a registry that has never heard of `gpt-4o-mini`

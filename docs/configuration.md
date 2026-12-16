@@ -99,6 +99,7 @@ start from `DefaultConfig()` to keep them on.
 | `contextTailShare` | `0.25` | Share of budget kept verbatim. |
 | `compactionModel` | `'gpt-4o-mini'` | Registry key of the cheap model that writes the summary. Resolved through your own `resolveModel`, so a registry without that key must name its own. |
 | `promptCaching` | `true` | Stamp cache breakpoints on the stable prefix. |
+| `keepImageTurns` | `0` | Send images only for the latest this many user turns; older ones go as a line with their link. `0` keeps all. See [Context and tokens](./context-and-tokens.md#images). |
 | `nativeWindows` | — | Per-model windows below the ceiling. A `contextWindow` from `resolveModel` wins. |
 
 ### Run streams

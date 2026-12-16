@@ -1013,6 +1013,11 @@ type AgentConfig struct {
 	// PromptCaching stamps cache breakpoints on the stable prompt prefix
 	// (§2.6). Providers without prompt caching ignore the stamp.
 	PromptCaching bool
+	// KeepImageTurns keeps images in the prompt for the latest this many user
+	// turns (§2.6). An older image becomes a line of text with its link: it
+	// would be paid for again on every step it stays. The stored turns keep
+	// their images. 0, the default, keeps every image.
+	KeepImageTurns int
 	// NativeWindows are per-model native windows below the ceiling (§2.6).
 	// A ContextWindow declared via ResolveModel wins over this table.
 	NativeWindows map[string]int
@@ -1294,6 +1299,9 @@ func ResolveConfig(partial *AgentConfig) (AgentConfig, error) {
 	}
 	if config.SteerInboxMax < 1 {
 		return config, fmt.Errorf("invalid config: SteerInboxMax (%d) must be at least 1", config.SteerInboxMax)
+	}
+	if config.KeepImageTurns < 0 {
+		return config, fmt.Errorf("invalid config: KeepImageTurns (%d) must not be negative", config.KeepImageTurns)
 	}
 	if config.DetachedResults != DetachedResultsWait && config.DetachedResults != DetachedResultsWake {
 		return config, fmt.Errorf("invalid config: DetachedResults (%q) must be %q or %q", config.DetachedResults, DetachedResultsWait, DetachedResultsWake)

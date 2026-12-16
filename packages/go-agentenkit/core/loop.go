@@ -706,9 +706,9 @@ func RunLoop(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 			}
 			system = built
 		}
-		prompt := messages
+		prompt := WithViewedImages(messages)
 		if input.PrepareStep != nil {
-			prepared, err := input.PrepareStep(ctx, threadID, input.State, messages)
+			prepared, err := input.PrepareStep(ctx, threadID, input.State, prompt)
 			if err != nil {
 				return out, err
 			}
@@ -829,7 +829,7 @@ func RunLoop(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 			}); err != nil {
 				return out, err
 			}
-			promptTokens += estimateTokens(content)
+			promptTokens += contentTokens(content)
 		}
 		messages = append(messages, step.ResponseMessages...)
 
