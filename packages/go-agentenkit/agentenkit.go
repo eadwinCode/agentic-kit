@@ -321,7 +321,9 @@ type (
 	ToolRun       = core.ToolRun
 	ThreadSandbox = core.ThreadSandbox
 
-	SubagentRequest      = core.SubagentRequest
+	SubagentRequest = core.SubagentRequest
+	// Sessions are experimental: not fully built yet, and they may change in
+	// any release (see docs/sessions.md).
 	SessionRequest       = core.SessionRequest
 	SessionHandle        = core.SessionHandle
 	SessionResult        = core.SessionResult

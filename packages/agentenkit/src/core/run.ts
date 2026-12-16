@@ -39,7 +39,7 @@ export async function run(
   opts: RunOptions = {},
 ): Promise<RunResult> {
   // Model resolution order (§3.1): run input → spec default → 'gpt-4o'
-  const model = input.model ?? agent.spec.model ?? 'gpt-4o';
+  let model = input.model ?? agent.spec.model ?? 'gpt-4o';
   const fromInbox = opts.fromInbox === true;
   if (fromInbox) {
     // Its turns are what waits in the inbox: it has none of its own.
@@ -160,6 +160,16 @@ export async function run(
       resume = r;
       agent = r.agent;
       opts = { ...opts, parentRunId: r.link.parentRunId, depth: r.link.depth };
+      // The session carries on as it ran first: its own model and budgets,
+      // not the caller's (a main agent, or a UI's model picker).
+      const l = r.link;
+      model = l.model ?? agent.spec.model ?? 'gpt-4o';
+      input = {
+        ...input, model,
+        ...(l.tokenBudget && input.tokenBudget === undefined ? { tokenBudget: l.tokenBudget } : {}),
+        ...(l.costBudgetMicros && input.costBudgetMicros === undefined ? { costBudgetMicros: l.costBudgetMicros } : {}),
+        ...(l.providerOptions && input.providerOptions === undefined ? { providerOptions: l.providerOptions as any } : {}),
+      };
     }
   }
 

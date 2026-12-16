@@ -690,6 +690,69 @@ func TestSession_ReportIsTheSessionAgents(t *testing.T) {
 	}
 }
 
+// A carried-on session keeps its own model and bills its own run.
+func TestSession_CarryOnKeepsItsModelAndBillsItself(t *testing.T) {
+	model := scripted(
+		step{calls: []call{{"c1", "design", `{}`}}},
+		step{text: "started it"},
+		step{text: "v1"},
+		step{text: "noted"},
+		step{text: "v2"},
+	)
+	h := makeRuntime(t, model)
+	var results []agentenkit.SessionResult
+	starts := 0
+	chat := sessionAgent(h, agentenkit.ParkOnSessionOptions{}, &results, &starts)
+	ran := h.run(t, chat, agentenkit.RunInput{Prompt: "go"})
+	h.drain(t)
+	s := sessionsOf(t, h, ran.ThreadID)[0]
+	first, err := h.rt.Admin.GetRun(h.ctx, s.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The caller names another model, as a UI's model picker would.
+	again, err := chat.Run(h.ctx, agentenkit.RunInput{ThreadID: s.ThreadID, Prompt: "again", Model: "gpt-4o-mini"})
+	if err != nil || !again.Accepted {
+		t.Fatalf("carry on: %v %+v", err, again)
+	}
+	h.drain(t)
+	second, err := h.rt.Admin.GetRun(h.ctx, again.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustEqual(t, second.Run.Model, first.Run.Model, "its own model")
+	links := h.events(s.ThreadID, "SESSION_LINK")
+	mustEqual(t, payload(links[len(links)-1])["billingRunId"], again.RunID, "the carried-on run bills itself")
+	mustEqual(t, payload(links[0])["billingRunId"], ran.RunID, "the first run bills the main run")
+}
+
+// A session the user stopped by itself can carry on.
+func TestSession_StoppedByItselfCanCarryOn(t *testing.T) {
+	model := scripted(
+		step{calls: []call{{"c1", "design", `{}`}}},
+		step{text: "started it"},
+		step{calls: []call{{"s1", "deploy", `{}`}}}, // the session waits
+		step{text: "noted"},
+		step{text: "back"},
+	)
+	h := makeRuntime(t, model, func(c *agentenkit.AgentConfig) { c.HITLTTL = time.Hour })
+	var results []agentenkit.SessionResult
+	starts := 0
+	deploy := agentenkit.MarkRequiresConfirmation(tool("deploy", func(context.Context, map[string]any) (string, error) { return "ok", nil }))
+	chat := sessionAgent(h, agentenkit.ParkOnSessionOptions{}, &results, &starts, deploy)
+	ran := h.run(t, chat, agentenkit.RunInput{Prompt: "go"})
+	h.drain(t)
+	s := sessionsOf(t, h, ran.ThreadID)[0]
+	if stop, err := chat.Stop(h.ctx, s.ThreadID, nil); err != nil || !stop.Accepted {
+		t.Fatalf("stop: %v %+v", err, stop)
+	}
+	h.drain(t)
+	again, err := chat.Run(h.ctx, agentenkit.RunInput{ThreadID: s.ThreadID, Prompt: "carry on"})
+	if err != nil || !again.Accepted {
+		t.Fatalf("a session stopped by itself carries on: %v %+v", err, again)
+	}
+}
+
 // A tool behind an approval can start a session: after the approval, the
 // call gets the placeholder and the session reports.
 func TestSession_ApprovedToolStartsASession(t *testing.T) {

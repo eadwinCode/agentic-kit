@@ -378,6 +378,34 @@ describe('session fixes', () => {
     expect(JSON.stringify(r.prompts[3])).toContain('[session report]');
   });
 
+  it('a carried-on session keeps its own model and bills its own run', async () => {
+    const r = await setup([calls('c1', 'design'), text('started it'), text('v1'), text('noted'), text('v2')]);
+    const ran = await r.chat.run({ prompt: 'go' });
+    await r.drain();
+    const [s] = await r.sessions(ran.threadId);
+    const first = await r.runtime.admin.getRun(s!.runId);
+    // The caller names another model, as a UI's model picker would.
+    const again = await r.chat.run({ threadId: s!.threadId, prompt: 'again', model: 'gpt-4o-mini' });
+    expect(again.accepted).toBe(true);
+    await r.drain();
+    const second = await r.runtime.admin.getRun(again.runId!);
+    expect(second?.run.model).toBe(first?.run.model);
+    const links = r.events(s!.threadId, 'SESSION_LINK');
+    expect((links.at(-1)!.payload as any).billingRunId).toBe(again.runId);
+    expect((links[0]!.payload as any).billingRunId).toBe(ran.runId);
+  });
+
+  it('a session the user stopped by itself can carry on', async () => {
+    const r = await setup([calls('c1', 'design'), text('started it'), calls('s1', 'deploy'), text('noted'), text('back')]);
+    const ran = await r.chat.run({ prompt: 'go' });
+    await r.drain();
+    const [s] = await r.sessions(ran.threadId);
+    expect((await r.chat.stop(s!.threadId)).accepted).toBe(true);
+    await r.drain();
+    const again = await r.chat.run({ threadId: s!.threadId, prompt: 'carry on' });
+    expect(again.accepted).toBe(true);
+  });
+
   it('a tool behind an approval can start a session', async () => {
     const r = await setup([calls('c1', 'designAfterOk'), text('started it'), text('built it'), text('noted')]);
     const ran = await r.chat.run({ prompt: 'go' });

@@ -232,6 +232,9 @@ See [Run steering](./steering.md) for the server side and the events.
 
 ## Sessions
 
+> **Experimental.** Sessions are not fully built yet. Their API and
+> behaviour may change in any release, without a major version bump.
+
 A [session](./sessions.md) is an agent run on its own sub-thread, started by a
 tool of this thread's run. The hook lists them in `sessions` and lets the user
 control them:

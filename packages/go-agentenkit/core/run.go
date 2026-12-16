@@ -198,6 +198,26 @@ func run(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgent, i
 			resume = r
 			agent = r.agent
 			opts.parentRunID, opts.depth = r.link.ParentRunID, r.link.Depth
+			// The session carries on as it ran first: its own model and
+			// budgets, not the caller's (a main agent, or a UI's model picker).
+			l := r.link
+			model = l.Model
+			if model == "" {
+				model = agent.Spec.Model
+			}
+			if model == "" {
+				model = DefaultModel
+			}
+			input.Model = model
+			if input.TokenBudget == 0 {
+				input.TokenBudget = l.TokenBudget
+			}
+			if input.CostBudgetMicros == 0 {
+				input.CostBudgetMicros = l.CostBudgetMicros
+			}
+			if len(input.ProviderOptions) == 0 {
+				input.ProviderOptions = l.ProviderOptions
+			}
 		}
 	}
 

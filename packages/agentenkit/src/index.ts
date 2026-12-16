@@ -133,6 +133,8 @@ export { countTokens, sumUsage, emptyTotals, UsageMerger, type UsageGroup } from
  *  is the common case; see the module for `receipt` and `chain`. */
 export * as pricing from './pricing.js';
 export type { ModelPrice, PriceTable, ReceiptReader, ToolPrice, ToolPriceTable } from './pricing.js';
+/** Sessions: experimental. Not fully built yet; their API and behaviour may
+ *  change in any release (see docs/sessions.md). */
 export {
   startSession,
   parkOnSession,

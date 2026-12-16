@@ -98,6 +98,9 @@ type ParkOnSessionOptions struct {
 // It never blocks the main thread: the call gets a placeholder at once and
 // the run goes on. The session shows as open on the main thread until it
 // reports (its first task done), as a chat message.
+//
+// Experimental: sessions are not fully built yet and may change in any
+// release.
 func ParkOnSession(h SessionHandle, opts ParkOnSessionOptions) error {
 	placeholder := opts.Placeholder
 	if placeholder == nil {
@@ -178,15 +181,28 @@ type sessionLink struct {
 	// Tools, when set, are the only tools the session keeps, by name.
 	Tools []string `json:"tools,omitempty"`
 	// BillingThreadID and BillingRunID are where the session's spend is
-	// booked: the main thread and its run, the top of the chain.
+	// booked: the main thread and a run. The first run books on the main run
+	// that started it; a carried-on run books on itself, so it settles when
+	// it ends.
 	BillingThreadID string `json:"billingThreadId"`
 	BillingRunID    string `json:"billingRunId"`
+	// What its first run ran with, so a carried-on run runs the same way.
+	// Empty on links written before these were kept.
+	Model            string                `json:"model,omitempty"`
+	TokenBudget      int                   `json:"tokenBudget,omitempty"`
+	CostBudgetMicros int64                 `json:"costBudgetMicros,omitempty"`
+	ProviderOptions  ports.ProviderOptions `json:"providerOptions,omitempty"`
 }
 
 // Keys for sessions.
 func sessionThreadKey(threadID string) string { return "agent:session-thread:" + threadID }
 func sessionCallKey(toolCallID string) string { return "agent:session-call:" + toolCallID }
 func sessionDoneKey(runID string) string      { return "agent:session-done:" + runID }
+
+// sessionClosedKey is set on a session stopped because its main thread or
+// run stopped: it is not carried on again. A session the user stopped by
+// itself can be.
+func sessionClosedKey(threadID string) string { return "agent:session-closed:" + threadID }
 func sessionResultKey(toolCallID string) string {
 	return "agent:session-result:" + toolCallID
 }
@@ -352,6 +368,9 @@ func markUnparked(ctx context.Context, run ToolRun, h SessionHandle) {
 // this run's thread. Only the main agent's tools can start one (not a nested
 // subagent's), and only inside a tool call. One tool call starts at most one
 // session: a second call with the same tool call id gives back the first.
+//
+// Experimental: sessions are not fully built yet and may change in any
+// release.
 func (t ToolRun) StartSession(ctx context.Context, req SessionRequest) (SessionHandle, error) {
 	host := t.sessions
 	if host == nil || host.agent == nil {
@@ -444,6 +463,8 @@ func (t ToolRun) StartSession(ctx context.Context, req SessionRequest) (SessionH
 		ParentThreadID: t.ThreadID, ParentRunID: host.runID, ParentAgent: host.agent.Name,
 		ToolCallID: toolCallID, Name: name, Agent: target.Name, RunID: runID, Depth: depth,
 		Tools: req.Tools, BillingThreadID: billThread, BillingRunID: billRun,
+		Model: model, TokenBudget: host.tokenBudget, CostBudgetMicros: host.costBudgetMicros,
+		ProviderOptions: host.providerOptions,
 	}
 	// The marker hides the thread from ListThreads; the link is the truth.
 	if _, err := deps.Kv.Set(ioCtx, sessionThreadKey(thread.ID), t.ThreadID, ports.SetOptions{}); err != nil {
@@ -545,6 +566,9 @@ type SessionApproval struct {
 
 // ListSessions lists the sessions a run started on threadID, oldest first.
 // An empty runID lists every run's.
+//
+// Experimental: sessions are not fully built yet and may change in any
+// release.
 func ListSessions(ctx context.Context, deps ports.RuntimePorts, threadID, runID string) ([]SessionInfo, error) {
 	events, err := deps.Storage.Events.List(ctx, threadID, ports.ThreadEventFilter{
 		Types: []string{"SESSION_STARTED", "SESSION_RESUMED", "SESSION_COMPLETED", "SESSION_FAILED"},
@@ -805,6 +829,10 @@ func stopChildSessions(ctx context.Context, deps ports.RuntimePorts, threadID, r
 	for _, s := range list {
 		if s.State != "running" {
 			continue
+		}
+		// Stopped with its main thread or run: closed for good.
+		if _, err := deps.Kv.Set(ctx, sessionClosedKey(s.ThreadID), "1", ports.SetOptions{}); err != nil {
+			Logger(deps).Warn("session not marked closed", "thread", s.ThreadID, "err", err)
 		}
 		if _, err := stopSessionThread(ctx, deps, s.ThreadID, lookup); err != nil {
 			Logger(deps).Warn("session not stopped", "thread", s.ThreadID, "err", err)
@@ -1125,11 +1153,12 @@ func prepareSessionResume(ctx context.Context, deps ports.RuntimePorts, agent *R
 	if err != nil || link == nil {
 		return nil, "", "", err
 	}
-	// A main run the user stopped, or that failed, stopped its sessions on
-	// purpose: they are not reopened.
-	if rec, err := deps.Admin.Runs().Get(ctx, link.ParentRunID); err == nil && rec != nil &&
-		(rec.State == ports.StateCancelled || rec.State == ports.StateFailed) {
-		return nil, ports.RefusedSessionClosed, "The run that started this session was stopped, so the session can not be reopened", nil
+	// Decided by how the session itself ended: one stopped with its main
+	// thread or run is closed; any other can carry on.
+	if _, closed, err := deps.Kv.Get(ctx, sessionClosedKey(threadID)); err != nil {
+		return nil, "", "", err
+	} else if closed {
+		return nil, ports.RefusedSessionClosed, "This session was stopped with its main thread, so it can not be carried on", nil
 	}
 	target := agent.lookupOrSelf(link.Agent)
 	if target == nil {
@@ -1168,6 +1197,9 @@ func markSessionResumed(ctx context.Context, deps ports.RuntimePorts, threadID s
 	prev := resume.link
 	link := *prev
 	link.RunID = runID
+	// The new run books its own spend: the run that first started the
+	// session has usually settled long ago.
+	link.BillingRunID = runID
 	if _, err := Publish(ctx, deps, threadID, "SESSION_LINK", link); err != nil {
 		return err
 	}

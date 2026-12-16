@@ -188,6 +188,13 @@ describe('mergeSessions', () => {
     expect(mergeSessions([old], [listedNew])[0]!.runId).toBe('a2');
     // An event showed the new run; the answer still has the old one.
     const seenNew = { ...old, runId: 'a2', state: 'running' };
-    expect(mergeSessions([seenNew], [old])[0]!.runId).toBe('a2');
+    expect(mergeSessions([seenNew], [old], new Map([['t-a', 'a2']]))[0]!.runId).toBe('a2');
+  });
+
+  it('trusts the answer when the hook missed an old run\'s end', () => {
+    // The hook still shows an old run going; no event named it as resumed.
+    const stale = { ...s('a', 'running'), runId: 'a1' };
+    const listed = { ...s('a', 'completed'), runId: 'a2' };
+    expect(mergeSessions([stale], [listed])[0]).toMatchObject({ runId: 'a2', state: 'completed' });
   });
 });

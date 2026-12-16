@@ -348,6 +348,8 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
   const [backgroundJobs, setBackgroundJobs] = useState<BackgroundJob[]>([]);
   const [sessions, setSessions] = useState<SessionView[]>([]);
   const sessionsRef = useRef(sessions);
+  // The newest run each session's SESSION_RESUMED named (see mergeSessions).
+  const resumedRef = useRef(new Map<string, string>());
   sessionsRef.current = sessions;
   /** The queue as last set. Kept beside the state so an event can read the
    *  item it moves (to `returnedMessages`) in the same pass. */
@@ -532,7 +534,9 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
       const data = (await res.json()) as { sessions?: SessionView[] };
       if (threadRef.current === target && Array.isArray(data.sessions)) {
         const listed = data.sessions;
-        setSessions((prev) => mergeSessions(prev, listed));
+        // Once the answer names the resumed run, it has caught up.
+        for (const s of listed) if (resumedRef.current.get(s.threadId) === s.runId) resumedRef.current.delete(s.threadId);
+        setSessions((prev) => mergeSessions(prev, listed, resumedRef.current));
       }
     } catch {
       // a read-only extra — never break the conversation over it
@@ -994,6 +998,7 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
         // A session that ended was reopened: same thread, a new run.
         case 'SESSION_RESUMED': {
           if (typeof p.runId !== 'string' || typeof p.threadId !== 'string') break;
+          resumedRef.current.set(p.threadId, p.runId);
           setSessions((prev) =>
             prev.map((s) => {
               if (s.threadId !== p.threadId) return s;
@@ -1852,8 +1857,13 @@ function refusal(response: Response, data: Record<string, unknown> | null, fallb
 
 /** The sessions route's answer, merged into what events already showed. The
  *  answer may have left before a live event arrived, so a session it does not
- *  know yet is kept, and an end an event already showed is not undone. */
-export function mergeSessions(prev: SessionView[], listed: SessionView[]): SessionView[] {
+ *  know yet is kept, and an end an event already showed is not undone.
+ *  `resumed` is the newest run a SESSION_RESUMED event named, per thread. */
+export function mergeSessions(
+  prev: SessionView[],
+  listed: SessionView[],
+  resumed: ReadonlyMap<string, string> = new Map(),
+): SessionView[] {
   const ended = (s: SessionView) => s.state !== 'running' && s.state !== 'waiting';
   // Keyed by thread: a reopened session keeps its thread and gets a new run.
   const known = new Map(prev.map((s) => [s.threadId, s]));
@@ -1861,10 +1871,9 @@ export function mergeSessions(prev: SessionView[], listed: SessionView[]): Sessi
     const seen = known.get(s.threadId);
     if (!seen) return s;
     if (seen.runId === s.runId) return ended(seen) && !ended(s) ? seen : s;
-    // A different run: an event showed the session carried on after the
-    // answer left. The run going is the newer one.
-    if (!ended(seen) && ended(s)) return seen;
-    return s;
+    // A different run. The server knows the latest run, so its answer wins,
+    // unless a live event named this newer run after the answer left.
+    return resumed.get(s.threadId) === seen.runId ? seen : s;
   });
   const listedIds = new Set(listed.map((s) => s.threadId));
   for (const s of prev) if (!listedIds.has(s.threadId)) out.push(s);

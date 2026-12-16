@@ -1,5 +1,8 @@
 # Sessions
 
+> **Experimental.** Sessions are not fully built yet. Their API and
+> behaviour may change in any release, without a major version bump.
+
 A **session** is an independent worker: an agent run that a tool starts on
 its own thread. The new thread is a sub-thread of the main thread. The main
 thread **never waits** for a session. The tool gets a placeholder at once,
@@ -149,12 +152,18 @@ The main agent's "Your sessions" note lists every live session, and only the
 
 ## Billing
 
-A session's usage rows go on the **main** thread, under the main run, with
-`agentId` set to the session's run id. So:
+A session's usage rows go on the **main** thread, with `agentId` set to the
+session's run id. The session's **first** run books them under the main run
+that started it. So:
 
-- the main run's budgets cover its sessions;
+- the main run's budgets cover its sessions' first tasks;
 - the main run's `onSettle` bill includes them;
 - the session run's own settle sees zero usage, so nothing is billed twice.
+
+A run that **carries a session on** books under its own run id instead (still
+on the main thread). The run that first started the session has usually
+settled long ago, so the carried-on run pays for itself: its own budgets
+apply, and its own `onSettle` bills it.
 
 The session's run record still keeps its own tokens, with `parentRunId` set
 to the main run and its `depth`.
@@ -193,14 +202,17 @@ session**. It is not a plain chat on its thread. The session:
 
 `run` refuses to carry a session on when:
 
-- the main run that started it was stopped or failed (reason
-  `session_closed`): its sessions were stopped on purpose;
+- it was stopped together with its main thread or main run (reason
+  `session_closed`). A session the user stopped by itself can still carry on;
 - the session's agent is not registered on this runtime (`session_closed`);
 - the main thread already has `sessionMaxConcurrent` sessions going
   (`session_limit`).
 
 A message that waited in the session's inbox for its last run to end
 carries it on the same way.
+
+A carried-on run uses the session's own model, token budget, cost budget
+and provider options from its first run, whatever model the caller names.
 
 ## The main agent's control
 

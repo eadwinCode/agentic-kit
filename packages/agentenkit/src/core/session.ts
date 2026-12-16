@@ -83,7 +83,9 @@ export interface ParkOnSessionOptions {
  *
  *  It never blocks the main thread: the call gets a placeholder at once and
  *  the run goes on. The session shows as open on the main thread until it
- *  reports (its first task done), as a chat message. */
+ *  reports (its first task done), as a chat message.
+ *
+ *  @experimental Sessions may change in any release. */
 export function parkOnSession(h: SessionHandle, opts: ParkOnSessionOptions = {}): ToolParkedError {
   const placeholder = opts.placeholder ?? {
     status: 'running', session: h.name, threadId: h.threadId,
@@ -129,15 +131,26 @@ export interface SessionLink {
   runId: string;
   depth: number;
   tools?: string[];
-  /** Where the session's spend is booked: the main thread and its run. */
+  /** Where the session's spend is booked: the main thread and a run. The
+   *  first run books on the main run that started it; a carried-on run
+   *  books on itself, so it settles when it ends. */
   billingThreadId: string;
   billingRunId: string;
+  /** What its first run ran with, so a carried-on run runs the same way.
+   *  Absent on links written before these were kept. */
+  model?: string;
+  tokenBudget?: number;
+  costBudgetMicros?: number;
+  providerOptions?: Record<string, unknown>;
 }
 
 const sessionThreadKey = (threadId: string) => `agent:session-thread:${threadId}`;
 const sessionCallKey = (toolCallId: string) => `agent:session-call:${toolCallId}`;
 const sessionDoneKey = (runId: string) => `agent:session-done:${runId}`;
 const sessionResultKey = (toolCallId: string) => `agent:session-result:${toolCallId}`;
+/** Set on a session stopped because its main thread or run stopped: it is
+ *  not carried on again. A session the user stopped by itself can be. */
+const sessionClosedKey = (threadId: string) => `agent:session-closed:${threadId}`;
 const sessionUnparkedKey = (toolCallId: string) => `agent:session-unparked:${toolCallId}`;
 /** How long the session keys live: far past any wait. */
 const SESSION_KEY_TTL_SECONDS = 7 * 24 * 3600;
@@ -262,7 +275,9 @@ async function markUnparked(run: ToolRun, h: SessionHandle): Promise<void> {
 /** Start a session: a run of an agent on a new sub-thread of this run's
  *  thread. Only the main agent's tools can start one, and only inside a tool
  *  call. One tool call starts at most one session: a second call with the
- *  same tool call id gives back the first. */
+ *  same tool call id gives back the first.
+ *
+ *  @experimental Sessions may change in any release. */
 export async function startSession(opts: unknown, req: SessionRequest): Promise<SessionHandle> {
   const t = toolRunOf(opts);
   const host = t?.sessions;
@@ -320,6 +335,10 @@ export async function startSession(opts: unknown, req: SessionRequest): Promise<
         ...(req.tools ? { tools: req.tools } : {}),
         billingThreadId: host.link?.billingThreadId ?? t.threadId,
         billingRunId: host.link?.billingRunId ?? host.runId,
+        model,
+        ...(host.tokenBudget ? { tokenBudget: host.tokenBudget } : {}),
+        ...(host.costBudgetMicros ? { costBudgetMicros: host.costBudgetMicros } : {}),
+        ...(host.providerOptions ? { providerOptions: host.providerOptions } : {}),
       };
       // The marker hides the thread from listThreads; the link is the truth.
       await deps.kv.set(sessionThreadKey(thread.id), t.threadId);
@@ -584,6 +603,8 @@ export async function stopChildSessions(deps: RuntimePorts, threadId: string, ru
   }
   for (const s of list) {
     if (s.state !== 'running') continue;
+    // Stopped with its main thread or run: closed for good.
+    await deps.kv.set(sessionClosedKey(s.threadId), '1').catch((err) => warn(deps, 'session not marked closed', { threadId: s.threadId, err }));
     await stopSessionThread(deps, s.threadId, lookup).catch((err) => warn(deps, 'session not stopped', { threadId: s.threadId, err }));
   }
 }
@@ -792,11 +813,10 @@ export async function prepareSessionResume(
   if (!(await isSessionThread(deps, threadId))) return null;
   const link = await loadSessionLink(deps, threadId);
   if (!link) return null;
-  // A main run the user stopped, or that failed, stopped its sessions on
-  // purpose: they are not reopened.
-  const parent = await deps.admin.runs.get(link.parentRunId).catch(() => null);
-  if (parent && (parent.state === 'CANCELLED' || parent.state === 'FAILED')) {
-    return { reason: 'session_closed', error: 'The run that started this session was stopped, so the session can not be reopened' };
+  // Decided by how the session itself ended: one stopped with its main
+  // thread or run is closed; any other can carry on.
+  if ((await deps.kv.get(sessionClosedKey(threadId))) !== null) {
+    return { reason: 'session_closed', error: 'This session was stopped with its main thread, so it can not be carried on' };
   }
   const target = agentLookup(agent)?.(link.agent) ?? null;
   if (!target) {
@@ -821,7 +841,9 @@ export async function prepareSessionResume(
  *  names the new run, and the main thread hears the session is back. */
 export async function markSessionResumed(deps: RuntimePorts, threadId: string, resume: SessionResume, runId: string): Promise<void> {
   const prev = resume.link;
-  await publish(deps, threadId, 'SESSION_LINK', { ...prev, runId });
+  // The new run books its own spend: the run that first started the session
+  // has usually settled long ago.
+  await publish(deps, threadId, 'SESSION_LINK', { ...prev, runId, billingRunId: runId });
   await publish(deps, prev.parentThreadId, 'SESSION_RESUMED', {
     toolCallId: prev.toolCallId, threadId, runId, name: prev.name,
     agent: prev.agent, parentRunId: prev.parentRunId,
