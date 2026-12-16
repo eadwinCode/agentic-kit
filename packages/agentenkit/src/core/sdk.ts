@@ -79,7 +79,12 @@ function toModelPart(raw: unknown): unknown {
       const { result, isError: _isError, experimental_content: _content, ...rest } = p;
       return { ...rest, output: toolOutput(result) };
     }
-    case 'image':
+    // The SDK has deprecated the image part, and warns on every call that
+    // holds one: it goes as the file part the SDK would have made of it.
+    case 'image': {
+      const { image, mimeType, mediaType, type: _t, ...rest } = p;
+      return { ...rest, type: 'file', data: image, mediaType: mimeType ?? mediaType ?? 'image' };
+    }
     case 'file': {
       if (!('mimeType' in p)) return p;
       const { mimeType, ...rest } = p;

@@ -51,12 +51,21 @@ describe('stored messages ↔ SDK messages', () => {
     expect((m.content as any[])[0].input).toEqual({ q: 'x' });
   });
 
-  it('renames an image mimeType and moves a reasoning signature', () => {
+  it('sends an image as a file part and moves a reasoning signature', () => {
+    const stamp = { anthropic: { cacheControl: { type: 'ephemeral' } } };
     const m = toModelMessage({
       role: 'user',
-      content: [{ type: 'image', image: 'https://cdn.example/cat.png', mimeType: 'image/png' }],
+      content: [
+        { type: 'image', image: 'https://cdn.example/cat.png', mimeType: 'image/png', providerOptions: stamp },
+        { type: 'image', image: 'https://cdn.example/dog' },
+        { type: 'file', data: 'https://cdn.example/a.pdf', mimeType: 'application/pdf' },
+      ],
     });
-    expect((m.content as any[])[0]).toEqual({ type: 'image', image: 'https://cdn.example/cat.png', mediaType: 'image/png' });
+    expect(m.content).toEqual([
+      { type: 'file', data: 'https://cdn.example/cat.png', mediaType: 'image/png', providerOptions: stamp },
+      { type: 'file', data: 'https://cdn.example/dog', mediaType: 'image' },
+      { type: 'file', data: 'https://cdn.example/a.pdf', mediaType: 'application/pdf' },
+    ]);
     const r = toModelMessage({ role: 'assistant', content: [{ type: 'reasoning', text: 'hm', signature: 'sig' }] });
     expect((r.content as any[])[0]).toEqual({
       type: 'reasoning', text: 'hm', providerOptions: { anthropic: { signature: 'sig' } },
