@@ -121,7 +121,8 @@ func TestEnqueueSendsTheKeyAndReportsADuplicate(t *testing.T) {
 	if err := q.Enqueue(ctx, ports.RunJob{ThreadID: "t1"}, &ports.EnqueueOptions{Key: "hitl-expiry:c1"}); err != nil {
 		t.Fatal(err)
 	}
-	if dedupe != "hitl-expiry:c1" {
+	// QStash refuses ':' in a deduplication id, so it goes out as '_'.
+	if dedupe != "hitl-expiry_c1" {
 		t.Fatalf("the key goes out as the deduplication id: %q", dedupe)
 	}
 	deduplicated = true
