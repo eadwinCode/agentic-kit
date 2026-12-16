@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useAgentThread, type SessionView } from 'use-agentenkit';
 
 const live = (state: string) => state === 'running' || state === 'waiting';
@@ -7,7 +7,6 @@ const endedText: Record<string, string> = {
   completed: 'finished',
   failed: 'failed',
   cancelled: 'was cancelled',
-  stopped: 'was stopped',
   timed_out: 'timed out',
 };
 
@@ -25,6 +24,7 @@ export function SessionPane({ session, onClose }: { session: SessionView; onClos
     subagents,
     queuedMessages,
     respondToInput,
+    run,
     steer,
     stop,
   } = useAgentThread({
@@ -38,6 +38,8 @@ export function SessionPane({ session, onClose }: { session: SessionView; onClos
   const [interrupt, setInterrupt] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   // The brief is the first user message; later ones are yours.
+  // An old error goes away once the session moves on.
+  useEffect(() => setSendError(null), [session.state]);
   const briefId = useMemo(() => entries.find((x) => x.role === 'user')?.id, [entries]);
   const running = agentState === 'QUEUED' || agentState === 'RUNNING' || agentState === 'WAITING_FOR_INPUT';
 
@@ -47,7 +49,11 @@ export function SessionPane({ session, onClose }: { session: SessionView; onClos
     if (!msg) return;
     setText('');
     setSendError(null);
-    const res = await steer(msg, { interrupt });
+    // While the session works, the message joins its run. Once it is done,
+    // the message starts a new run on the session's thread, so you can keep
+    // talking to it. That follow-up is a plain chat: the main agent is not
+    // told about it.
+    const res = running ? await steer(msg, { interrupt }) : await run(msg);
     if (!res.accepted) {
       // Refused (the session may have just ended): give the text back.
       setText(msg);
@@ -141,18 +147,30 @@ export function SessionPane({ session, onClose }: { session: SessionView; onClos
       {/* The chat box: send the session a message. While it works, the
           message is read at its next step (or now, with interrupt). */}
       {sendError && <p className="session-ended">✕ {sendError}</p>}
-      {live(session.state) ? (
+      {!live(session.state) && !running && (
+        <p className="session-ended">
+          This session {endedText[session.state] ?? `ended (${session.state})`}. A new message starts a follow-up chat here.
+        </p>
+      )}
+      {(
         <form className="session-composer" onSubmit={(e) => void send(e)}>
-          <input value={text} onChange={(e) => setText(e.target.value)} placeholder="Message this session…" />
+          <input
+            value={text}
+            onChange={(e) => {
+              setText(e.target.value);
+              if (sendError) setSendError(null);
+            }}
+            placeholder="Message this session…"
+          />
+          {running && (
           <label title="Cut its current step and read this now">
             <input type="checkbox" checked={interrupt} onChange={(e) => setInterrupt(e.target.checked)} /> interrupt
           </label>
+          )}
           <button type="submit" className="send" disabled={!text.trim()}>
             Send
           </button>
         </form>
-      ) : (
-        <p className="session-ended">This session {endedText[session.state] ?? `ended (${session.state})`}. It can no longer get messages.</p>
       )}
     </aside>
   );
