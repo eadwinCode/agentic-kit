@@ -27,7 +27,7 @@ const running: ThreadSnapshot = {
   activeEvents: [],
 };
 
-async function mount(listed: SessionView[] = []) {
+async function mount(listed: SessionView[] = [], onCustom?: (name: string, value: unknown) => void) {
   const h = harness({ snapshot: running });
   const inner = h.config.fetch!;
   const fetch: FetchLike = async (input, init) => {
@@ -37,7 +37,7 @@ async function mount(listed: SessionView[] = []) {
     }
     return inner(input, init);
   };
-  const view = renderHook(() => useAgentThread({ initialThreadId: 't1', ...h.config, fetch }));
+  const view = renderHook(() => useAgentThread({ initialThreadId: 't1', ...h.config, fetch, ...(onCustom ? { onCustom } : {}) }));
   await waitFor(() => expect(view.result.current.historyLoading).toBe(false));
   return { ...h, view };
 }
@@ -86,6 +86,17 @@ describe('sessions', () => {
       await view.result.current.messageSession('s1', 'use the blue theme', { interrupt: true });
     });
     expect(bodyOf(calls, '/api/agent/steer')).toMatchObject({ threadId: 's1', prompt: 'use the blue theme', mode: 'interrupt' });
+  });
+
+  it('a session status update is a platform event, not a custom one', async () => {
+    const seen: string[] = [];
+    const { emit } = await mount([], (name) => seen.push(name));
+    act(() => {
+      emit({ kind: 'thread', event: { seq: 5, type: 'SESSION_STATUS', payload: { toolCallId: 'c1', threadId: 's1', runId: 'sr1', name: 'hero:design', status: 'working', text: 'halfway' } } } as any);
+      emit({ kind: 'thread', event: { seq: 6, type: 'mine', payload: { id: 1 } } } as any);
+    });
+    await waitFor(() => expect(seen).toContain('mine'));
+    expect(seen).not.toContain('SESSION_STATUS');
   });
 
   it('a resumed session runs again on its new run', async () => {
