@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
+import { SessionPane } from './SessionPane';
 import {
   formatCost,
   useAgentThread,
@@ -46,6 +47,7 @@ export function App() {
   const {
     threadId, entries, agentState, activity, historyLoading, pendingInputs, subagents,
     threads, threadsLoading, usage, selectThread, deleteThread, newThread, run, stop, respondToInput,
+    sessions, loadSessions, stopSession, answerSession,
   } = useAgentThread({
     // Every event, replayed and live, before the hook's own reducer. Returning
     // true for the app's own types keeps them out of the built-in one.
@@ -78,6 +80,17 @@ export function App() {
   }, [threadId, refreshCredit]);
 
   const [prompt, setPrompt] = useState('');
+  // The session open in the side pane, by run id.
+  const [openSession, setOpenSession] = useState<string | null>(null);
+  const shownSession = sessions.find((s) => s.runId === openSession);
+  // Nothing on this thread says a session now waits on an approval, so the
+  // list is re-read every few seconds while any session is live.
+  const liveSessions = sessions.some((s) => s.state === 'running' || s.state === 'waiting');
+  useEffect(() => {
+    if (!liveSessions) return;
+    const t = setInterval(() => void loadSessions(), 4000);
+    return () => clearInterval(t);
+  }, [liveSessions, loadSessions]);
   const [editing, setEditing] = useState<{ id: string; text: string } | null>(null);
   const [openAgents, setOpenAgents] = useState<Record<string, boolean>>({});
   // Thought blocks a user has toggled by hand; anything absent falls back to
@@ -277,7 +290,41 @@ export function App() {
               );
             })}
 
-          {waiting && pendingInputs.filter((req) => !req.agentId).map((req) => (
+          {/* Sessions: agent runs on their own sub-threads. Open one to see
+              its messages, its own subagents and its approvals. */}
+          {sessions.length > 0 && (
+            <div className="sessions">
+              <div className="sessions-head">
+                <span className="usage-label">Sessions</span>
+                <button type="button" onClick={() => void loadSessions()}>Refresh</button>
+              </div>
+              {sessions.map((s) => (
+                <div key={s.runId} className={`session-card ${s.state}${s.runId === openSession ? ' active' : ''}`}>
+                  <button type="button" className="session-open" onClick={() => setOpenSession(s.runId)}>
+                    <span className={`dot ${s.state}`} />
+                    <strong>{s.name}</strong>
+                    <span className={`session-state ${s.state}`}>{s.state}</span>
+                    {s.approvals?.length ? <span className="session-asks">{s.approvals.length} approval{s.approvals.length > 1 ? 's' : ''}</span> : null}
+                    <span className="session-go">open ›</span>
+                  </button>
+                  {s.error && <p className="subagent-error">✕ {s.error}</p>}
+                  {s.approvals?.map((a) => (
+                    <div key={a.toolCallId} className="row session-ask">
+                      <span>wants <code>{a.toolName}</code></span>
+                      <button type="button" className="approve" onClick={() => void answerSession(s.threadId, a.toolCallId, true)}>Approve</button>
+                      <button type="button" className="deny" onClick={() => void answerSession(s.threadId, a.toolCallId, false)}>Deny</button>
+                    </div>
+                  ))}
+                  {(s.state === 'running' || s.state === 'waiting') && (
+                    <button type="button" className="session-stop" onClick={() => void stopSession(s.threadId)}>Stop</button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* A tool waiting on a session asks no one: it shows above. */}
+          {waiting && pendingInputs.filter((req) => !req.agentId && (!req.reason || req.reason === 'approval')).map((req) => (
             <Approval key={req.toolCallId} req={req} onRespond={respondToInput} />
           ))}
         </section>
@@ -301,6 +348,9 @@ export function App() {
         </form>
       </main>
 
+      {shownSession ? (
+        <SessionPane key={shownSession.runId} session={shownSession} onClose={() => setOpenSession(null)} />
+      ) : (
       <aside className="events-panel" aria-label="Custom events">
         <div className="events-head">
           <strong>Custom events</strong>
@@ -364,6 +414,7 @@ export function App() {
           ))}
         </div>
       </aside>
+      )}
     </div>
   );
 }

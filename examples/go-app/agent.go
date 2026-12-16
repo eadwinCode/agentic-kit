@@ -103,6 +103,7 @@ func newApp(rt *agentenkit.AgentCore, model string, hasSearch bool, sandboxName 
 		a.calculator(),
 		a.lookupOrders(),
 		a.renderDesign(),
+		a.buildSection(),
 		// Parked behind a human approval instead of executing (§2.5).
 		agentenkit.MarkRequiresConfirmation(a.sendEmail()),
 		// Parked too, but the approval carries answers back into the tool.
@@ -157,6 +158,7 @@ func newApp(rt *agentenkit.AgentCore, model string, hasSearch bool, sandboxName 
 		System: "You are a concise assistant for a small design studio. Use the tools when they help. " +
 			"Before rendering a design, ask the user questions with askDesignQuestions if the brief is vague. " +
 			"Delegate research to a subagent when a task is self-contained. " +
+			"To build a web page, call buildSection once per section. " +
 			"For anything current, search the web with web_search, then open the most useful results with web_fetch, " +
 			"passing the result id and a prompt that says what you need from the page. Cite the pages you used." + system,
 		Tools: tools,
@@ -253,6 +255,42 @@ func (a *app) renderDesign() agentenkit.Tool {
 				return "", err
 			}
 			return jsonString(map[string]any{"url": url}), nil
+		})
+}
+
+// buildSection hands one page section to a session: an agent run on its own
+// sub-thread. The tool starts it, parks on it, and runs again with its
+// result. The session gets web tools and, because the chat agent has
+// subagents turned on, spawnSubagent too.
+func (a *app) buildSection() agentenkit.Tool {
+	return agentenkit.AgentTool("buildSection",
+		"Hand one section of a web page to a helper that works on its own thread, and wait for its HTML. Use it once per section.",
+		func(ctx context.Context, in struct {
+			Section string `json:"section" jsonschema:"description=The section name, e.g. hero"`
+			Brief   string `json:"brief" jsonschema:"description=What the section must say and show"`
+		}, _ agentenkit.ToolContext) (string, error) {
+			// The second time round: the session ended.
+			if res, ok := agentenkit.SessionResultFrom(ctx); ok {
+				return jsonString(map[string]any{
+					"section": in.Section, "built": res.State == "completed", "state": res.State,
+					"html": res.Text, "error": res.Error,
+				}), nil
+			}
+			run, ok := agentenkit.ToolRunFromContext(ctx)
+			if !ok {
+				return "", errors.New("buildSection needs a run")
+			}
+			h, err := run.StartSession(ctx, agentenkit.SessionRequest{
+				Name: in.Section + ":design",
+				Instructions: fmt.Sprintf("Write the HTML for the %q section of a page. Brief: %s. ", in.Section, in.Brief) +
+					"First hand the copywriting to a subagent with spawnSubagent (ask it for a headline and two lines of text), " +
+					"then write the HTML with that copy. Answer with the HTML only.",
+				Tools: []string{"sendEmail", "web_search", "web_fetch"},
+			})
+			if err != nil {
+				return "", err
+			}
+			return "", agentenkit.ParkOnSession(h, agentenkit.ParkOnSessionOptions{Detachable: true})
 		})
 }
 
