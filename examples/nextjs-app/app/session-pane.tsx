@@ -218,8 +218,8 @@ export function SessionPane({
               interrupt
             </label>
           )}
-          <button type="submit" className="send" disabled={!text.trim()}>
-            Send
+          <button type="submit" className="composer-action send" disabled={!text.trim()} aria-label="Send to session" title="Send">
+            ↑
           </button>
         </form>
       }

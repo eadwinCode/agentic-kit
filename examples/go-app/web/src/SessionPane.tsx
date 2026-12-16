@@ -167,8 +167,8 @@ export function SessionPane({ session, onClose }: { session: SessionView; onClos
             <input type="checkbox" checked={interrupt} onChange={(e) => setInterrupt(e.target.checked)} /> interrupt
           </label>
           )}
-          <button type="submit" className="send" disabled={!text.trim()}>
-            Send
+          <button type="submit" className="composer-action send" disabled={!text.trim()} aria-label="Send to session" title="Send">
+            ↑
           </button>
         </form>
       )}
