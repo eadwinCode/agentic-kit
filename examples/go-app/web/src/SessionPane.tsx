@@ -37,11 +37,14 @@ export function SessionPane({ session, onClose }: { session: SessionView; onClos
   const [text, setText] = useState('');
   const [interrupt, setInterrupt] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
-  // The brief is the first user message; later ones are yours.
   // An old error goes away once the session moves on.
   useEffect(() => setSendError(null), [session.state]);
+  // The brief is the first user message; later ones are yours.
   const briefId = useMemo(() => entries.find((x) => x.role === 'user')?.id, [entries]);
   const running = agentState === 'QUEUED' || agentState === 'RUNNING' || agentState === 'WAITING_FOR_INPUT';
+  // The pane's own state is idle until its history loads, so the session
+  // list's state counts too: a live session always gets the message steered.
+  const working = running || live(session.state);
 
   const send = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -53,7 +56,7 @@ export function SessionPane({ session, onClose }: { session: SessionView; onClos
     // the message starts a new run on the session's thread, so you can keep
     // talking to it. That follow-up is a plain chat: the main agent is not
     // told about it.
-    const res = running ? await steer(msg, { interrupt }) : await run(msg);
+    const res = working ? await steer(msg, { interrupt }) : await run(msg);
     if (!res.accepted) {
       // Refused (the session may have just ended): give the text back.
       setText(msg);
