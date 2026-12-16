@@ -25,7 +25,7 @@ const say = (text: string) => ({ type: 'text-delta', textDelta: text }) as Langu
 const text = (t: string) => [say(t), finish('stop')];
 const calls = (id: string, name: string, args: unknown = {}) => [call(id, name, args), finish('tool-calls')];
 
-type Step = LanguageModelV1StreamPart[] | Error;
+type Step = LanguageModelV1StreamPart[] | Error | (() => LanguageModelV1StreamPart[]);
 
 function scripted(steps: Step[]) {
   const prompts: any[] = [];
@@ -36,7 +36,8 @@ function scripted(steps: Step[]) {
     doStream: async ({ prompt, mode }: any) => {
       prompts.push(prompt);
       tools.push(mode?.tools ?? []);
-      const s = steps[prompts.length - 1];
+      let s = steps[prompts.length - 1];
+      if (typeof s === 'function') s = s();
       if (!s) throw new Error(`no scripted step ${prompts.length}`);
       if (s instanceof Error) throw s;
       return { stream: simulateReadableStream({ chunks: s }), rawCall: { rawPrompt: null, rawSettings: {} } };
@@ -47,6 +48,7 @@ function scripted(steps: Step[]) {
 
 async function setup(steps: Step[], opts: {
   park?: ParkOnSessionOptions; config?: Partial<AgentConfig>; noPark?: boolean; subagents?: boolean;
+  system?: unknown;
 } = {}) {
   const { model, prompts, tools } = scripted(steps);
   const storage = new MemoryStorage();
@@ -65,7 +67,16 @@ async function setup(steps: Step[], opts: {
     name: 'chat',
     model: 'gpt-4o',
     ...(opts.subagents ? { subagents: true } : {}),
+    ...(opts.system !== undefined ? { system: opts.system as any } : {}),
     tools: {
+      // Starts a session only after the user approved it.
+      designAfterOk: markRequiresConfirmation(tool({
+        inputSchema: z.object({}),
+        execute: async (_: unknown, o: any): Promise<unknown> => {
+          const h = await startSession(o, { name: 'ok:design', instructions: 'Build it.' });
+          throw parkOnSession(h);
+        },
+      })),
       design: tool({
         inputSchema: z.object({}),
         execute: async (_: unknown, o: any) => {
@@ -96,113 +107,105 @@ async function setup(steps: Step[], opts: {
 }
 
 describe('sessions', () => {
-  it('start, park, and run again with the result', async () => {
-    const r = await setup([calls('c1', 'design'), text('hero built: big headline'), text('section done')]);
+  it('the tool gets a placeholder at once; the session reports once when its task is done', async () => {
+    const r = await setup([
+      calls('c1', 'design'), text('started the hero'), // the main run goes on
+      text('hero built: big headline'), // the session
+      text('noted the hero'), // the main thread, woken by the report
+    ]);
     const ran = await r.chat.run({ prompt: 'build the page', model: 'team-model' });
     await r.drain();
 
     expect(await r.state(ran.threadId)).toBe('COMPLETED');
     expect(r.starts()).toBe(1);
-    expect(r.results).toHaveLength(1);
-    const res = r.results[0]!;
-    expect(res.state).toBe('completed');
-    expect(res.text).toBe('hero built: big headline');
-    expect(res.threadId).not.toBe(ran.threadId);
-    expect(await r.state(res.threadId)).toBe('COMPLETED');
+    // Nothing waits on the session: the tool never runs again.
+    expect(r.results).toHaveLength(0);
+    const msgs = r.storage.messages.store.get(ran.threadId)!;
+    const placeholder = msgs.find((m) => m.role === 'tool' && JSON.stringify(m.content).includes('works on its own'));
+    expect(placeholder).toBeTruthy();
+    expect(r.events(ran.threadId, 'INPUT_REQUIRED')).toHaveLength(0);
 
-    // Hidden from the thread list.
-    const threads = await r.runtime.listThreads();
-    expect(threads.map((t) => t.id)).toEqual([ran.threadId]);
-    // Its access is checked against the main thread.
-    expect(await r.runtime.mainThreadOf(res.threadId)).toBe(ran.threadId);
+    const [s] = await r.sessions(ran.threadId);
+    expect(s!.state).toBe('completed');
+    expect(await r.state(s!.threadId)).toBe('COMPLETED');
+    // Hidden from the thread list; its access is checked against the main thread.
+    expect((await r.runtime.listThreads()).map((t) => t.id)).toEqual([ran.threadId]);
+    expect(await r.runtime.mainThreadOf(s!.threadId)).toBe(ran.threadId);
     expect(await r.runtime.mainThreadOf(ran.threadId)).toBe(ran.threadId);
-
     // Linked to the main run, on its model.
-    const rec = await r.runtime.admin.getRun(res.runId);
+    const rec = await r.runtime.admin.getRun(s!.runId);
     expect(rec?.run.parentRunId).toBe(ran.runId);
     expect(rec?.run.depth).toBe(1);
     expect(rec?.run.model).toBe('team-model');
-
-    const started = r.events(ran.threadId, 'SESSION_STARTED');
-    expect(started).toHaveLength(1);
-    expect((started[0]!.payload as any).toolCallId).toBe('c1');
+    expect(r.events(ran.threadId, 'SESSION_STARTED')).toHaveLength(1);
     expect(r.events(ran.threadId, 'SESSION_COMPLETED')).toHaveLength(1);
-    const list = await r.sessions(ran.threadId);
-    expect(list.map((s) => s.state)).toEqual(['completed']);
+
+    // One report, as a chat message on the main thread.
+    const reports = msgs.filter((m) => m.role === 'user' && JSON.stringify(m.content).includes('[session report]'));
+    expect(reports).toHaveLength(1);
+    expect(JSON.stringify(reports[0]!.content)).toContain('hero built: big headline');
 
     // Billing: the session's calls are on the main thread and run.
-    const rows = r.storage.usage.recorded.filter((u) => u.agentId === res.runId);
+    const rows = r.storage.usage.recorded.filter((u) => u.agentId === s!.runId);
     expect(rows).toHaveLength(1);
     expect(rows[0]!.threadId).toBe(ran.threadId);
     expect(rows[0]!.runId).toBe(ran.runId);
-    expect(r.storage.usage.recorded.some((u) => u.threadId === res.threadId)).toBe(false);
+    expect(r.storage.usage.recorded.some((u) => u.threadId === s!.threadId)).toBe(false);
   });
 
-  it('the session waits on its own approval, answered on its thread', async () => {
-    const r = await setup([calls('c1', 'design'), calls('s1', 'deploy'), text('deployed the hero'), text('all done')]);
+  it('a session waits on its own approval; the main thread does not', async () => {
+    const r = await setup([
+      calls('c1', 'design'), text('started it'),
+      calls('s1', 'deploy'), text('deployed the hero'), // the session, before and after its approval
+      text('noted'),
+    ]);
     const ran = await r.chat.run({ prompt: 'go' });
     await r.drain();
+    expect(await r.state(ran.threadId)).toBe('COMPLETED');
     const [s] = await r.sessions(ran.threadId);
     expect(s!.state).toBe('waiting');
     expect(s!.approvals?.map((a) => a.toolName)).toEqual(['deploy']);
-    expect(r.events(s!.threadId, 'INPUT_REQUIRED')).toHaveLength(1);
-    expect(await r.state(ran.threadId)).toBe('WAITING_FOR_INPUT');
 
-    const answer = await r.runtime.hitl.respond({ threadId: s!.threadId, toolCallId: 's1', approved: true });
-    expect(answer.delivered).toBe(true);
+    expect((await r.runtime.hitl.respond({ threadId: s!.threadId, toolCallId: 's1', approved: true })).delivered).toBe(true);
     await r.drain();
-    expect(r.results.map((x) => [x.state, x.text])).toEqual([['completed', 'deployed the hero']]);
-    expect(await r.state(ran.threadId)).toBe('COMPLETED');
+    const msgs = r.storage.messages.store.get(ran.threadId)!;
+    const report = msgs.find((m) => m.role === 'user' && JSON.stringify(m.content).includes('[session report]'));
+    expect(JSON.stringify(report?.content)).toContain('deployed the hero');
   });
 
-  it('stopping the session gives the tool "cancelled"', async () => {
-    const r = await setup([calls('c1', 'design'), calls('s1', 'deploy'), text('the session was stopped')]);
+  it('a stopped session reports it was cancelled', async () => {
+    const r = await setup([calls('c1', 'design'), text('started it'), calls('s1', 'deploy'), text('noted')]);
     const ran = await r.chat.run({ prompt: 'go' });
     await r.drain();
     const [s] = await r.sessions(ran.threadId);
     expect((await r.chat.stop(s!.threadId)).accepted).toBe(true);
     await r.drain();
-    expect(r.results.map((x) => x.state)).toEqual(['cancelled']);
-    expect(await r.state(ran.threadId)).toBe('COMPLETED');
     expect(r.events(ran.threadId, 'SESSION_FAILED')).toHaveLength(1);
+    const msgs = r.storage.messages.store.get(ran.threadId)!;
+    expect(msgs.some((m) => m.role === 'user' && JSON.stringify(m.content).includes('ended: cancelled'))).toBe(true);
   });
 
   it('stopping the main run stops its sessions', async () => {
-    const r = await setup([calls('c1', 'design'), calls('s1', 'deploy')]);
+    // The main run parks on its own approval while its session parks on one.
+    const r = await setup([calls('c1', 'design'), calls('m2', 'deploy'), calls('s1', 'deploy')]);
     const ran = await r.chat.run({ prompt: 'go' });
     await r.drain();
     const [s] = await r.sessions(ran.threadId);
+    expect(await r.state(ran.threadId)).toBe('WAITING_FOR_INPUT');
     expect((await r.chat.stop(ran.threadId)).accepted).toBe(true);
     await r.drain();
     expect(await r.state(s!.threadId)).toBe('CANCELLED');
-    expect(r.results).toHaveLength(0);
   });
 
-  it('a failed session is a result', async () => {
-    const r = await setup([calls('c1', 'design'), new Error('boom'), text('the session failed')], {
+  it('a failed session reports it failed', async () => {
+    const r = await setup([calls('c1', 'design'), text('started it'), new Error('boom'), text('noted')], {
       config: { runMaxAttempts: 1 },
     });
     const ran = await r.chat.run({ prompt: 'go' });
     await r.drain();
-    expect(r.results.map((x) => x.state)).toEqual(['failed']);
-    expect(r.results[0]!.error).toBeTruthy();
-    expect(await r.state(ran.threadId)).toBe('COMPLETED');
-  });
-
-  it('a session past its TTL is stopped and the tool gets "timed_out"', async () => {
-    const r = await setup([calls('c1', 'design'), calls('s1', 'deploy'), text('it took too long')], {
-      park: { ttlMs: 30 }, config: { reclaimGraceMs: 0 },
-    });
-    const ran = await r.chat.run({ prompt: 'go' });
-    await r.drain();
-    const [s] = await r.sessions(ran.threadId);
-    expect(r.results).toHaveLength(0);
-    await new Promise((res) => setTimeout(res, 40));
-    await r.runtime.worker.handleJob({ threadId: ran.threadId, runId: ran.runId!, model: 'gpt-4o', agent: 'chat', kind: 'expiry' });
-    await r.drain();
-    expect(r.results.map((x) => x.state)).toEqual(['timed_out']);
-    expect(await r.state(s!.threadId)).toBe('CANCELLED');
-    expect(await r.state(ran.threadId)).toBe('COMPLETED');
+    expect(r.events(ran.threadId, 'SESSION_FAILED')).toHaveLength(1);
+    const msgs = r.storage.messages.store.get(ran.threadId)!;
+    expect(msgs.some((m) => m.role === 'user' && JSON.stringify(m.content).includes('ended: failed'))).toBe(true);
   });
 
   it('reports to the main thread when the tool did not park', async () => {
@@ -218,36 +221,17 @@ describe('sessions', () => {
     expect(await r.state(ran.threadId)).toBe('COMPLETED');
   });
 
-  it('the main agent gets manageSessions and a session note once it has sessions', async () => {
-    const r = await setup([calls('c1', 'design'), text('ok'), text('done')]);
+  it('the main agent gets manageSessions and a session note, in later runs too', async () => {
+    const r = await setup([calls('c1', 'design'), text('ok'), text('done'), text('noted')]);
     await r.chat.run({ prompt: 'go' });
     await r.drain();
     const names = (i: number) => (r.tools[i] as any[]).map((t) => t.name);
     expect(names(0)).not.toContain('manageSessions');
+    // The run the report woke is not the one that started the session.
     expect(names(r.tools.length - 1)).toContain('manageSessions');
     const last = JSON.stringify(r.prompts[r.prompts.length - 1]);
     expect(last).toContain('Your sessions');
     expect(last).toContain('hero:design');
-  });
-
-  it('detachable: the result comes back later and "wake" runs the tool again', async () => {
-    const r = await setup([
-      calls('c1', 'design'), calls('s1', 'deploy'), text('the weather is fine'),
-      text('hero deployed'), text('the hero is built'),
-    ], { park: { detachable: true }, config: { detachedResults: 'wake' } });
-    const ran = await r.chat.run({ prompt: 'go' });
-    await r.drain();
-    const [s] = await r.sessions(ran.threadId);
-    expect((await r.chat.steer({ threadId: ran.threadId, prompt: "what's the weather?" })).accepted).toBe(true);
-    await r.drain();
-    expect(r.events(ran.threadId, 'PARK_DETACHED')).toHaveLength(1);
-    expect(await r.state(ran.threadId)).toBe('COMPLETED');
-
-    expect((await r.runtime.hitl.respond({ threadId: s!.threadId, toolCallId: 's1', approved: true })).delivered).toBe(true);
-    await r.drain();
-    expect(r.events(ran.threadId, 'PARK_RESULT_QUEUED')).toHaveLength(1);
-    expect(r.results.map((x) => x.state)).toEqual(['completed']);
-    expect(await r.state(ran.threadId)).toBe('COMPLETED');
   });
 
   it('spawnSubagent from a tool works like the built-in tool', async () => {
@@ -266,15 +250,15 @@ describe('session fixes', () => {
     return r;
   }
 
-  it('a stopped main run gets no session report', async () => {
-    const r = await kickoff([calls('c1', 'design'), calls('c2', 'deploy')]);
+  it('a session still reports to a main thread the user stopped, and wakes it', async () => {
+    const r = await kickoff([calls('c1', 'design'), calls('c2', 'deploy'), text('noted')]);
     const ran = await r.chat.run({ prompt: 'go' });
     await r.runtime.worker.handleJob(r.queue.items.shift()!); // the main run, up to its park
     expect((await r.chat.stop(ran.threadId)).accepted).toBe(true);
     await r.drain();
-    expect(await r.state(ran.threadId)).toBe('CANCELLED');
     const msgs = r.storage.messages.store.get(ran.threadId)!;
-    expect(msgs.some((m) => JSON.stringify(m.content).includes('[session report]'))).toBe(false);
+    expect(msgs.some((m) => JSON.stringify(m.content).includes('ended: cancelled'))).toBe(true);
+    expect(await r.state(ran.threadId)).toBe('COMPLETED');
   });
 
   it('a session started earlier in a segment shows in the next step', async () => {
@@ -282,5 +266,164 @@ describe('session fixes', () => {
     await r.chat.run({ prompt: 'go' });
     await r.runtime.worker.handleJob(r.queue.items.shift()!);
     expect(JSON.stringify(r.prompts[1])).toContain('Your sessions');
+  });
+
+  it('a new run on an ended session carries it on, with no report of its own', async () => {
+    const r = await setup([
+      calls('c1', 'design'), text('started it'), text('v1: long headline'), text('noted v1'),
+      text('v2: short headline'), // the session, carried on
+    ]);
+    const ran = await r.chat.run({ prompt: 'go' });
+    await r.drain();
+    const [s] = await r.sessions(ran.threadId);
+    expect(s!.state).toBe('completed');
+
+    const again = await r.chat.run({ threadId: s!.threadId, prompt: 'make the headline shorter' });
+    expect(again.accepted).toBe(true);
+    expect(again.runId).not.toBe(s!.runId);
+    await r.drain();
+
+    const resumed = r.events(ran.threadId, 'SESSION_RESUMED');
+    expect(resumed).toHaveLength(1);
+    const [s2] = await r.sessions(ran.threadId);
+    expect(s2!.runId).toBe(again.runId!);
+    expect(s2!.state).toBe('completed');
+    const rec = await r.runtime.admin.getRun(again.runId!);
+    expect(rec?.run.parentRunId).toBe(ran.runId);
+    // Only the first task reported by itself.
+    const msgs = r.storage.messages.store.get(ran.threadId)!;
+    expect(msgs.filter((m) => m.role === 'user' && JSON.stringify(m.content).includes('[session report]'))).toHaveLength(1);
+    // Billed to the main thread, not the session thread.
+    expect(r.storage.usage.recorded.some((u) => u.agentId === again.runId && u.threadId === ran.threadId)).toBe(true);
+    expect(r.storage.usage.recorded.some((u) => u.threadId === s!.threadId)).toBe(false);
+  });
+
+  it('a session whose main run was stopped is not carried on', async () => {
+    const r = await setup([calls('c1', 'design'), calls('m2', 'deploy'), calls('s1', 'deploy')]);
+    const ran = await r.chat.run({ prompt: 'go' });
+    await r.drain();
+    const [s] = await r.sessions(ran.threadId);
+    expect((await r.chat.stop(ran.threadId)).accepted).toBe(true);
+    await r.drain();
+    const again = await r.chat.run({ threadId: s!.threadId, prompt: 'carry on' });
+    expect(again.accepted).toBe(false);
+    expect(again.reason).toBe('session_closed');
+  });
+
+  it('a session has reportToMain and the session prompt; the main thread has neither', async () => {
+    const r = await setup([
+      calls('c1', 'design'), text('started it'),
+      calls('r1', 'reportToMain', { status: 'working', text: 'halfway there' }), text('v1'),
+      text('extra'), text('extra'), text('extra'),
+    ]);
+    const ran = await r.chat.run({ prompt: 'go' });
+    await r.drain();
+    const names = (i: number) => (r.tools[i] as any[]).map((t) => t.name);
+    expect(names(0)).not.toContain('reportToMain');
+    expect(names(2)).toContain('reportToMain');
+    expect(JSON.stringify(r.prompts[0])).not.toContain('You are a session');
+    expect(JSON.stringify(r.prompts[2])).toContain('You are a session');
+
+    const sent = r.events(ran.threadId, 'SESSION_STATUS');
+    expect(sent).toHaveLength(1);
+    expect((sent[0]!.payload as any).status).toBe('working');
+    expect((sent[0]!.payload as any).text).toBe('halfway there');
+    const msgs = r.storage.messages.store.get(ran.threadId)!;
+    expect(msgs.some((m) => m.role === 'user' && JSON.stringify(m.content).includes('[session status]'))).toBe(true);
+  });
+
+  it('manageSessions resume carries an ended session on', async () => {
+    // The step is built when it runs: by then the session's run id is known.
+    const at: { started?: () => string } = {};
+    const r = await setup([
+      calls('c1', 'design'), text('started it'), text('v1'),
+      // The run the report woke tells the session to carry on.
+      () => calls('m1', 'manageSessions', { action: 'resume', runId: at.started!(), message: 'again please' }),
+      text('main done'), text('v2'), text('extra'),
+    ]);
+    const ran = await r.chat.run({ prompt: 'go' });
+    at.started = () => (r.events(ran.threadId, 'SESSION_STARTED')[0]!.payload as any).runId;
+    await r.drain();
+    expect(r.events(ran.threadId, 'SESSION_RESUMED')).toHaveLength(1);
+    const [s] = await r.sessions(ran.threadId);
+    expect(s!.runId).not.toBe(at.started());
+  });
+
+  it('a tool behind an approval can start a session', async () => {
+    const r = await setup([calls('c1', 'designAfterOk'), text('started it'), text('built it'), text('noted')]);
+    const ran = await r.chat.run({ prompt: 'go' });
+    await r.drain();
+    expect(await r.state(ran.threadId)).toBe('WAITING_FOR_INPUT');
+    expect((await r.runtime.hitl.respond({ threadId: ran.threadId, toolCallId: 'c1', approved: true })).delivered).toBe(true);
+    await r.drain();
+    const msgs = r.storage.messages.store.get(ran.threadId)!;
+    expect(msgs.some((m) => m.role === 'tool' && JSON.stringify(m.content).includes('works on its own'))).toBe(true);
+    expect(msgs.some((m) => m.role === 'user' && JSON.stringify(m.content).includes('built it'))).toBe(true);
+  });
+
+  it('a carry-on run that is never queued ends the session, not leaves it running', async () => {
+    const r = await setup([calls('c1', 'design'), text('started it'), text('v1'), text('noted')]);
+    const ran = await r.chat.run({ prompt: 'go' });
+    await r.drain();
+    const [s] = await r.sessions(ran.threadId);
+    const enqueue = r.queue.enqueue.bind(r.queue);
+    r.queue.enqueue = async () => { throw new Error('queue down'); };
+    const again = await r.chat.run({ threadId: s!.threadId, prompt: 'carry on' });
+    r.queue.enqueue = enqueue;
+    expect(again.accepted).toBe(false);
+    const [s2] = await r.sessions(ran.threadId);
+    expect(s2!.state).toBe('failed');
+  });
+
+  it('stopping the main thread stops sessions an earlier run started', async () => {
+    const r = await setup([
+      calls('c1', 'design'), text('started it'), calls('s1', 'deploy'), // the session waits
+      calls('m2', 'deploy'), // a later main run waits too
+      text('noted'), // the main thread, woken by the stopped session's report
+    ]);
+    const ran = await r.chat.run({ prompt: 'go' });
+    await r.drain();
+    const [s] = await r.sessions(ran.threadId);
+    await r.chat.run({ threadId: ran.threadId, prompt: 'deploy too' });
+    await r.drain();
+    expect((await r.chat.stop(ran.threadId)).accepted).toBe(true);
+    await r.drain();
+    expect(await r.state(s!.threadId)).toBe('CANCELLED');
+    // The stopped session still reports, and wakes the main thread.
+    expect(JSON.stringify(r.prompts.at(-1))).toContain('ended: cancelled');
+  });
+
+  it('sessionMaxConcurrent counts the whole thread', async () => {
+    const r = await setup([
+      calls('c1', 'design'), text('started it'), calls('s1', 'deploy'), // the session waits
+      calls('c2', 'design'), text('could not start another'), // a later main run
+    ], { config: { sessionMaxConcurrent: 1 } });
+    const ran = await r.chat.run({ prompt: 'go' });
+    await r.drain();
+    await r.chat.run({ threadId: ran.threadId, prompt: 'one more section' });
+    await r.drain();
+    expect(r.events(ran.threadId, 'SESSION_STARTED')).toHaveLength(1);
+    expect(JSON.stringify(r.prompts[4])).toContain('sessionMaxConcurrent');
+  });
+
+  it('a session keeps its agent\'s own system prompt, given as messages', async () => {
+    const r = await setup([calls('c1', 'design'), text('started it'), text('v1'), text('noted')], {
+      system: [{ role: 'system', content: 'You write tidy HTML.' }],
+    });
+    await r.chat.run({ prompt: 'go' });
+    await r.drain();
+    const session = JSON.stringify(r.prompts[2]);
+    expect(session).toContain('You are a session');
+    expect(session).toContain('You write tidy HTML.');
+  });
+
+  it('the session note lists live sessions and only the last few ended ones', async () => {
+    const { sessionNote } = await import('../src/core/session.js');
+    const one = (i: number, state: string) => ({ name: `s${i}`, threadId: `t${i}`, runId: `r${i}`, toolCallId: `c${i}`, state });
+    const note = sessionNote([...Array.from({ length: 8 }, (_, i) => one(i, 'completed')), one(8, 'running')]);
+    expect(note).toContain('s8');
+    expect(note).not.toContain('- s0:');
+    expect(note).toContain('s7');
+    expect(note).toContain('3 older ended sessions not shown');
   });
 });

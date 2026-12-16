@@ -240,7 +240,7 @@ control them:
 const { sessions, stopSession, answerSession, messageSession, loadSessions } = useAgentThread();
 
 {sessions.map((s) => (
-  <div key={s.runId}>
+  <div key={s.threadId}>
     {s.name}: {s.state}
     {s.approvals?.map((a) => (
       <button key={a.toolCallId} onClick={() => answerSession(s.threadId, a.toolCallId, true)}>
@@ -253,13 +253,21 @@ const { sessions, stopSession, answerSession, messageSession, loadSessions } = u
 ```
 
 - `sessions` is read from the `sessions` route when the thread opens, then kept
-  live from `SESSION_STARTED`, `SESSION_COMPLETED` and `SESSION_FAILED`.
+  live from `SESSION_STARTED`, `SESSION_RESUMED`, `SESSION_COMPLETED` and
+  `SESSION_FAILED`.
+- Key sessions by `threadId`. A session that
+  [carries on](./sessions.md#carrying-on-after-it-ends) keeps its thread and
+  gets a new `runId`.
+- A session's reports and status updates arrive in the main thread's chat as
+  normal messages; the hook keeps no copy.
 - The `waiting` state and `approvals` come only from the route. Nothing on the
   main thread says a session waits on an approval, so call `loadSessions()`
   when you want them fresh (on focus, or on a timer while a session runs).
   Each control call also re-reads them.
 - `stopSession`, `answerSession` and `messageSession` post to the usual `stop`,
-  `respond` and `steer` routes with the **session's** thread id. They return
+  `respond` and `steer` routes with the **session's** thread id. When the
+  session has ended, `messageSession` posts to the `run` route instead, which
+  carries it on. They return
   `false` and set `error` when the call does not go through. Your routes see
   the session's thread id there: check access with `runtime.mainThreadOf`
   (see [Who may control a session](./sessions.md#who-may-control-a-session)).

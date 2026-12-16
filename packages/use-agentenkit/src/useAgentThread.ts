@@ -109,7 +109,9 @@ export interface UseAgentThread {
   stopSession: (sessionThreadId: string) => Promise<boolean>;
   /** Answer an approval a session waits on, on the session's thread. */
   answerSession: (sessionThreadId: string, toolCallId: string, approved: boolean, payload?: unknown) => Promise<boolean>;
-  /** Send a session a message. `interrupt: true` cuts its current step. */
+  /** Send a session a message. `interrupt: true` cuts its current step. A
+   *  session that ended is reopened: the message starts a new run on its
+   *  thread, and its new result goes to the main thread. */
   messageSession: (sessionThreadId: string, text: string, options?: { interrupt?: boolean }) => Promise<boolean>;
   newThread: () => void;
   selectThread: (threadId: string) => void;
@@ -279,7 +281,7 @@ const PLATFORM_TYPES: ReadonlySet<string> = new Set([
   'RUN_REFUSED', 'TOKEN_BUDGET_EXHAUSTED', 'COST_BUDGET_EXHAUSTED', 'RUN_STARTED', 'RUN_ENDED',
   'RECORD_CHANGED', 'SNAPSHOT', 'MESSAGE_QUEUED', 'MESSAGE_STEERED', 'MESSAGE_UNQUEUED', 'PARK_DETACHED',
   'PARK_RESULT_QUEUED', 'PARK_RESULT_DELIVERED', 'STEP_INTERRUPTED', 'APPROVAL_MODE_SET', 'TOOL_AUTO_APPROVED',
-  'SESSION_STARTED', 'SESSION_COMPLETED', 'SESSION_FAILED',
+  'SESSION_STARTED', 'SESSION_RESUMED', 'SESSION_COMPLETED', 'SESSION_FAILED',
 ]);
 
 function isApprovalMode(m: unknown): m is ApprovalMode {
@@ -346,6 +348,8 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
   const [returnedMessages, setReturnedMessages] = useState<ReturnedMessage[]>([]);
   const [backgroundJobs, setBackgroundJobs] = useState<BackgroundJob[]>([]);
   const [sessions, setSessions] = useState<SessionView[]>([]);
+  const sessionsRef = useRef(sessions);
+  sessionsRef.current = sessions;
   /** The queue as last set. Kept beside the state so an event can read the
    *  item it moves (to `returnedMessages`) in the same pass. */
   const queuedRef = useRef<QueuedMessage[]>([]);
@@ -981,8 +985,21 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
             toolCallId: String(p.toolCallId ?? ''), ...(typeof p.agent === 'string' ? { agent: p.agent } : {}),
             state: 'running',
           };
-          setSessions((prev) => (prev.some((s) => s.runId === view.runId) ? prev : [...prev, view]));
+          setSessions((prev) => (prev.some((s) => s.threadId === view.threadId) ? prev : [...prev, view]));
           setActivity({ phase: 'tool-call', label: labels.sessionWorking, detail: view.name });
+          break;
+        }
+        // A session that ended was reopened: same thread, a new run.
+        case 'SESSION_RESUMED': {
+          if (typeof p.runId !== 'string' || typeof p.threadId !== 'string') break;
+          setSessions((prev) =>
+            prev.map((s) => {
+              if (s.threadId !== p.threadId) return s;
+              const { approvals: _a, error: _e, ...rest } = s;
+              return { ...rest, runId: p.runId as string, state: 'running' };
+            }),
+          );
+          setActivity({ phase: 'tool-call', label: labels.sessionWorking, detail: String(p.name ?? '') });
           break;
         }
         case 'SESSION_COMPLETED':
@@ -1686,12 +1703,33 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
     [sessionAction],
   );
   const messageSession = useCallback(
-    (sessionThreadId: string, text: string, options: { interrupt?: boolean } = {}) =>
-      sessionAction(cfgRef.current.routes.steer, {
-        threadId: sessionThreadId, prompt: text, mode: options.interrupt ? 'interrupt' : 'queue',
-        clientMessageId: newClientMessageId(),
-      }, 'accepted'),
-    [sessionAction],
+    async (sessionThreadId: string, text: string, options: { interrupt?: boolean } = {}) => {
+      const cfg = cfgRef.current;
+      const clientMessageId = newClientMessageId();
+      const steerIt = { url: cfg.routes.steer, body: { threadId: sessionThreadId, prompt: text, mode: options.interrupt ? 'interrupt' : 'queue', clientMessageId } };
+      // An ended session is carried on by a new run on its thread.
+      const runIt = { url: cfg.routes.run, body: { threadId: sessionThreadId, prompt: text, clientMessageId } };
+      const s = sessionsRef.current.find((x) => x.threadId === sessionThreadId);
+      const ended = !!s && s.state !== 'running' && s.state !== 'waiting';
+      const [first, second] = ended ? [runIt, steerIt] : [steerIt, runIt];
+      try {
+        let response = await postJson(cfg.baseUrl + first.url, first.body);
+        const data = (await response.clone().json().catch(() => null)) as { reason?: string } | null;
+        // The list can be a moment behind: a session that just ended has no
+        // run to steer, and one that just started cannot take a new run.
+        // Then the other way is tried once.
+        if (data?.reason === (ended ? 'active_run' : 'no_active_run')) {
+          response = await postJson(cfg.baseUrl + second.url, second.body);
+        }
+        await checkControlResponse(response, 'accepted', cfg.labels.sessionActionFailed);
+        void loadSessions();
+        return true;
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+        return false;
+      }
+    },
+    [postJson, loadSessions],
   );
 
   const setApprovalMode = useCallback(
@@ -1815,13 +1853,18 @@ function refusal(response: Response, data: Record<string, unknown> | null, fallb
  *  know yet is kept, and an end an event already showed is not undone. */
 export function mergeSessions(prev: SessionView[], listed: SessionView[]): SessionView[] {
   const ended = (s: SessionView) => s.state !== 'running' && s.state !== 'waiting';
-  const known = new Map(prev.map((s) => [s.runId, s]));
+  // Keyed by thread: a reopened session keeps its thread and gets a new run.
+  const known = new Map(prev.map((s) => [s.threadId, s]));
   const out = listed.map((s) => {
-    const seen = known.get(s.runId);
-    if (seen && ended(seen) && !ended(s)) return seen;
+    const seen = known.get(s.threadId);
+    if (!seen) return s;
+    if (seen.runId === s.runId) return ended(seen) && !ended(s) ? seen : s;
+    // A different run: an event showed the session carried on after the
+    // answer left. The run going is the newer one.
+    if (!ended(seen) && ended(s)) return seen;
     return s;
   });
-  const listedIds = new Set(listed.map((s) => s.runId));
-  for (const s of prev) if (!listedIds.has(s.runId)) out.push(s);
+  const listedIds = new Set(listed.map((s) => s.threadId));
+  for (const s of prev) if (!listedIds.has(s.threadId)) out.push(s);
   return out;
 }

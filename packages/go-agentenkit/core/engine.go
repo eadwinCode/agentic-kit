@@ -164,9 +164,13 @@ func runApprovedCall(ctx, genCtx context.Context, deps ports.RuntimePorts, threa
 		var err error
 		// The approved call is a sandbox call like a live one: the hook runs
 		// after it the same way.
-		output, err = callWithSandboxHook(toolCtx, toolRun, pending.ToolName, func(ctx context.Context) (string, error) {
+		// Through the session hook too: an approved call may start a
+		// session, and its park gives a placeholder, as on a live call.
+		sctx, box := contextWithSessionCall(toolCtx)
+		output, err = callWithSandboxHook(sctx, toolRun, pending.ToolName, func(ctx context.Context) (string, error) {
 			return target.Execute(ctx, args)
 		})
+		output, err = afterSessionCall(sctx, toolRun, box, output, err)
 		return err
 	}); err != nil {
 		result = MarshalPayload(map[string]any{"error": err.Error()})
@@ -1105,7 +1109,8 @@ func Execute(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 		costBudgetMicros: input.CostBudgetMicros, providerOptions: input.ProviderOptions,
 		maxSteps: input.MaxSteps, link: link,
 	}
-	ownSessions, err := ListSessions(ctx, deps, threadID, runID)
+	// Any session of the thread: sessions outlive the run that started them.
+	ownSessions, err := ListSessions(ctx, deps, threadID, "")
 	if err != nil {
 		return "", err
 	}
@@ -1118,6 +1123,10 @@ func Execute(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 		if sessions.hadSessions {
 			rawTools = append(rawTools, manageSessionsTool(deps, threadID, sessions, input.State))
 		}
+	}
+	// A session can talk to its main thread while it works.
+	if link != nil {
+		rawTools = append(rawTools, reportToMainTool(deps, threadID, link, sessions.lookup, input.State))
 	}
 	// The main agent's own toolset: nothing is waiting on its parks (§2.7).
 	// Every tool also sees the run's state (§2.10) and can publish its own
@@ -1264,7 +1273,7 @@ func Execute(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 				DropParks:   func() { parks.take() },
 				TakeInbox:   takeFromInbox, Steering: steering,
 				ProviderOptions: providerOptions, TokenBudget: tokenBudget,
-				SystemFn: agent.Args.SystemFn, PrepareStep: prepareStep, State: input.State,
+				SystemFn: runSystemFn(agent, link), PrepareStep: prepareStep, State: input.State,
 				CostBudgetMicros: costBudget, BillingRunID: billingRunID,
 				ModelKey: input.Model, ModelID: model.WireID(input.Model), AgentName: agent.Name,
 				CacheSystemPrompt: deps.Config.PromptCaching,
@@ -1974,4 +1983,26 @@ func SettleLate(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredA
 	lease.Keep(nil) // renewed while the settle hook runs
 	defer lease.Release()
 	return settleEndedRun(ctx, deps, agent, threadID, runID), nil
+}
+
+// runSystemFn is the system prompt builder of a run. A session runs with the
+// kit's session prompt before its own (its SystemFn, or its static System).
+func runSystemFn(agent *RegisteredAgent, link *sessionLink) ports.SystemFunc {
+	if link == nil {
+		return agent.Args.SystemFn
+	}
+	return func(ctx context.Context, threadID string, state ports.AgentRunState) (string, error) {
+		own := agent.Args.System
+		if agent.Args.SystemFn != nil {
+			s, err := agent.Args.SystemFn(ctx, threadID, state)
+			if err != nil {
+				return "", err
+			}
+			own = s
+		}
+		if own == "" {
+			return SessionPrompt, nil
+		}
+		return SessionPrompt + "\n\n" + own, nil
+	}
 }

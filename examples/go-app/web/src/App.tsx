@@ -80,9 +80,9 @@ export function App() {
   }, [threadId, refreshCredit]);
 
   const [prompt, setPrompt] = useState('');
-  // The session open in the side pane, by run id.
+  // The session open in the side pane, by its thread id.
   const [openSession, setOpenSession] = useState<string | null>(null);
-  const shownSession = sessions.find((s) => s.runId === openSession);
+  const shownSession = sessions.find((s) => s.threadId === openSession);
   // Nothing on this thread says a session now waits on an approval, so the
   // list is re-read every few seconds while any session is live.
   const liveSessions = sessions.some((s) => s.state === 'running' || s.state === 'waiting');
@@ -299,8 +299,8 @@ export function App() {
                 <button type="button" onClick={() => void loadSessions()}>Refresh</button>
               </div>
               {sessions.map((s) => (
-                <div key={s.runId} className={`session-card ${s.state}${s.runId === openSession ? ' active' : ''}`}>
-                  <button type="button" className="session-open" onClick={() => setOpenSession(s.runId)}>
+                <div key={s.threadId} className={`session-card ${s.state}${s.threadId === openSession ? ' active' : ''}`}>
+                  <button type="button" className="session-open" onClick={() => setOpenSession(s.threadId)}>
                     <span className={`dot ${s.state}`} />
                     <strong>{s.name}</strong>
                     <span className={`session-state ${s.state}`}>{s.state}</span>
@@ -349,7 +349,7 @@ export function App() {
       </main>
 
       {shownSession ? (
-        <SessionPane key={shownSession.runId} session={shownSession} onClose={() => setOpenSession(null)} />
+        <SessionPane key={shownSession.threadId} session={shownSession} onClose={() => setOpenSession(null)} />
       ) : (
       <aside className="events-panel" aria-label="Custom events">
         <div className="events-head">

@@ -298,6 +298,11 @@ func WithHitl(deps ports.RuntimePorts, threadID string, tools []ports.Tool, hc H
 				if !parked {
 					return output, err
 				}
+				// A session is never waited on: no park, the call has its
+				// placeholder now (see session.go).
+				if req.Reason == ReasonSession {
+					return sessionParkOutput(req), nil
+				}
 				// A resumed call that parks again has nowhere to go: the
 				// verdict for this call is being consumed right now.
 				if ApprovalFromContext(ctx) != nil {

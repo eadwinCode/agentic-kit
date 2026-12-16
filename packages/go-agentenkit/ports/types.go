@@ -963,8 +963,8 @@ type AgentConfig struct {
 	// SessionMaxDepth caps how deep sessions go: a session started by a
 	// session is one level deeper. Default 2.
 	SessionMaxDepth int
-	// SessionMaxConcurrent caps the sessions one run has going at a time.
-	// Default 3.
+	// SessionMaxConcurrent caps the sessions one main thread has going at a
+	// time, whichever run started them. Default 3.
 	SessionMaxConcurrent int
 	// SessionTTL is how long a tool waits for a session when it sets no TTL
 	// of its own. Past it the session is stopped and the tool gets

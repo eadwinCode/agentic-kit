@@ -1,3 +1,4 @@
+import { finishSession, markSessionResumed, prepareSessionResume, type SessionResume } from './session.js';
 import { writeApprovalMode } from './approval.js';
 import { isApprovalMode } from './types.js';
 import type { RuntimePorts, RunInput, RunResult } from '../ports/runtime.js';
@@ -144,6 +145,22 @@ export async function run(
 
   // A caller-named run (§2.1) is checked before anything is written: a reused
   // id must refuse, never resend.
+  // A new run on an ended session's thread reopens the session (it is not a
+  // plain chat): the session's own agent runs, linked and billed to the main
+  // thread. startSession's own first run names its parent and skips this.
+  // An inbox run (a message that waited for the last run to end) carries
+  // the session on too.
+  let resume: SessionResume | null = null;
+  if (!opts.parentRunId) {
+    const r = await prepareSessionResume(deps, agent, threadId);
+    if (r && 'reason' in r) return { accepted: false, threadId, reason: r.reason, error: r.error };
+    if (r) {
+      resume = r;
+      agent = r.agent;
+      opts = { ...opts, parentRunId: r.link.parentRunId, depth: r.link.depth };
+    }
+  }
+
   if (input.runId && (await deps.admin.runs.get(input.runId))) {
     return { accepted: false, threadId, error: 'Run id already used' };
   }
@@ -182,6 +199,7 @@ export async function run(
   if (!admitted) return { accepted: false, threadId, reason: 'active_run', error: 'Thread has an active run' };
 
   let installed = false;
+  let resumeMarked = false;
   try {
     await deps.kv.set(runIdKey(threadId), runId, { exSeconds: THREAD_KEY_TTL_SECONDS });
     installed = true;
@@ -282,6 +300,13 @@ export async function run(
     if (!await dispatchActive(deps, threadId, runId)) {
       return { accepted: false, threadId, runId, error: 'Run was stopped before dispatch' };
     }
+    // Last, just before the job is queued: the worker must find the link
+    // naming this run, and a run refused before here leaves the session as
+    // it was.
+    if (resume) {
+      await markSessionResumed(deps, threadId, resume, runId);
+      resumeMarked = true;
+    }
     await enqueueJob(deps, {
       threadId, runId, model, agent: agent.name,
       enqueuedAt: enqueuedAt.getTime(),
@@ -300,6 +325,9 @@ export async function run(
   } catch (err) {
     const error = err instanceof Error ? err.message : String(err);
     await failDispatch(deps, threadId, runId, model, error, installed ? undefined : previousRunId);
+    // The session was marked as carried on, but its run never got queued:
+    // end it, so it does not stay "running".
+    if (resumeMarked) await finishSession(deps, threadId, runId, 'FAILED', error).catch(() => undefined);
     return {
       accepted: false, threadId, runId, error,
       ...(err instanceof QueueFullError ? { reason: 'queue_full' as const } : {}),

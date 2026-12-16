@@ -258,24 +258,19 @@ func (a *app) renderDesign() agentenkit.Tool {
 		})
 }
 
-// buildSection hands one page section to a session: an agent run on its own
-// sub-thread. The tool starts it, parks on it, and runs again with its
-// result. The session gets web tools and, because the chat agent has
-// subagents turned on, spawnSubagent too.
+// buildSection hands one page section to a session: an independent agent on
+// its own sub-thread. The tool starts it and returns at once; the main thread
+// carries on, and the session reports back when its section is done. The
+// session gets web tools and, because the chat agent has subagents turned
+// on, spawnSubagent too.
 func (a *app) buildSection() agentenkit.Tool {
 	return agentenkit.AgentTool("buildSection",
-		"Hand one section of a web page to a helper that works on its own thread, and wait for its HTML. Use it once per section.",
+		"Hand one section of a web page to a session: an agent that works on its own thread. "+
+			"You do not wait for it: it reports back with its HTML when it is done. Use it once per section.",
 		func(ctx context.Context, in struct {
 			Section string `json:"section" jsonschema:"description=The section name, e.g. hero"`
 			Brief   string `json:"brief" jsonschema:"description=What the section must say and show"`
 		}, _ agentenkit.ToolContext) (string, error) {
-			// The second time round: the session ended.
-			if res, ok := agentenkit.SessionResultFrom(ctx); ok {
-				return jsonString(map[string]any{
-					"section": in.Section, "built": res.State == "completed", "state": res.State,
-					"html": res.Text, "error": res.Error,
-				}), nil
-			}
 			run, ok := agentenkit.ToolRunFromContext(ctx)
 			if !ok {
 				return "", errors.New("buildSection needs a run")
@@ -284,13 +279,14 @@ func (a *app) buildSection() agentenkit.Tool {
 				Name: in.Section + ":design",
 				Instructions: fmt.Sprintf("Write the HTML for the %q section of a page. Brief: %s. ", in.Section, in.Brief) +
 					"First hand the copywriting to a subagent with spawnSubagent (ask it for a headline and two lines of text), " +
-					"then write the HTML with that copy. Answer with the HTML only.",
+					"then write the HTML with that copy. Answer with the HTML only. " +
+					"If you need to ask the main thread something, or tell it about a change, use reportToMain.",
 				Tools: []string{"sendEmail", "web_search", "web_fetch"},
 			})
 			if err != nil {
 				return "", err
 			}
-			return "", agentenkit.ParkOnSession(h, agentenkit.ParkOnSessionOptions{Detachable: true})
+			return "", agentenkit.ParkOnSession(h, agentenkit.ParkOnSessionOptions{})
 		})
 }
 

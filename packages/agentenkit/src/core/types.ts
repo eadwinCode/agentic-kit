@@ -598,7 +598,8 @@ export interface AgentConfig {
   /** How deep sessions go: a session started by a session is one level
    *  deeper. Default 2. */
   sessionMaxDepth: number;
-  /** The sessions one run has going at a time. Default 3. */
+  /** The sessions one main thread has going at a time, whichever run
+   *  started them. Default 3. */
   sessionMaxConcurrent: number;
   /** How long a tool waits for a session when it sets no `ttlMs` of its own.
    *  Past it the session is stopped and the tool gets "timed_out". Default
