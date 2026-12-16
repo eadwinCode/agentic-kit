@@ -55,9 +55,8 @@ export function SessionPane({ session, onClose }: { session: SessionView; onClos
     setText('');
     setSendError(null);
     // While the session works, the message joins its run. Once it is done,
-    // the message starts a new run on the session's thread, so you can keep
-    // talking to it. That follow-up is a plain chat: the main agent is not
-    // told about it.
+    // the message carries it on: a new run on its thread, still linked to
+    // the main thread. Ask it to update the main thread when you want it to.
     const res = working ? await steer(msg, { interrupt }) : await run(msg);
     if (!res.accepted) {
       // Refused (the session may have just ended): give the text back.
@@ -151,10 +150,10 @@ export function SessionPane({ session, onClose }: { session: SessionView; onClos
 
       {/* The chat box: send the session a message. While it works, the
           message is read at its next step (or now, with interrupt). */}
-      {sendError && <p className="session-ended">✕ {sendError}</p>}
+      {sendError && <p className="session-send-error" role="alert">✕ {sendError}</p>}
       {!live(session.state) && !running && (
         <p className="session-ended">
-          This session {endedText[session.state] ?? `ended (${session.state})`}. A new message starts a follow-up chat here.
+          This session {endedText[session.state] ?? `ended (${session.state})`}. A new message carries it on. Ask it to update the main thread when you want it to.
         </p>
       )}
       <form className="session-composer" onSubmit={(e) => void send(e)}>

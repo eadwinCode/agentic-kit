@@ -966,6 +966,9 @@ type AgentConfig struct {
 	// SessionMaxConcurrent caps the sessions one run has going at a time.
 	// Default 3.
 	SessionMaxConcurrent int
+	// SessionMaxReports caps how many times one session run may call
+	// reportToMain. Default 5.
+	SessionMaxReports int
 	// SessionTTL is how long a tool waits for a session when it sets no TTL
 	// of its own. Past it the session is stopped and the tool gets
 	// "timed_out". Default 1 hour.
@@ -1186,6 +1189,7 @@ func mergeConfig(c, d AgentConfig) AgentConfig {
 	orInt(&c.SubagentResultCapChars, d.SubagentResultCapChars)
 	orInt(&c.SessionMaxDepth, d.SessionMaxDepth)
 	orInt(&c.SessionMaxConcurrent, d.SessionMaxConcurrent)
+	orInt(&c.SessionMaxReports, d.SessionMaxReports)
 	orDur(&c.SessionTTL, d.SessionTTL)
 	orInt(&c.BuiltinToolResultCapChars, d.BuiltinToolResultCapChars)
 	orDur(&c.SandboxIdleTTL, d.SandboxIdleTTL)
@@ -1231,6 +1235,7 @@ func DefaultConfig() AgentConfig {
 		SubagentResultCapChars:     8_000,
 		SessionMaxDepth:            2,
 		SessionMaxConcurrent:       3,
+		SessionMaxReports:          5,
 		SessionTTL:                 time.Hour,
 		BuiltinToolResultCapChars:  20_000,
 		SandboxIdleTTL:             30 * time.Minute,

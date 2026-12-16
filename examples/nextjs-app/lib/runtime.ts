@@ -13,7 +13,6 @@ import {
   markRequiresConfirmation,
   PageReader,
   parkOnSession,
-  sessionResultOf,
   startSession,
   pricing,
   PrismaStorage,
@@ -188,31 +187,33 @@ const sandboxTools = sandbox
     })
   : {};
 
-// A session: one page section handed to an agent on its own thread. The tool
-// starts it, parks on it, and runs again with its result. The session may
-// only email (behind an approval), so its approval shows on its own thread.
+// A session: one page section handed to an independent agent on its own
+// thread. The tool starts it and returns at once; the main thread carries
+// on, and the session reports back when its section is done. The session
+// may only email (behind an approval), so its approval shows on its own
+// thread.
 const buildSection = tool({
   description:
-    'Hand one section of a web page to a helper that works on its own thread, and wait for its HTML. ' +
-    'Use it once per section.',
+    'Hand one section of a web page to a session: an agent that works on its own thread. ' +
+    'You do not wait for it: it reports back with its HTML when it is done. Use it once per section.',
   inputSchema: z.object({
     section: z.string().describe('The section name, e.g. "hero"'),
     brief: z.string().describe('What the section must say and show'),
   }),
-  execute: async ({ section, brief }, opts) => {
-    const res = sessionResultOf(opts);
-    if (res) return { section, built: res.state === 'completed', state: res.state, html: res.text, error: res.error };
+  // It always throws parkOnSession, so its return type is named here.
+  execute: async ({ section, brief }, opts): Promise<unknown> => {
     const h = await startSession(opts, {
       name: `${section}:design`,
       instructions:
         `Write the HTML for the "${section}" section of a page. Brief: ${brief}. ` +
         'First hand the copywriting to a subagent with spawnSubagent (ask it for a headline and two lines of text), ' +
-        'then write the HTML with that copy. Answer with the HTML only.',
+        'then write the HTML with that copy. Answer with the HTML only. ' +
+        'If you need to ask the main thread something, or tell it about a change, use reportToMain.',
       // Its own tools. spawnSubagent comes on top: the chat agent has
       // subagents turned on, so its sessions can delegate too.
       tools: ['sendEmail', 'web_search', 'web_fetch'],
     });
-    throw parkOnSession(h, { detachable: true });
+    throw parkOnSession(h);
   },
 });
 

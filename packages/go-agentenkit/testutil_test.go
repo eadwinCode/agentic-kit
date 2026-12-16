@@ -24,6 +24,9 @@ type call struct {
 
 // step is one scripted model round-trip.
 type step struct {
+	// build, when set, makes the step when the model is called: for a step
+	// that needs an id known only by then.
+	build     func() step
 	text      string
 	reasoning string
 	calls     []call
@@ -70,6 +73,9 @@ func (m *scriptedModel) next(p provider.GenerateParams) step {
 	m.params = append(m.params, p)
 	s := m.steps[min(m.call, len(m.steps)-1)]
 	m.call++
+	if s.build != nil {
+		s = s.build()
+	}
 	return s
 }
 

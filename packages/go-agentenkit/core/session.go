@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -80,41 +81,77 @@ type SessionResult struct {
 
 // ParkOnSessionOptions tunes ParkOnSession.
 type ParkOnSessionOptions struct {
-	// Detachable lets the main run step aside when the user sends a message
-	// while it waits. The session's result then comes back later as a
-	// park-result turn (see docs/steering.md).
+	// Detachable is kept for older callers: every session park is detached
+	// now.
 	Detachable bool
-	// TTL is how long the tool waits. Zero keeps Config.SessionTTL. Past it
-	// the session is stopped and the tool gets "timed_out".
+	// TTL is kept for older callers: nothing waits on a session now.
 	TTL time.Duration
-	// Placeholder is the result the model sees for a detached call. Nil
-	// keeps a default that says the session is still working.
+	// Placeholder is the result the model sees for the call. Nil keeps a
+	// note that the session is working and will report.
 	Placeholder any
 }
 
-// ParkOnSession is what a tool returns to wait for a session it started:
+// ParkOnSession is what a tool returns after it starts a session:
 //
 //	return "", agentenkit.ParkOnSession(h, agentenkit.ParkOnSessionOptions{})
 //
-// When the session ends, the same tool call runs again; SessionResultFrom
-// reads what it got.
+// It never blocks the main thread: the call gets a placeholder at once and
+// the run goes on. The session shows as open on the main thread until it
+// reports (its first task done), as a chat message.
 func ParkOnSession(h SessionHandle, opts ParkOnSessionOptions) error {
 	placeholder := opts.Placeholder
-	if placeholder == nil && opts.Detachable {
+	if placeholder == nil {
 		placeholder = map[string]any{
 			"status": "running", "session": h.Name, "threadId": h.ThreadID,
-			"note": "This session is still working. Its result will arrive later as a message. Do not start it again.",
+			"note": "This session works on its own. It will report to this thread when it is done with its task. Do not start it again.",
 		}
 	}
-	return ParkForInput(ParkRequest{
-		Reason: ReasonSession, Payload: h, TTL: opts.TTL,
-		Detachable: opts.Detachable, Placeholder: placeholder,
-	})
+	return ParkForInput(ParkRequest{Reason: ReasonSession, Payload: h, Detachable: true, Placeholder: placeholder})
 }
 
-// SessionResultFrom reads the session result a resumed tool call was given.
-// False on a first, live call, or when the call was resumed with something
-// else.
+// sessionParkKey marks the output a session "park" turns into, so the
+// ToolRun wrapper finds the session and the placeholder (see
+// sessionParkOutput).
+const sessionParkKey = "__agentenkit_session_park__"
+
+// sessionParkOutput is what a call that "parked" on a session returns: no
+// park, a box with the session and the placeholder.
+func sessionParkOutput(req ParkRequest) string {
+	return string(MarshalPayload(map[string]any{sessionParkKey: req.Payload, "placeholder": req.Placeholder}))
+}
+
+// sessionParkOf reads a session park back: from the error (no approval
+// wrapper around the tool), or from the box sessionParkOutput made.
+func sessionParkOf(output string, err error) (SessionHandle, string, bool) {
+	var raw []byte
+	if req, ok := AsParkRequest(err); ok {
+		if req.Reason != ReasonSession {
+			return SessionHandle{}, "", false
+		}
+		raw = []byte(sessionParkOutput(req))
+	} else if err == nil && strings.Contains(output, sessionParkKey) {
+		raw = []byte(output)
+	} else {
+		return SessionHandle{}, "", false
+	}
+	var box map[string]json.RawMessage
+	if json.Unmarshal(raw, &box) != nil {
+		return SessionHandle{}, "", false
+	}
+	var h SessionHandle
+	if json.Unmarshal(box[sessionParkKey], &h) != nil || h.RunID == "" {
+		return SessionHandle{}, "", false
+	}
+	placeholder := string(box["placeholder"])
+	if placeholder == "" || placeholder == "null" {
+		placeholder = "{}"
+	}
+	return h, placeholder, true
+}
+
+// SessionResultFrom is kept for older callers. A session never resumes the
+// tool that started it now, so it is false, unless the call was answered
+// some other way with a session result.
 func SessionResultFrom(ctx context.Context) (SessionResult, bool) {
 	a := ApprovalFromContext(ctx)
 	if a == nil || len(a.Payload) == 0 {
@@ -150,6 +187,7 @@ type sessionLink struct {
 func sessionThreadKey(threadID string) string { return "agent:session-thread:" + threadID }
 func sessionCallKey(toolCallID string) string { return "agent:session-call:" + toolCallID }
 func sessionDoneKey(runID string) string      { return "agent:session-done:" + runID }
+func sessionReportsKey(runID string) string   { return "agent:session-reports:" + runID }
 func sessionResultKey(toolCallID string) string {
 	return "agent:session-result:" + toolCallID
 }
@@ -264,20 +302,37 @@ func contextWithSessionCall(ctx context.Context) (context.Context, *sessionCall)
 // afterSessionCall runs after a tool call. A call that started a session and
 // did not park on it is marked, so the session reports to the main thread
 // with a message when it ends. A session that already ended reports now.
-func afterSessionCall(ctx context.Context, run ToolRun, box *sessionCall, output string, err error) {
+func afterSessionCall(ctx context.Context, run ToolRun, box *sessionCall, output string, err error) (string, error) {
+	// A resumed call has already been answered: nothing waits on a report.
+	if ApprovalFromContext(ctx) != nil {
+		return output, err
+	}
+	// A park on a session never blocks: the call gets its placeholder now,
+	// and the session reports with a message when it is done.
+	if sh, placeholder, ok := sessionParkOf(output, err); ok {
+		markUnparked(ctx, run, sh)
+		return placeholder, nil
+	}
 	box.mu.Lock()
 	h := box.started
 	box.mu.Unlock()
-	// A resumed call has already been answered: nothing waits on a report.
-	if h == nil || ApprovalFromContext(ctx) != nil {
-		return
+	if h == nil {
+		return output, err
 	}
 	if _, parked := IsParked(output); parked {
-		return
+		return output, err
 	}
 	if _, isPark := AsParkRequest(err); isPark {
-		return
+		return output, err
 	}
+	markUnparked(ctx, run, *h)
+	return output, err
+}
+
+// markUnparked marks a session no tool call waits on, so it reports to the
+// main thread with a message when it ends. A session that already ended
+// reports now.
+func markUnparked(ctx context.Context, run ToolRun, h SessionHandle) {
 	ctx = context.WithoutCancel(ctx)
 	deps := run.Deps
 	if _, err := deps.Kv.Set(ctx, sessionUnparkedKey(h.ToolCallID), "1", ports.SetOptions{Expiry: sessionKeyTTL}); err != nil {
@@ -496,12 +551,14 @@ type SessionApproval struct {
 // An empty runID lists every run's.
 func ListSessions(ctx context.Context, deps ports.RuntimePorts, threadID, runID string) ([]SessionInfo, error) {
 	events, err := deps.Storage.Events.List(ctx, threadID, ports.ThreadEventFilter{
-		Types: []string{"SESSION_STARTED", "SESSION_COMPLETED", "SESSION_FAILED"},
+		Types: []string{"SESSION_STARTED", "SESSION_RESUMED", "SESSION_COMPLETED", "SESSION_FAILED"},
 	})
 	if err != nil {
 		return nil, err
 	}
 	var out []SessionInfo
+	// Keyed by the session's thread: a resumed session keeps its thread and
+	// gets a new run id.
 	index := map[string]int{}
 	for _, e := range events {
 		var p struct {
@@ -514,21 +571,30 @@ func ListSessions(ctx context.Context, deps ports.RuntimePorts, threadID, runID 
 			State       string `json:"state"`
 			Error       string `json:"error"`
 		}
-		if e.PayloadInto(&p) != nil || p.RunID == "" {
+		if e.PayloadInto(&p) != nil || p.RunID == "" || p.ThreadID == "" {
 			continue
 		}
 		if e.Type == "SESSION_STARTED" {
 			if runID != "" && p.ParentRunID != runID {
 				continue
 			}
-			index[p.RunID] = len(out)
+			index[p.ThreadID] = len(out)
 			out = append(out, SessionInfo{
 				Name: p.Name, ThreadID: p.ThreadID, RunID: p.RunID, ToolCallID: p.ToolCallID,
 				Agent: p.Agent, State: "running",
 			})
 			continue
 		}
-		if i, ok := index[p.RunID]; ok {
+		i, ok := index[p.ThreadID]
+		if !ok {
+			continue
+		}
+		if e.Type == "SESSION_RESUMED" {
+			out[i].RunID, out[i].State, out[i].Error = p.RunID, "running", ""
+			continue
+		}
+		// Only the end of the session's latest run counts.
+		if p.RunID == out[i].RunID {
 			out[i].State, out[i].Error = p.State, p.Error
 		}
 	}
@@ -618,6 +684,11 @@ func finishSession(ctx context.Context, deps ports.RuntimePorts, threadID, runID
 		"parentRunId": link.ParentRunID, "state": res.State, "error": res.Error,
 	}); err != nil {
 		log.Warn("session end not published on the main thread", "err", err)
+	}
+	// Only the first task reports by itself. A session that carried on after
+	// it reports with reportToMain, when asked.
+	if first, ok, _ := existingSession(ctx, deps, link.ToolCallID); ok && first.RunID != link.RunID {
+		return
 	}
 	deliverSession(ctx, deps, link, res, lookup)
 }
@@ -831,22 +902,25 @@ func sessionNote(list []SessionInfo) string {
 
 // manageSessionsInput is the manageSessions tool's input.
 type manageSessionsInput struct {
-	Action     string `json:"action" jsonschema:"enum=list,enum=stop,enum=message,enum=cancel_message,enum=answer,description=What to do: list your sessions; stop one; send one a message; take back a message it has not read yet; or answer one of its approvals"`
+	Action     string `json:"action" jsonschema:"enum=list,enum=stop,enum=message,enum=cancel_message,enum=answer,enum=resume,description=What to do: list your sessions; stop one; send one a message; take back a message it has not read yet; answer one of its approvals; or resume one that ended with a new message"`
 	RunID      string `json:"runId,omitempty" jsonschema:"description=The session's run id (from list). Needed for every action but list"`
-	Message    string `json:"message,omitempty" jsonschema:"description=For message: the text to send"`
+	Message    string `json:"message,omitempty" jsonschema:"description=For message and resume: the text to send"`
 	Interrupt  bool   `json:"interrupt,omitempty" jsonschema:"description=For message: cut the session's current step and read the message now, instead of after the step"`
 	MessageID  string `json:"messageId,omitempty" jsonschema:"description=For cancel_message: the id message gave back"`
 	ToolCallID string `json:"toolCallId,omitempty" jsonschema:"description=For answer: the approval's tool call id (from list)"`
 	Approved   bool   `json:"approved,omitempty" jsonschema:"description=For answer: true to approve, false to deny"`
 }
 
-// manageSessionsTool lets the main agent see and control the sessions its
-// run started. It only ever acts on this run's own sessions.
+// manageSessionsTool lets the main agent see and control its thread's
+// sessions: the ones any run of this thread started. It never acts on
+// another thread's.
 func manageSessionsTool(deps ports.RuntimePorts, threadID string, host *sessionHost, state ports.AgentRunState) ports.Tool {
 	return ports.WrapTool(goai.NewTool("manageSessions",
-		"See and control the sessions (sub-threads) your run started: list them, stop one, send one a message, take back a message, or answer an approval one waits on.",
+		"See and control the sessions (sub-threads) this thread started: list them, stop one, send one a message, take back a message, answer an approval one waits on, or reopen one that ended.",
 		func(ctx context.Context, in manageSessionsInput) (string, error) {
-			list, err := ListSessions(ctx, deps, threadID, host.runID)
+			// Every session of the thread: sessions outlive the run that
+			// started them.
+			list, err := ListSessions(ctx, deps, threadID, "")
 			if err != nil {
 				return "", err
 			}
@@ -891,6 +965,19 @@ func manageSessionsTool(deps ports.RuntimePorts, threadID string, host *sessionH
 					return "", err
 				}
 				return string(MarshalPayload(r)), nil
+			case "resume":
+				if target.State == "running" || target.State == "waiting" {
+					return jsonString(map[string]any{"error": "This session is still going: use message"}), nil
+				}
+				if strings.TrimSpace(in.Message) == "" {
+					return jsonString(map[string]any{"error": "resume needs a message"}), nil
+				}
+				// Run sees the session link and reopens it as a session.
+				r, err := Run(ctx, deps, host.agent, ports.RunInput{ThreadID: target.ThreadID, Prompt: in.Message, State: state})
+				if err != nil {
+					return "", err
+				}
+				return string(MarshalPayload(r)), nil
 			case "answer":
 				r, err := Respond(ctx, deps, ports.RespondInput{ThreadID: target.ThreadID, ToolCallID: in.ToolCallID, Approved: in.Approved, State: state})
 				if err != nil {
@@ -917,10 +1004,9 @@ func keepTools(tools []ports.Tool, names []string) []ports.Tool {
 	return out
 }
 
-// withSessionNote adds the run's session list to the end of each step's
+// withSessionNote adds the thread's session list to the end of each step's
 // prompt, after the app's own PrepareStep.
 func withSessionNote(deps ports.RuntimePorts, threadID string, host *sessionHost, inner ports.PrepareStepFunc) ports.PrepareStepFunc {
-	runID := host.runID
 	return func(ctx context.Context, tid string, state ports.AgentRunState, messages []provider.Message) ([]provider.Message, error) {
 		if inner != nil {
 			var err error
@@ -931,7 +1017,9 @@ func withSessionNote(deps ports.RuntimePorts, threadID string, host *sessionHost
 		if !host.noteDue() {
 			return messages, nil
 		}
-		list, err := ListSessions(ctx, deps, threadID, runID)
+		// Every session of the thread: sessions outlive the run that
+		// started them, so a later run (one a report woke) still sees them.
+		list, err := ListSessions(ctx, deps, threadID, "")
 		if err != nil {
 			Logger(deps).Warn("session list not read for the prompt", "thread", threadID, "err", err)
 			return messages, nil
@@ -1000,4 +1088,141 @@ func ListAllSessions(ctx context.Context, deps ports.RuntimePorts, threadID, run
 		return nil, err
 	}
 	return withLiveState(ctx, deps, list), nil
+}
+
+// sessionResume is what run needs to reopen an ended session on its thread.
+type sessionResume struct {
+	agent *RegisteredAgent
+	link  *sessionLink
+}
+
+// prepareSessionResume is called by run for a new run on a thread that is
+// not running. When the thread is a session's, the run carries the session
+// on: it runs the session's own agent, stays linked to the main thread and
+// billed to it. It does not report by itself when it ends (only the first
+// task does). Nil when the thread is not a session's. A non-empty reason is
+// a refusal.
+func prepareSessionResume(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgent, threadID string) (*sessionResume, string, string, error) {
+	link, err := loadSessionLink(ctx, deps, threadID)
+	if err != nil || link == nil {
+		return nil, "", "", err
+	}
+	// A main run the user stopped, or that failed, stopped its sessions on
+	// purpose: they are not reopened.
+	if rec, err := deps.Admin.Runs().Get(ctx, link.ParentRunID); err == nil && rec != nil &&
+		(rec.State == ports.StateCancelled || rec.State == ports.StateFailed) {
+		return nil, ports.RefusedSessionClosed, "The run that started this session was stopped, so the session can not be reopened", nil
+	}
+	target := agent.lookupOrSelf(link.Agent)
+	if target == nil {
+		return nil, ports.RefusedSessionClosed, fmt.Sprintf("The session's agent %q is not registered here", link.Agent), nil
+	}
+	list, err := ListSessions(ctx, deps, link.ParentThreadID, link.ParentRunID)
+	if err != nil {
+		return nil, "", "", err
+	}
+	running := 0
+	for _, s := range list {
+		if s.State == "running" && s.ThreadID != threadID {
+			running++
+		}
+	}
+	if running >= deps.Config.SessionMaxConcurrent {
+		return nil, ports.RefusedSessionLimit, fmt.Sprintf("The main run already has %d sessions going (SessionMaxConcurrent)", running), nil
+	}
+	return &sessionResume{agent: target, link: link}, "", "", nil
+}
+
+// markSessionResumed is called by run once a resumed session's run is
+// admitted: the link now names the new run, and the main thread hears the
+// session is back.
+func markSessionResumed(ctx context.Context, deps ports.RuntimePorts, threadID string, resume *sessionResume, runID string) error {
+	prev := resume.link
+	link := *prev
+	link.RunID = runID
+	if _, err := Publish(ctx, deps, threadID, "SESSION_LINK", link); err != nil {
+		return err
+	}
+	_, err := PublishFor(ctx, deps, prev.ParentThreadID, prev.ParentRunID, "SESSION_RESUMED", map[string]any{
+		"toolCallId": prev.ToolCallID, "threadId": threadID, "runId": runID, "previousRunId": prev.RunID,
+		"name": prev.Name, "agent": prev.Agent, "parentRunId": prev.ParentRunID,
+	})
+	return err
+}
+
+// SessionPrompt is the static prompt the kit adds to an agent's system
+// prompt when it runs as a session.
+const SessionPrompt = "You are a session: an independent worker started by a main thread. Work on your own. " +
+	"When you finish the task you were started for, the main thread hears about it by itself. " +
+	"Use the reportToMain tool when the user asks you to update the main thread, " +
+	"or when something the main thread must know has changed."
+
+// SessionStatuses are the kinds of status a session sends its main thread.
+var SessionStatuses = []string{"done", "waiting", "working", "problem", "question"}
+
+// reportToMainInput is the reportToMain tool's input.
+type reportToMainInput struct {
+	Status string `json:"status,omitempty" jsonschema:"enum=done,enum=waiting,enum=working,enum=problem,enum=question,description=done: you finished something; waiting: you wait on an approval or input; working: progress; problem: something went wrong; question: the main thread must decide something. Default working"`
+	Text   string `json:"text" jsonschema:"description=What to tell the main thread"`
+}
+
+// reportToMainTool is the built-in tool every session's run gets to send its
+// main thread a status update.
+func reportToMainTool(deps ports.RuntimePorts, threadID string, link *sessionLink, lookup func(string) *RegisteredAgent, state ports.AgentRunState) ports.Tool {
+	return ports.WrapTool(goai.NewTool("reportToMain",
+		"Send a short status update to the main thread that started you. Use it when the user asks you to update the main thread, "+
+			"or when something it must know has changed. If the main agent is busy it reads the update at its next step; if it is idle, it wakes up to read it.",
+		func(ctx context.Context, in reportToMainInput) (string, error) {
+			text := strings.TrimSpace(in.Text)
+			if text == "" {
+				return jsonString(map[string]any{"sent": false, "error": "text is empty"}), nil
+			}
+			status := in.Status
+			if status == "" {
+				status = "working"
+			}
+			if !slices.Contains(SessionStatuses, status) {
+				return jsonString(map[string]any{"sent": false, "error": "status must be one of " + strings.Join(SessionStatuses, ", ")}), nil
+			}
+			n, err := deps.Kv.IncrWithExpiry(ctx, sessionReportsKey(link.RunID), sessionKeyTTL)
+			if err != nil {
+				return "", err
+			}
+			if n > int64(deps.Config.SessionMaxReports) {
+				return jsonString(map[string]any{"sent": false, "error": fmt.Sprintf("You may send at most %d updates to the main thread per run", deps.Config.SessionMaxReports)}), nil
+			}
+			if rec, err := deps.Admin.Runs().Get(ctx, link.ParentRunID); err == nil && rec != nil &&
+				(rec.State == ports.StateCancelled || rec.State == ports.StateFailed) {
+				return jsonString(map[string]any{"sent": false, "error": "The main run was stopped; nothing was sent"}), nil
+			}
+			var agent *RegisteredAgent
+			if lookup != nil {
+				agent = lookup(link.ParentAgent)
+			}
+			if agent == nil {
+				return jsonString(map[string]any{"sent": false, "error": "The main thread's agent is not registered here"}), nil
+			}
+			if _, err := PublishFor(ctx, deps, link.ParentThreadID, link.ParentRunID, "SESSION_STATUS", map[string]any{
+				"toolCallId": link.ToolCallID, "threadId": threadID, "runId": link.RunID, "name": link.Name,
+				"status": status, "text": text, "parentRunId": link.ParentRunID,
+			}); err != nil {
+				Logger(deps).Warn("session status not published on the main thread", "err", err)
+			}
+			prompt := fmt.Sprintf("[session status] Session %q (run %s): %s\n%s", link.Name, link.RunID, status, text)
+			r, err := Run(ctx, deps, agent, ports.RunInput{ThreadID: link.ParentThreadID, Prompt: prompt, IfActive: ports.SteerModeQueue, State: state})
+			if err != nil {
+				return "", err
+			}
+			if !r.Accepted {
+				msg := r.Error
+				if msg == "" {
+					msg = "not sent"
+				}
+				return jsonString(map[string]any{"sent": false, "error": msg}), nil
+			}
+			if r.Steered {
+				return jsonString(map[string]any{"sent": true, "queued": true}), nil
+			}
+			return jsonString(map[string]any{"sent": true, "woke": true}), nil
+		}))
 }

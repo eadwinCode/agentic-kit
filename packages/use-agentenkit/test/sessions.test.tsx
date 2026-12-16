@@ -85,6 +85,38 @@ describe('sessions', () => {
     });
     expect(bodyOf(calls, '/api/agent/steer')).toMatchObject({ threadId: 's1', prompt: 'use the blue theme', mode: 'interrupt' });
   });
+
+  it('a resumed session runs again on its new run', async () => {
+    const { view, emit } = await mount();
+    act(() => {
+      emit({ seq: 5, type: 'SESSION_STARTED', payload: { toolCallId: 'c1', threadId: 's1', runId: 'sr1', name: 'hero:design' } });
+      emit({ seq: 6, type: 'SESSION_COMPLETED', payload: { toolCallId: 'c1', threadId: 's1', runId: 'sr1', state: 'completed' } });
+      emit({ seq: 7, type: 'SESSION_RESUMED', payload: { toolCallId: 'c1', threadId: 's1', runId: 'sr2', previousRunId: 'sr1', name: 'hero:design' } });
+    });
+    await waitFor(() => expect(view.result.current.sessions[0]?.runId).toBe('sr2'));
+    const s = view.result.current.sessions[0]!;
+    expect(s.runId).toBe('sr2');
+    expect(s.state).toBe('running');
+    expect(s.previousRunId).toBe('sr1');
+    // The old run's end, read late, does not end the new run.
+    act(() => {
+      emit({ seq: 9, type: 'SESSION_COMPLETED', payload: { threadId: 's1', runId: 'sr1', state: 'completed' } });
+    });
+    expect(view.result.current.sessions[0]!.state).toBe('running');
+  });
+
+  it('messaging an ended session starts a new run on its thread', async () => {
+    const { view, emit, calls } = await mount();
+    act(() => {
+      emit({ seq: 5, type: 'SESSION_STARTED', payload: { toolCallId: 'c1', threadId: 's1', runId: 'sr1', name: 'hero:design' } });
+      emit({ seq: 6, type: 'SESSION_COMPLETED', payload: { toolCallId: 'c1', threadId: 's1', runId: 'sr1', state: 'completed' } });
+    });
+    await waitFor(() => expect(view.result.current.sessions[0]?.state).toBe('completed'));
+    await act(async () => {
+      await view.result.current.messageSession('s1', 'shorter please');
+    });
+    expect(bodyOf(calls, '/api/agent/run')).toMatchObject({ threadId: 's1', prompt: 'shorter please' });
+  });
 });
 
 describe('mergeSessions', () => {
@@ -98,5 +130,15 @@ describe('mergeSessions', () => {
   it('does not undo an end an event already showed', () => {
     const merged = mergeSessions([s('a', 'completed')], [s('a', 'running')]);
     expect(merged[0]!.state).toBe('completed');
+  });
+
+  it('follows a resumed session, and keeps a newer run an event showed', () => {
+    // The answer knows the new run: it wins.
+    const old = s('a', 'completed');
+    const listedNew = { ...old, runId: 'a2', state: 'running' };
+    expect(mergeSessions([old], [listedNew])[0]!.runId).toBe('a2');
+    // An event showed the new run; the answer still has the old one.
+    const seenNew = { ...old, runId: 'a2', state: 'running', previousRunId: 'a' };
+    expect(mergeSessions([seenNew], [old])[0]!.runId).toBe('a2');
   });
 });

@@ -600,6 +600,9 @@ export interface AgentConfig {
   sessionMaxDepth: number;
   /** The sessions one run has going at a time. Default 3. */
   sessionMaxConcurrent: number;
+  /** How many status updates one session run may send with reportToMain.
+   *  Default 5. */
+  sessionMaxReports: number;
   /** How long a tool waits for a session when it sets no `ttlMs` of its own.
    *  Past it the session is stopped and the tool gets "timed_out". Default
    *  one hour. */
@@ -836,6 +839,7 @@ export const DEFAULT_CONFIG: AgentConfig = {
   subagentResultCapChars: 8_000,
   sessionMaxDepth: 2,
   sessionMaxConcurrent: 3,
+  sessionMaxReports: 5,
   sessionTtlMs: 60 * 60_000,
   recordPayloads: true,
   payloadCapChars: 2_000,

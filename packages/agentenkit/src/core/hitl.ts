@@ -116,6 +116,11 @@ export const DEFAULT_PLACEHOLDER = {
  *  The engine turns it into a durable park. A resumed call sees
  *  `ctx.approval` set and must return a result; a resumed call that parks
  *  again is reported to the model as a tool error. */
+/** Marks a call that "parked" on a session: it never blocks, so the call
+ *  gets this box back at once. The session code takes the placeholder out
+ *  and marks the session to report (see session.ts). */
+export const SESSION_PARK = Symbol.for('agentenkit.sessionPark');
+
 export class ToolParkedError extends Error {
   constructor(public readonly request: ParkRequest) {
     super(`tool parked: ${request.reason ?? REASON_APPROVAL}`);
@@ -309,6 +314,11 @@ export function withHitl(
           // for this call is being consumed right now.
           if (opts?.approval) {
             throw new Error(`tool ${name} parked again on resume; a resumed call must return`);
+          }
+          // A session is never waited on: no park, the call has its
+          // placeholder now.
+          if (err.request.reason === 'session') {
+            return { [SESSION_PARK]: err.request.payload, placeholder: err.request.placeholder };
           }
           return park(opts?.toolCallId ?? randomUUID(), err.request.payload ?? null, err.request, (opts as any)?.abortSignal);
         }

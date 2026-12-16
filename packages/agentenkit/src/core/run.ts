@@ -1,3 +1,4 @@
+import { markSessionResumed, prepareSessionResume, type SessionResume } from './session.js';
 import { writeApprovalMode } from './approval.js';
 import { isApprovalMode } from './types.js';
 import type { RuntimePorts, RunInput, RunResult } from '../ports/runtime.js';
@@ -144,6 +145,20 @@ export async function run(
 
   // A caller-named run (§2.1) is checked before anything is written: a reused
   // id must refuse, never resend.
+  // A new run on an ended session's thread reopens the session (it is not a
+  // plain chat): the session's own agent runs, linked and billed to the main
+  // thread. startSession's own first run names its parent and skips this.
+  let resume: SessionResume | null = null;
+  if (!opts.parentRunId && !fromInbox) {
+    const r = await prepareSessionResume(deps, agent, threadId);
+    if (r && 'reason' in r) return { accepted: false, threadId, reason: r.reason, error: r.error };
+    if (r) {
+      resume = r;
+      agent = r.agent;
+      opts = { ...opts, parentRunId: r.link.parentRunId, depth: r.link.depth };
+    }
+  }
+
   if (input.runId && (await deps.admin.runs.get(input.runId))) {
     return { accepted: false, threadId, error: 'Run id already used' };
   }
@@ -185,6 +200,8 @@ export async function run(
   try {
     await deps.kv.set(runIdKey(threadId), runId, { exSeconds: THREAD_KEY_TTL_SECONDS });
     installed = true;
+    // Before the job is queued, so the worker finds the link naming this run.
+    if (resume) await markSessionResumed(deps, threadId, resume, runId);
 
     // The run's durable record opens here (§2.9), QUEUED: no worker has it
     // yet. A thread accumulates many runs and Thread.state only ever describes

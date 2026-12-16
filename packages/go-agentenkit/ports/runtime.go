@@ -326,6 +326,12 @@ const (
 	RefusedInboxFull = "inbox_full"
 	// RefusedBadInput: a bad steer mode, or a message with no text and no image.
 	RefusedBadInput = "bad_input"
+	// RefusedSessionClosed: a run on an ended session's thread can not
+	// reopen it (its main run was stopped, or its agent is not registered).
+	RefusedSessionClosed = "session_closed"
+	// RefusedSessionLimit: reopening the session would pass
+	// SessionMaxConcurrent of its main run.
+	RefusedSessionLimit = "session_limit"
 )
 
 // RunResult is what Run answers. Accepted false carries a reason in Error

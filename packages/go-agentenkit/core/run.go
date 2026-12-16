@@ -179,6 +179,26 @@ func run(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgent, i
 		}
 	}
 
+	// A new run on an ended session's thread reopens the session (it is not a
+	// plain chat): the session's own agent runs, linked and billed to the
+	// main thread. StartSession's own first run names its parent and skips
+	// this.
+	var resume *sessionResume
+	if opts.parentRunID == "" && !fromInbox {
+		r, reason, msg, err := prepareSessionResume(ctx, deps, agent, threadID)
+		if err != nil {
+			return ports.RunResult{}, err
+		}
+		if reason != "" {
+			return refuseFor(reason, msg)
+		}
+		if r != nil {
+			resume = r
+			agent = r.agent
+			opts.parentRunID, opts.depth = r.link.ParentRunID, r.link.Depth
+		}
+	}
+
 	// A caller-named run (§2.1) is checked before anything is written: a
 	// reused id must refuse, never resend.
 	if input.RunID != "" {
@@ -266,6 +286,12 @@ func run(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgent, i
 		return ports.RunResult{}, err
 	}
 	installed = true
+	// Before the job is queued, so the worker finds the link naming this run.
+	if resume != nil {
+		if err := markSessionResumed(ctx, deps, threadID, resume, runID); err != nil {
+			return ports.RunResult{}, err
+		}
+	}
 
 	// The run's durable record opens here (§2.9), QUEUED: no worker has it
 	// yet. The record remembers when it was enqueued, so the wait is visible
