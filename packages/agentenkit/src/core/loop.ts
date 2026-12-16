@@ -13,6 +13,7 @@ import {
   type TokenAttribution,
 } from './usage.js';
 import { estimateTokens } from './context.js';
+import { contentTokens, withViewedImages } from './images.js';
 import type { NewUsage } from './types.js';
 import { ChunkBatcher, chunkPayload, drainOrThrow } from './stream.js';
 import { publish, publishNotice } from './publish.js';
@@ -514,7 +515,7 @@ export async function runLoop(
     const taken = await input.takeInbox();
     for (const m of taken) {
       input.messages.push(m);
-      promptTokens += estimateTokens(m.content);
+      promptTokens += contentTokens(m.content);
     }
     return taken.length;
   };
@@ -550,9 +551,10 @@ export async function runLoop(
     // Built per step with the run's state (§3.1): what the agent is acting
     // on may have changed since the last step. A throw fails the step.
     const system = input.systemFn ? await input.systemFn(threadId, input.state ?? {}) : input.system;
+    const viewed = withViewedImages(input.messages);
     const prompt = input.prepareStep
-      ? await input.prepareStep(threadId, input.state ?? {}, input.messages)
-      : input.messages;
+      ? await input.prepareStep(threadId, input.state ?? {}, viewed)
+      : viewed;
     // One round trip is bounded in wall time when stepTimeoutMs is set: a
     // model that accepts the call and never answers ends this step like any
     // failed step, and the run takes the retry policy (§2.8). A tool with its
@@ -613,7 +615,7 @@ export async function runLoop(
         stepsRun + 1,
         partial.text,
         input.abortSignal.aborted || steered() ? 'aborted' : 'error',
-        lastInput || estimateTokens(input.messages),
+        lastInput || contentTokens(prompt),
       );
       if (cut.totalTokens > 0) {
         const priced = await ledger.record(deps, threadId, cut);
@@ -634,7 +636,7 @@ export async function runLoop(
     if (limit.expired && !step.finished && !input.abortSignal.aborted && !steered()) {
       // The step's own deadline cut the stream: billed like any cut call,
       // then a failure for the retry policy.
-      const cut = unfinishedUsage(input, stepsRun + 1, partial.text, 'error', lastInput || estimateTokens(input.messages));
+      const cut = unfinishedUsage(input, stepsRun + 1, partial.text, 'error', lastInput || contentTokens(prompt));
       if (cut.totalTokens > 0) {
         const priced = await ledger.record(deps, threadId, cut);
         addAttribution(attribution, priced);
@@ -651,7 +653,7 @@ export async function runLoop(
         stepsRun + 1,
         partial.text,
         input.abortSignal.aborted || steered() ? 'aborted' : 'error',
-        lastInput || estimateTokens(input.messages),
+        lastInput || contentTokens(prompt),
       );
       if (cut.totalTokens > 0) {
         const priced = await ledger.record(deps, threadId, cut);
@@ -721,7 +723,7 @@ export async function runLoop(
         content: m.content,
         agentId: input.agentId,
       });
-      promptTokens += estimateTokens(m.content);
+      promptTokens += contentTokens(m.content);
     }
     input.messages.push(...step.responseMessages);
 

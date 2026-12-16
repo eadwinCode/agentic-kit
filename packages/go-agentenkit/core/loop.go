@@ -706,9 +706,9 @@ func RunLoop(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 			}
 			system = built
 		}
-		prompt := messages
+		prompt := WithViewedImages(messages)
 		if input.PrepareStep != nil {
-			prepared, err := input.PrepareStep(ctx, threadID, input.State, messages)
+			prepared, err := input.PrepareStep(ctx, threadID, input.State, prompt)
 			if err != nil {
 				return out, err
 			}
@@ -767,7 +767,7 @@ func RunLoop(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 			if lastInput == 0 {
 				// Nothing finished on this run yet, so estimate the prompt that
 				// was certainly sent rather than billing the call as free.
-				lastInput = EstimateMessages(messages)
+				lastInput = EstimateMessages(prompt)
 			}
 			if u := unfinishedUsage(input, out.Steps+1, step, outcome, lastInput); u.TotalTokens() > 0 {
 				u = ledger.Record(ctx, deps, threadID, u)
@@ -829,7 +829,7 @@ func RunLoop(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 			}); err != nil {
 				return out, err
 			}
-			promptTokens += estimateTokens(content)
+			promptTokens += contentTokens(content)
 		}
 		messages = append(messages, step.ResponseMessages...)
 

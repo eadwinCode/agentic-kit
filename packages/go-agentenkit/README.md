@@ -295,6 +295,7 @@ coder := rt.CreateStreamTextAgent(agentenkit.StreamTextAgentSpec{Name: "coder", 
 | `bash` | Run a command in the thread's sandbox | `Sandbox` | Yes |
 | `code_execution` | Run a Python or JavaScript program; lists the files it made | `Sandbox` | No |
 | `text_editor` | View, create and edit files by exact replacement, with undo | `Sandbox` | For changes |
+| `view_image` | Look again at an image the user attached earlier, shown on its next step | — | No |
 
 A thread has **one sandbox**, kept between messages; it ends when the thread is
 deleted or has been idle for `SandboxIdleTTL` (30 minutes). With

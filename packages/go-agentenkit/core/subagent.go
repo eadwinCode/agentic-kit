@@ -478,7 +478,7 @@ func RunNestedAgent(genCtx context.Context, sctx *SubagentCtx, d ports.NestedDes
 		// once that has grown.
 		Logger(deps).Warn("nested run could not compact when it started; going on without it",
 			"thread", threadID, "agent", d.AgentID, "err", err)
-		history := PromptHistory(persisted)
+		history := TrimOldImages(PromptHistory(persisted), deps.Config.KeepImageTurns)
 		messages = RepairDanglingToolCalls(MessagesFromDTOs(history))
 		if deps.Config.PromptCaching {
 			messages = MarkPromptCaching(messages)

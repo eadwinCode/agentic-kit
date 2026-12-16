@@ -8,7 +8,7 @@ export interface BuiltinToolDefinition {
   inputSchema: Record<string, unknown>;
 }
 
-export const BUILTIN_TOOL_NAMES = ['web_search', 'web_fetch', 'bash', 'code_execution', 'text_editor'] as const;
+export const BUILTIN_TOOL_NAMES = ['web_search', 'web_fetch', 'bash', 'code_execution', 'text_editor', 'view_image'] as const;
 export type BuiltinToolName = (typeof BUILTIN_TOOL_NAMES)[number];
 
 export const BUILTIN_TOOL_DEFINITIONS: Record<BuiltinToolName, BuiltinToolDefinition> = {
@@ -150,6 +150,23 @@ export const BUILTIN_TOOL_DEFINITIONS: Record<BuiltinToolName, BuiltinToolDefini
       "required": [
         "command",
         "path"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "view_image": {
+    "name": "view_image",
+    "description": "Look again at an image the user shared earlier in this conversation. An image from an earlier turn can show only as a line of text with its link; pass that link here and the image is shown to you on your next step, once. Only images the user attached can be opened, by their exact link.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string",
+          "description": "The image's link, exactly as it appears in the conversation."
+        }
+      },
+      "required": [
+        "url"
       ],
       "additionalProperties": false
     }

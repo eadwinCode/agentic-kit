@@ -328,6 +328,7 @@ type (
 	BashOptions           = core.BashOptions
 	CodeExecutionOptions  = core.CodeExecutionOptions
 	TextEditorOptions     = core.TextEditorOptions
+	ViewImageOptions      = core.ViewImageOptions
 	ApprovalRule          = core.ApprovalRule
 	Approval              = core.Approval
 	ParkRequest           = core.ParkRequest
@@ -357,6 +358,7 @@ const (
 	HITLTTL             = core.HITLTTL
 	ContextTokenCeiling = core.ContextTokenCeiling
 	ContextSummaryType  = core.ContextSummaryType
+	ImageTokenEstimate  = core.ImageTokenEstimate
 	DefaultModel        = core.DefaultModel
 )
 
@@ -422,6 +424,9 @@ var (
 	CompactContext    = core.CompactContext
 	CompactionLine    = core.CompactionLine
 	HistoryTokens     = core.HistoryTokens
+	TrimOldImages     = core.TrimOldImages
+	WithViewedImages  = core.WithViewedImages
+	ImagePlaceholder  = core.ImagePlaceholder
 
 	NewSemaphore      = core.NewSemaphore
 	RunNestedAgent    = core.RunNestedAgent

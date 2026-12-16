@@ -19,7 +19,7 @@ import (
 var toolDefs embed.FS
 
 // BuiltinToolNames are the built-in tools this runtime has.
-var BuiltinToolNames = []string{"web_search", "web_fetch", "bash", "code_execution", "text_editor"}
+var BuiltinToolNames = []string{"web_search", "web_fetch", "bash", "code_execution", "text_editor", "view_image"}
 
 // BuiltinToolDefinition is one built-in tool as the model sees it.
 type BuiltinToolDefinition struct {
@@ -45,6 +45,7 @@ type BuiltinToolOptions struct {
 	Bash          BashOptions
 	CodeExecution CodeExecutionOptions
 	TextEditor    TextEditorOptions
+	ViewImage     ViewImageOptions
 }
 
 // BuildBuiltinTools returns the built-in tools, ready for an agent's Tools.
@@ -73,6 +74,10 @@ func BuildBuiltinTools(tp ports.BuiltinToolPorts, names []string, opts BuiltinTo
 			}
 			execute = func(ctx context.Context, args map[string]any, run ToolRun) (string, error) {
 				return RunWebFetch(ctx, tp.Fetcher, opts.WebFetch, args, run)
+			}
+		case "view_image":
+			execute = func(ctx context.Context, args map[string]any, run ToolRun) (string, error) {
+				return RunViewImage(ctx, opts.ViewImage, args, run)
 			}
 		case "bash", "code_execution", "text_editor":
 			if tp.Sandbox == nil {

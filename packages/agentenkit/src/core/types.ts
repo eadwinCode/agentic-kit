@@ -624,6 +624,11 @@ export interface AgentConfig {
    *  support marking cache it. OpenAI models cache automatically (≥1024
    *  tokens) and ignore the flag. Default: true. */
   promptCaching: boolean;
+  /** Keeps images in the prompt for the latest this many user turns (§2.6).
+   *  An older image becomes a line of text with its link: it would be paid
+   *  for again on every step it stays. The stored turns keep their images.
+   *  0, the default, keeps every image. */
+  keepImageTurns: number;
   /** Per-model native windows below the ceiling (§2.6) — merged over defaults.
    *  A `contextWindow` declared via `resolveModel` wins over this table. */
   nativeWindows?: Record<string, number>;
@@ -827,6 +832,7 @@ export const DEFAULT_CONFIG: AgentConfig = {
   contextTailShare: 0.25,
   compactionModel: 'gpt-4o-mini',
   promptCaching: true,
+  keepImageTurns: 0,
   runLockLeaseSeconds: 2 * 60,
   stepTimeoutMs: 0,
   segmentTimeoutMs: 0,
@@ -866,6 +872,9 @@ export function resolveConfig(partial?: Partial<AgentConfig>): AgentConfig {
     throw new Error(
       `Invalid config: stopPollMs (${config.stopPollMs}) must be an integer of at least 1`,
     );
+  }
+  if (!Number.isInteger(config.keepImageTurns) || config.keepImageTurns < 0) {
+    throw new Error(`Invalid config: keepImageTurns (${config.keepImageTurns}) must be a non-negative integer`);
   }
   for (const key of ['runRetryBackoffMs', 'runRetryBackoffMaxMs'] as const) {
     if (!Number.isInteger(config[key]) || config[key] < 0) {
