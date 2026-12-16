@@ -110,6 +110,13 @@ describe('images in the prompt (§2.6)', () => {
     expect(tokens).toBeLessThanOrEqual(IMAGE_TOKEN_ESTIMATE + 100);
   });
 
+  it('a summary keeping a text turn counts as the whole row', () => {
+    const content = {
+      type: 'CONTEXT_SUMMARY', text: 'the story so far, with an image mentioned', coversUpTo: '1', userTurn: 'make it blue',
+    };
+    expect(historyTokens([{ content }])).toBe(Math.ceil(JSON.stringify(content).length / 4)); // no image, so the row's own estimate
+  });
+
   it('a negative keep image turns is refused', () => {
     expect(() => resolveConfig({ keepImageTurns: -1 })).toThrow();
     expect(resolveConfig().keepImageTurns).toBe(0); // off by default

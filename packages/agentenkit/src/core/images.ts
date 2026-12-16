@@ -120,7 +120,7 @@ function imageParts(value: unknown): ImagePart[] {
 export function contentTokens(value: unknown): number {
   const json = JSON.stringify(value) ?? '';
   const turn = summaryUserTurn({ content: value });
-  if (turn !== undefined) {
+  if (turn !== undefined && imageParts(turn).length > 0) {
     const rest = Math.max(json.length - (JSON.stringify(turn) ?? '').length, 0);
     return Math.ceil(rest / 4) + contentTokens(turn);
   }

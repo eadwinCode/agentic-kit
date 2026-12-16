@@ -124,6 +124,12 @@ func TestImages_ASummaryKeepingADataImageCountsItAsOneImage(t *testing.T) {
 	}
 }
 
+func TestImages_ASummaryKeepingATextTurnCountsAsTheWholeRow(t *testing.T) {
+	summary := []byte(`{"type":"CONTEXT_SUMMARY","text":"the story so far, with an image mentioned","coversUpTo":"1","userTurn":"make it blue"}`)
+	mustEqual(t, core.HistoryTokens([]ports.MessageDTO{{Role: ports.RoleSystem, Content: summary}}),
+		(len(summary)+3)/4, "no image, so the row's own estimate")
+}
+
 func TestImages_ANegativeKeepImageTurnsIsRefused(t *testing.T) {
 	if _, err := ports.ResolveConfig(&agentenkit.AgentConfig{KeepImageTurns: -1}); err == nil {
 		t.Fatal("a negative KeepImageTurns is refused")

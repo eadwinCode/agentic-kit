@@ -122,7 +122,7 @@ func contentTokens(content json.RawMessage) int {
 	if !bytes.Contains(content, []byte(`"image"`)) {
 		return estimateTokens(content)
 	}
-	if turn := summaryUserTurnContent(ports.MessageDTO{Content: content}); turn != nil {
+	if turn := summaryUserTurnContent(ports.MessageDTO{Content: content}); turn != nil && hasImagePart(turn) {
 		rest := max(utf16Units(string(content))-utf16Units(string(turn)), 0)
 		return (rest+3)/4 + contentTokens(turn)
 	}
@@ -134,6 +134,16 @@ func contentTokens(content json.RawMessage) int {
 		}
 	}
 	return withImages(utf16Units(string(content)), images, imageUnits)
+}
+
+// hasImagePart reports whether stored content holds an image part.
+func hasImagePart(content json.RawMessage) bool {
+	for _, p := range ParseContent(content) {
+		if p.Type == "image" {
+			return true
+		}
+	}
+	return false
 }
 
 // promptImages counts the image parts of a prompt and their URLs' length.
