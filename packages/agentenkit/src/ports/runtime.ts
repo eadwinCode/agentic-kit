@@ -282,7 +282,10 @@ export interface Attachment {
  *  with no run to take it), `inbox_full` (too many steer messages wait
  *  already), `bad_input` (an unknown mode, or a message with no text and no
  *  image). */
-export type RefusedReason = 'active_run' | 'queue_full' | 'billing' | 'no_active_run' | 'inbox_full' | 'bad_input';
+export type RefusedReason =
+  | 'active_run' | 'queue_full' | 'billing' | 'no_active_run' | 'inbox_full' | 'bad_input'
+  // A run on an ended session's thread that can not reopen it.
+  | 'session_closed' | 'session_limit';
 
 export interface RunResult {
   accepted: boolean;

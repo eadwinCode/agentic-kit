@@ -18,8 +18,7 @@ import {
   messageToEntry,
   stateActivity,
   toolCallOutcomes,
-  toolCallResults,
-} from './format.js';
+  toolCallResults, sessionReportOf } from './format.js';
 import { formatCursor, streamItemEvents } from './frames.js';
 import type {
   AgentActivity,
@@ -109,7 +108,9 @@ export interface UseAgentThread {
   stopSession: (sessionThreadId: string) => Promise<boolean>;
   /** Answer an approval a session waits on, on the session's thread. */
   answerSession: (sessionThreadId: string, toolCallId: string, approved: boolean, payload?: unknown) => Promise<boolean>;
-  /** Send a session a message. `interrupt: true` cuts its current step. */
+  /** Send a session a message. `interrupt: true` cuts its current step. A
+   *  session that ended is reopened: the message starts a new run on its
+   *  thread, and its new result goes to the main thread. */
   messageSession: (sessionThreadId: string, text: string, options?: { interrupt?: boolean }) => Promise<boolean>;
   newThread: () => void;
   selectThread: (threadId: string) => void;
@@ -279,7 +280,7 @@ const PLATFORM_TYPES: ReadonlySet<string> = new Set([
   'RUN_REFUSED', 'TOKEN_BUDGET_EXHAUSTED', 'COST_BUDGET_EXHAUSTED', 'RUN_STARTED', 'RUN_ENDED',
   'RECORD_CHANGED', 'SNAPSHOT', 'MESSAGE_QUEUED', 'MESSAGE_STEERED', 'MESSAGE_UNQUEUED', 'PARK_DETACHED',
   'PARK_RESULT_QUEUED', 'PARK_RESULT_DELIVERED', 'STEP_INTERRUPTED', 'APPROVAL_MODE_SET', 'TOOL_AUTO_APPROVED',
-  'SESSION_STARTED', 'SESSION_COMPLETED', 'SESSION_FAILED',
+  'SESSION_STARTED', 'SESSION_RESUMED', 'SESSION_COMPLETED', 'SESSION_FAILED', 'SESSION_STATUS',
 ]);
 
 function isApprovalMode(m: unknown): m is ApprovalMode {
@@ -346,6 +347,10 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
   const [returnedMessages, setReturnedMessages] = useState<ReturnedMessage[]>([]);
   const [backgroundJobs, setBackgroundJobs] = useState<BackgroundJob[]>([]);
   const [sessions, setSessions] = useState<SessionView[]>([]);
+  const sessionsRef = useRef(sessions);
+  // The newest run each session's SESSION_RESUMED named (see mergeSessions).
+  const resumedRef = useRef(new Map<string, string>());
+  sessionsRef.current = sessions;
   /** The queue as last set. Kept beside the state so an event can read the
    *  item it moves (to `returnedMessages`) in the same pass. */
   const queuedRef = useRef<QueuedMessage[]>([]);
@@ -529,7 +534,9 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
       const data = (await res.json()) as { sessions?: SessionView[] };
       if (threadRef.current === target && Array.isArray(data.sessions)) {
         const listed = data.sessions;
-        setSessions((prev) => mergeSessions(prev, listed));
+        // Once the answer names the resumed run, it has caught up.
+        for (const s of listed) if (resumedRef.current.get(s.threadId) === s.runId) resumedRef.current.delete(s.threadId);
+        setSessions((prev) => mergeSessions(prev, listed, resumedRef.current));
       }
     } catch {
       // a read-only extra — never break the conversation over it
@@ -893,6 +900,9 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
         // The sender's own copy is found by the id it gave the message.
         case 'MESSAGE_QUEUED': {
           if (typeof p.messageId !== 'string') break;
+          // A session's report is not the user's to see queued or take
+          // back: it shows when it lands.
+          if (sessionReportOf(p.content)) break;
           const clientMessageId = typeof p.clientMessageId === 'string' ? p.clientMessageId : undefined;
           const item: QueuedMessage = {
             messageId: p.messageId,
@@ -981,8 +991,22 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
             toolCallId: String(p.toolCallId ?? ''), ...(typeof p.agent === 'string' ? { agent: p.agent } : {}),
             state: 'running',
           };
-          setSessions((prev) => (prev.some((s) => s.runId === view.runId) ? prev : [...prev, view]));
+          setSessions((prev) => (prev.some((s) => s.threadId === view.threadId) ? prev : [...prev, view]));
           setActivity({ phase: 'tool-call', label: labels.sessionWorking, detail: view.name });
+          break;
+        }
+        // A session that ended was reopened: same thread, a new run.
+        case 'SESSION_RESUMED': {
+          if (typeof p.runId !== 'string' || typeof p.threadId !== 'string') break;
+          resumedRef.current.set(p.threadId, p.runId);
+          setSessions((prev) =>
+            prev.map((s) => {
+              if (s.threadId !== p.threadId) return s;
+              const { approvals: _a, error: _e, ...rest } = s;
+              return { ...rest, runId: p.runId as string, state: 'running' };
+            }),
+          );
+          setActivity({ phase: 'tool-call', label: labels.sessionWorking, detail: String(p.name ?? '') });
           break;
         }
         case 'SESSION_COMPLETED':
@@ -1686,12 +1710,33 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
     [sessionAction],
   );
   const messageSession = useCallback(
-    (sessionThreadId: string, text: string, options: { interrupt?: boolean } = {}) =>
-      sessionAction(cfgRef.current.routes.steer, {
-        threadId: sessionThreadId, prompt: text, mode: options.interrupt ? 'interrupt' : 'queue',
-        clientMessageId: newClientMessageId(),
-      }, 'accepted'),
-    [sessionAction],
+    async (sessionThreadId: string, text: string, options: { interrupt?: boolean } = {}) => {
+      const cfg = cfgRef.current;
+      const clientMessageId = newClientMessageId();
+      const steerIt = { url: cfg.routes.steer, body: { threadId: sessionThreadId, prompt: text, mode: options.interrupt ? 'interrupt' : 'queue', clientMessageId } };
+      // An ended session is carried on by a new run on its thread.
+      const runIt = { url: cfg.routes.run, body: { threadId: sessionThreadId, prompt: text, clientMessageId } };
+      const s = sessionsRef.current.find((x) => x.threadId === sessionThreadId);
+      const ended = !!s && s.state !== 'running' && s.state !== 'waiting';
+      const [first, second] = ended ? [runIt, steerIt] : [steerIt, runIt];
+      try {
+        let response = await postJson(cfg.baseUrl + first.url, first.body);
+        const data = (await response.clone().json().catch(() => null)) as { reason?: string } | null;
+        // The list can be a moment behind: a session that just ended has no
+        // run to steer, and one that just started cannot take a new run.
+        // Then the other way is tried once.
+        if (data?.reason === (ended ? 'active_run' : 'no_active_run')) {
+          response = await postJson(cfg.baseUrl + second.url, second.body);
+        }
+        await checkControlResponse(response, 'accepted', cfg.labels.sessionActionFailed);
+        void loadSessions();
+        return true;
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+        return false;
+      }
+    },
+    [postJson, loadSessions],
   );
 
   const setApprovalMode = useCallback(
@@ -1812,16 +1857,25 @@ function refusal(response: Response, data: Record<string, unknown> | null, fallb
 
 /** The sessions route's answer, merged into what events already showed. The
  *  answer may have left before a live event arrived, so a session it does not
- *  know yet is kept, and an end an event already showed is not undone. */
-export function mergeSessions(prev: SessionView[], listed: SessionView[]): SessionView[] {
+ *  know yet is kept, and an end an event already showed is not undone.
+ *  `resumed` is the newest run a SESSION_RESUMED event named, per thread. */
+export function mergeSessions(
+  prev: SessionView[],
+  listed: SessionView[],
+  resumed: ReadonlyMap<string, string> = new Map(),
+): SessionView[] {
   const ended = (s: SessionView) => s.state !== 'running' && s.state !== 'waiting';
-  const known = new Map(prev.map((s) => [s.runId, s]));
+  // Keyed by thread: a reopened session keeps its thread and gets a new run.
+  const known = new Map(prev.map((s) => [s.threadId, s]));
   const out = listed.map((s) => {
-    const seen = known.get(s.runId);
-    if (seen && ended(seen) && !ended(s)) return seen;
-    return s;
+    const seen = known.get(s.threadId);
+    if (!seen) return s;
+    if (seen.runId === s.runId) return ended(seen) && !ended(s) ? seen : s;
+    // A different run. The server knows the latest run, so its answer wins,
+    // unless a live event named this newer run after the answer left.
+    return resumed.get(s.threadId) === seen.runId ? seen : s;
   });
-  const listedIds = new Set(listed.map((s) => s.runId));
-  for (const s of prev) if (!listedIds.has(s.runId)) out.push(s);
+  const listedIds = new Set(listed.map((s) => s.threadId));
+  for (const s of prev) if (!listedIds.has(s.threadId)) out.push(s);
   return out;
 }

@@ -43,7 +43,7 @@ import { isPermanentError } from './permanent.js';
 import { runLoop, seedRunLedger, Steering, type LoopOutcome } from './loop.js';
 import {
   agentLookup, hostLookup, keepTools, listSessions, loadSessionLink, manageSessionsTool, sessionOfPark,
-  endParkedSession, timeOutSession, withSessionNote, type SessionHost,
+  endParkedSession, timeOutSession, withSessionNote, reportToMainTool, SESSION_PROMPT, type SessionHost,
 } from './session.js';
 import { enqueueJob, Lease, parseLockValue, runLockKey, RunLockLostError } from './lease.js';
 import { activeSegment, closeLostSegment, openSegment, type SegmentStream } from './segment.js';
@@ -864,8 +864,11 @@ export async function execute(
         ...(input.costBudgetMicros ? { costBudgetMicros: input.costBudgetMicros } : {}),
         ...(input.providerOptions ? { providerOptions: input.providerOptions } : {}),
       };
-      sessions.hadSessions = !!runId && (await listSessions(deps, threadId, runId)).length > 0;
+      // Any session of the thread: sessions outlive the run that started them.
+      sessions.hadSessions = !!runId && (await listSessions(deps, threadId)).length > 0;
       if (sessions.hadSessions) rawTools.manageSessions = manageSessionsTool(deps, threadId, sessions, input.state);
+      // A session can talk to its main thread while it works.
+      if (link) rawTools.reportToMain = reportToMainTool(deps, threadId, link, hostLookup(sessions), input.state);
       // The main agent's own toolset: nothing is waiting on its parks (§2.7).
       // Every tool also sees the run's state (§2.10).
       // Every tool also sees the run's state (§2.10) and can publish its own
@@ -1015,7 +1018,8 @@ export async function execute(
               abortSignal: abort.signal,
               providerOptions,
               tokenBudget,
-              systemFn: userArgs.systemFn,
+              // A session runs with the kit's session prompt before its own.
+              systemFn: link ? sessionSystemFn(userArgs) : userArgs.systemFn,
               prepareStep: runId ? withSessionNote(deps, threadId, sessions, userArgs.prepareStep) : userArgs.prepareStep,
               state: input.state ?? {},
               costBudgetMicros: costBudget,
@@ -1893,4 +1897,25 @@ function retryBackoffMs(deps: RuntimePorts, attempt: number): number {
   }
   if (max > 0 && d > max) d = max;
   return d + Math.floor(Math.random() * (d / 4 + 1));
+}
+
+/** The system prompt of a run that is a session: the kit's session prompt,
+ *  then the agent's own (its systemFn, or its static instructions). */
+function sessionSystemFn(args: Record<string, any>) {
+  return async (threadId: string, state: AgentRunState): Promise<string> => {
+    const own = args.systemFn ? await args.systemFn(threadId, state) : (args.instructions ?? args.system);
+    const text = systemText(own);
+    return text ? `${SESSION_PROMPT}\n\n${text}` : SESSION_PROMPT;
+  };
+}
+
+/** A system prompt as text: a string, or the text of system messages (the
+ *  AI SDK also takes a list of them). */
+function systemText(system: unknown): string {
+  if (typeof system === 'string') return system;
+  const list = Array.isArray(system) ? system : system && typeof system === 'object' ? [system] : [];
+  return list
+    .map((m: any) => (typeof m?.content === 'string' ? m.content : ''))
+    .filter(Boolean)
+    .join('\n\n');
 }

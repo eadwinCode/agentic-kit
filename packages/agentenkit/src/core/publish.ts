@@ -11,8 +11,9 @@ import type { AgentEvent } from './types.js';
  *  pickup); a refusal at dispatch, before any run exists, is sent live
  *  only. The Go runtime has the same set. */
 export const RECORD_EVENT_TYPES: ReadonlySet<string> = new Set([
-  // Sessions: a sub-thread's link, and its start and end on the main thread.
-  'SESSION_LINK', 'SESSION_STARTED', 'SESSION_COMPLETED', 'SESSION_FAILED',
+  // Sessions: a sub-thread's link, and its start, resume, messages and end
+  // on the main thread.
+  'SESSION_LINK', 'SESSION_STARTED', 'SESSION_RESUMED', 'SESSION_STATUS', 'SESSION_COMPLETED', 'SESSION_FAILED',
   'INPUT_REQUIRED',
   'INPUT_EXPIRED',
   'HITL_RESPONSE',

@@ -1,3 +1,5 @@
+import { SESSION_REPORT } from './messages.js';
+import type { RunInput } from '../ports/runtime.js';
 import { randomUUID } from 'node:crypto';
 import { tool } from 'ai';
 import { z } from 'zod';
@@ -5,7 +7,7 @@ import type { RuntimePorts, StopResult } from '../ports/runtime.js';
 import type { AgentRunState } from './state.js';
 import type { AgentLookup, RegisteredAgent } from './agent.js';
 import { publish } from './publish.js';
-import { HITL_PARKED, parkForInput, respond, loadOpenHitls, isApprovalPark, ToolParkedError, type PendingHitl } from './hitl.js';
+import { HITL_PARKED, SESSION_PARK, parkForInput, respond, loadOpenHitls, isApprovalPark, ToolParkedError, type PendingHitl } from './hitl.js';
 import { toolRunOf, type ToolRun } from './builtin/run.js';
 import { stop } from './stop.js';
 import { cancelSteer, steer } from './steer.js';
@@ -17,10 +19,14 @@ import { run } from './run.js';
 // (SESSION_STARTED, SESSION_COMPLETED, SESSION_FAILED). The Go runtime has
 // the same behaviour (core/session.go).
 //
-// The tool usually parks on the session (parkOnSession). When the session's
-// run ends, the kit answers that park with a SessionResult, and the same tool
-// call runs again with it. A tool that does not park still hears back: the
-// kit sends the main thread a short report message when the session ends.
+// A session is independent: the main thread never waits on it. A tool that
+// throws parkOnSession gets a placeholder at once and its run goes on. When
+// the session is done with the first task it was started for, the kit sends
+// the main thread one report, as a chat message: queued into its run, or
+// starting one. After that the session reports only when its model calls
+// reportToMain (when asked, or when something the main thread must know
+// changed). A session that ended and gets a new message carries on as the
+// same session.
 //
 // A session is billed to the main run, the way a nested subagent is: its
 // usage rows are written on the main thread, under the main run, with the
@@ -62,40 +68,50 @@ export interface SessionResult {
 }
 
 export interface ParkOnSessionOptions {
-  /** Let the main run step aside when the user sends a message while it
-   *  waits. The result then comes back later as a park-result turn. */
+  /** Kept for older callers: every session park is detached now. */
   detachable?: boolean;
-  /** How long the tool waits; absent keeps `config.sessionTtlMs`. Past it the
-   *  session is stopped and the tool gets "timed_out". */
+  /** Kept for older callers: nothing waits on a session now. */
   ttlMs?: number;
-  /** The result the model sees for a detached call. */
+  /** The result the model sees for the call. Absent, a note that the session
+   *  is working and will report. */
   placeholder?: unknown;
 }
 
-/** What a tool throws to wait for a session it started:
+/** What a tool throws after it starts a session:
  *
- *  throw parkOnSession(h, {});
+ *  throw parkOnSession(h);
  *
- *  When the session ends, the same call runs again; `sessionResultOf(opts)`
- *  reads what it got. */
+ *  It never blocks the main thread: the call gets a placeholder at once and
+ *  the run goes on. The session shows as open on the main thread until it
+ *  reports (its first task done), as a chat message.
+ *
+ *  @experimental Sessions may change in any release. */
 export function parkOnSession(h: SessionHandle, opts: ParkOnSessionOptions = {}): ToolParkedError {
-  let placeholder = opts.placeholder;
-  if (placeholder === undefined && opts.detachable) {
-    placeholder = {
-      status: 'running', session: h.name, threadId: h.threadId,
-      note: 'This session is still working. Its result will arrive later as a message. Do not start it again.',
-    };
-  }
-  return parkForInput({
-    reason: REASON_SESSION, payload: h,
-    ...(opts.ttlMs !== undefined ? { ttlMs: opts.ttlMs } : {}),
-    ...(opts.detachable ? { detachable: true } : {}),
-    ...(placeholder !== undefined ? { placeholder } : {}),
-  });
+  const placeholder = opts.placeholder ?? {
+    status: 'running', session: h.name, threadId: h.threadId,
+    note: 'This session works on its own. It will report to this thread when it is done with its task. Do not start it again.',
+  };
+  return parkForInput({ reason: REASON_SESSION, payload: h, detachable: true, placeholder });
 }
 
-/** The session result a resumed tool call was given; undefined on a first,
- *  live call, or when the call was resumed with something else. */
+/** A parkOnSession, as the call gives it back: thrown (no approval wrapper
+ *  around the tool), or turned into a box by the wrapper. */
+function sessionParkOf(v: unknown): { h: SessionHandle; placeholder: unknown } | null {
+  if (v instanceof ToolParkedError) {
+    if (v.request.reason !== REASON_SESSION) return null;
+    const h = v.request.payload as SessionHandle | undefined;
+    return h?.runId ? { h, placeholder: v.request.placeholder } : null;
+  }
+  if (typeof v === 'object' && v !== null && SESSION_PARK in v) {
+    const box = v as { [SESSION_PARK]: SessionHandle; placeholder: unknown };
+    return box[SESSION_PARK]?.runId ? { h: box[SESSION_PARK], placeholder: box.placeholder } : null;
+  }
+  return null;
+}
+
+/** Kept for older callers. A session never resumes the tool that started it
+ *  now, so this is undefined, unless the call was answered some other way
+ *  with a session result. */
 export function sessionResultOf(opts: unknown): SessionResult | undefined {
   const payload = (opts as { approval?: { payload?: unknown } } | undefined)?.approval?.payload as
     | Partial<SessionResult>
@@ -115,15 +131,26 @@ export interface SessionLink {
   runId: string;
   depth: number;
   tools?: string[];
-  /** Where the session's spend is booked: the main thread and its run. */
+  /** Where the session's spend is booked: the main thread and a run. The
+   *  first run books on the main run that started it; a carried-on run
+   *  books on itself, so it settles when it ends. */
   billingThreadId: string;
   billingRunId: string;
+  /** What its first run ran with, so a carried-on run runs the same way.
+   *  Absent on links written before these were kept. */
+  model?: string;
+  tokenBudget?: number;
+  costBudgetMicros?: number;
+  providerOptions?: Record<string, unknown>;
 }
 
 const sessionThreadKey = (threadId: string) => `agent:session-thread:${threadId}`;
 const sessionCallKey = (toolCallId: string) => `agent:session-call:${toolCallId}`;
 const sessionDoneKey = (runId: string) => `agent:session-done:${runId}`;
 const sessionResultKey = (toolCallId: string) => `agent:session-result:${toolCallId}`;
+/** Set on a session stopped because its main thread or run stopped: it is
+ *  not carried on again. A session the user stopped by itself can be. */
+const sessionClosedKey = (threadId: string) => `agent:session-closed:${threadId}`;
 const sessionUnparkedKey = (toolCallId: string) => `agent:session-unparked:${toolCallId}`;
 /** How long the session keys live: far past any wait. */
 const SESSION_KEY_TTL_SECONDS = 7 * 24 * 3600;
@@ -208,14 +235,24 @@ export async function withSessionCall(
   call: (opts: object) => Promise<unknown>,
 ): Promise<unknown> {
   const box: SessionCall = {};
-  // A resumed call has already been answered: nothing waits on a report.
-  if ((opts as { approval?: unknown }).approval !== undefined) return call(opts);
   let result: unknown;
   try {
     result = await call({ ...opts, [SESSION_CALL]: box });
   } catch (err) {
+    // A park on a session never blocks: the call gets its placeholder now,
+    // and the session reports with a message when it is done.
+    const park = sessionParkOf(err);
+    if (park) {
+      await markUnparked(run, park.h);
+      return park.placeholder;
+    }
     if (!(err instanceof ToolParkedError) && box.started) await markUnparked(run, box.started);
     throw err;
+  }
+  const sessionPark = sessionParkOf(result);
+  if (sessionPark) {
+    await markUnparked(run, sessionPark.h);
+    return sessionPark.placeholder;
   }
   const parked = typeof result === 'object' && result !== null && HITL_PARKED in (result as object);
   if (box.started && !parked) await markUnparked(run, box.started);
@@ -238,7 +275,9 @@ async function markUnparked(run: ToolRun, h: SessionHandle): Promise<void> {
 /** Start a session: a run of an agent on a new sub-thread of this run's
  *  thread. Only the main agent's tools can start one, and only inside a tool
  *  call. One tool call starts at most one session: a second call with the
- *  same tool call id gives back the first. */
+ *  same tool call id gives back the first.
+ *
+ *  @experimental Sessions may change in any release. */
 export async function startSession(opts: unknown, req: SessionRequest): Promise<SessionHandle> {
   const t = toolRunOf(opts);
   const host = t?.sessions;
@@ -270,9 +309,10 @@ export async function startSession(opts: unknown, req: SessionRequest): Promise<
   host.lock = new Promise<void>((r) => (unlock = r));
   await prior.catch(() => undefined);
   try {
-    const running = (await listSessions(deps, t.threadId, host.runId)).filter((s) => s.state === 'running').length;
+    // Counted over the thread: sessions outlive the run that started them.
+    const running = (await listSessions(deps, t.threadId)).filter((s) => s.state === 'running').length;
     if (running >= deps.config.sessionMaxConcurrent) {
-      throw new Error(`agentenkit: this run already has ${running} sessions going (sessionMaxConcurrent)`);
+      throw new Error(`agentenkit: this thread already has ${running} sessions going (sessionMaxConcurrent)`);
     }
     // Claimed before anything is made, so two deliveries of one call cannot
     // both start one.
@@ -295,6 +335,10 @@ export async function startSession(opts: unknown, req: SessionRequest): Promise<
         ...(req.tools ? { tools: req.tools } : {}),
         billingThreadId: host.link?.billingThreadId ?? t.threadId,
         billingRunId: host.link?.billingRunId ?? host.runId,
+        model,
+        ...(host.tokenBudget ? { tokenBudget: host.tokenBudget } : {}),
+        ...(host.costBudgetMicros ? { costBudgetMicros: host.costBudgetMicros } : {}),
+        ...(host.providerOptions ? { providerOptions: host.providerOptions } : {}),
       };
       // The marker hides the thread from listThreads; the link is the truth.
       await deps.kv.set(sessionThreadKey(thread.id), t.threadId);
@@ -376,27 +420,37 @@ export interface SessionInfo {
  *  every run's. */
 export async function listSessions(deps: RuntimePorts, threadId: string, runId?: string): Promise<SessionInfo[]> {
   const events = await deps.storage.events.list(threadId, {
-    types: ['SESSION_STARTED', 'SESSION_COMPLETED', 'SESSION_FAILED'],
+    types: ['SESSION_STARTED', 'SESSION_RESUMED', 'SESSION_COMPLETED', 'SESSION_FAILED'],
   });
   const out: SessionInfo[] = [];
+  // Keyed by the session's thread: a resumed session keeps its thread and
+  // gets a new run id.
   const index = new Map<string, number>();
   for (const e of events) {
     const p = (e.payload ?? {}) as Record<string, any>;
-    if (!p.runId) continue;
+    if (!p.runId || !p.threadId) continue;
     if (e.type === 'SESSION_STARTED') {
       if (runId && p.parentRunId !== runId) continue;
-      index.set(p.runId, out.length);
+      index.set(p.threadId, out.length);
       out.push({
         name: p.name, threadId: p.threadId, runId: p.runId, toolCallId: p.toolCallId,
         ...(p.agent ? { agent: p.agent } : {}), state: 'running',
       });
       continue;
     }
-    const i = index.get(p.runId);
-    if (i !== undefined) {
-      out[i]!.state = p.state;
-      if (p.error) out[i]!.error = p.error;
+    const i = index.get(p.threadId);
+    if (i === undefined) continue;
+    const s = out[i]!;
+    if (e.type === 'SESSION_RESUMED') {
+      s.runId = p.runId;
+      s.state = 'running';
+      delete s.error;
+      continue;
     }
+    // Only the end of the session's latest run counts.
+    if (p.runId !== s.runId) continue;
+    s.state = p.state;
+    if (p.error) s.error = p.error;
   }
   return out;
 }
@@ -455,6 +509,10 @@ export async function finishSession(
       toolCallId: link.toolCallId, threadId, runId: link.runId, name: link.name,
       parentRunId: link.parentRunId, state: res.state, error: res.error ?? '',
     }, link.parentRunId).catch((err) => warn(deps, 'session end not published on the main thread', { err }));
+    // Only the first task reports by itself. A session that carried on after
+    // it reports with reportToMain, when asked.
+    const first = await existingSession(deps, link.toolCallId);
+    if (first && first.runId !== link.runId) return;
     await deliverSession(deps, link, res, lookup);
   } catch (err) {
     warn(deps, 'session end not handled', { threadId, err });
@@ -490,10 +548,8 @@ export async function sessionParked(deps: RuntimePorts, threadId: string, toolCa
 /** Tell the main thread a session ended, as a message: queued for its running
  *  run, or a new run when it has none. */
 async function reportSession(deps: RuntimePorts, link: SessionLink, res: SessionResult, lookup?: AgentLookup) {
-  // A main run the user stopped, or that failed, is not started again by a
-  // report: its sessions were stopped with it.
-  const parent = await deps.admin.runs.get(link.parentRunId).catch(() => null);
-  if (parent && (parent.state === 'CANCELLED' || parent.state === 'FAILED')) return;
+  // Always sent, even to a main thread the user stopped: the report wakes
+  // it like any idle thread.
   const won = await deps.kv.set(`${sessionDoneKey(link.runId)}:report`, '1', {
     exSeconds: SESSION_KEY_TTL_SECONDS, onlyIfNotExists: true,
   });
@@ -506,7 +562,10 @@ async function reportSession(deps: RuntimePorts, link: SessionLink, res: Session
   let text = `[session report] Session ${JSON.stringify(link.name)} (run ${res.runId}) ended: ${res.state}.`;
   if (res.error) text += `\nError: ${res.error}`;
   if (res.text) text += `\nResult:\n${res.text}`;
-  const r = await run(deps, agent, { threadId: link.parentThreadId, prompt: text, ifActive: 'queue' });
+  const r = await run(deps, agent, {
+    threadId: link.parentThreadId, prompt: text, ifActive: 'queue',
+    [SESSION_REPORT]: { type: 'session-report', session: link.name, status: res.state, text },
+  } as RunInput);
   if (!r.accepted) warn(deps, 'session report not sent', { session: link.runId, err: r.error });
 }
 
@@ -532,9 +591,9 @@ export function stopSessionThread(deps: RuntimePorts, threadId: string, lookup?:
   return stop(deps, threadId, lookup ? { agent: lookup } : {});
 }
 
-/** Stop every session a run started that is still going. */
+/** Stop every session a run started that is still going. Absent runId
+ *  stops every session of the thread. */
 export async function stopChildSessions(deps: RuntimePorts, threadId: string, runId: string | undefined, lookup?: AgentLookup) {
-  if (!runId) return;
   let list: SessionInfo[];
   try {
     list = await listSessions(deps, threadId, runId);
@@ -544,6 +603,8 @@ export async function stopChildSessions(deps: RuntimePorts, threadId: string, ru
   }
   for (const s of list) {
     if (s.state !== 'running') continue;
+    // Stopped with its main thread or run: closed for good.
+    await deps.kv.set(sessionClosedKey(s.threadId), '1').catch((err) => warn(deps, 'session not marked closed', { threadId: s.threadId, err }));
     await stopSessionThread(deps, s.threadId, lookup).catch((err) => warn(deps, 'session not stopped', { threadId: s.threadId, err }));
   }
 }
@@ -613,13 +674,24 @@ export async function afterRunEnds(
     error = hookError instanceof Error ? hookError.message : String(hookError);
   }
   const lookup = agentLookup(agent);
-  if (state !== 'COMPLETED') await stopChildSessions(deps, info.threadId, info.runId, lookup);
+  // A user stop on the main thread stops every session still going on it:
+  // sessions outlive the run that started them. A failed run stops its own.
+  if (state === 'CANCELLED') await stopChildSessions(deps, info.threadId, undefined, lookup);
+  else if (state !== 'COMPLETED') await stopChildSessions(deps, info.threadId, info.runId, lookup);
   await finishSession(deps, info.threadId, info.runId, state, error, lookup);
 }
 
 /** The short list of a run's sessions the main agent sees each step. */
-export function sessionNote(list: SessionInfo[]): string {
-  if (list.length === 0) return '';
+/** How many ended sessions the note lists, newest first. Live ones are
+ *  always listed. */
+const NOTE_ENDED_MAX = 5;
+
+export function sessionNote(all: SessionInfo[]): string {
+  if (all.length === 0) return '';
+  const live = (s: SessionInfo) => s.state === 'running' || s.state === 'waiting';
+  const ended = all.filter((s) => !live(s));
+  const shownEnded = new Set(ended.slice(-NOTE_ENDED_MAX));
+  const list = all.filter((s) => live(s) || shownEnded.has(s));
   let out = 'Your sessions (sub-threads you started; the manageSessions tool, when you have it, controls them):\n';
   for (const s of list) {
     out += `- ${s.name}: run ${s.runId}, ${s.state}`;
@@ -629,6 +701,8 @@ export function sessionNote(list: SessionInfo[]): string {
     }
     out += '\n';
   }
+  const hidden = all.length - list.length;
+  if (hidden > 0) out += `(${hidden} older ended sessions not shown; manageSessions list has them all)\n`;
   return out;
 }
 
@@ -645,7 +719,9 @@ export function withSessionNote(
     // Read only once the run has sessions, so a run without any pays nothing.
     if (!host.hadSessions && !host.started) return messages;
     try {
-      const note = sessionNote(await withLiveState(deps, await listSessions(deps, threadId, host.runId)));
+      // Every session of the thread: sessions outlive the run that started
+      // them, so a later run (one a report woke) still sees them.
+      const note = sessionNote(await withLiveState(deps, await listSessions(deps, threadId)));
       return note ? [...messages, { role: 'system', content: note }] : messages;
     } catch (err) {
       warn(deps, 'session list not read for the prompt', { threadId, err });
@@ -659,17 +735,17 @@ export function keepTools(tools: Record<string, any>, names: string[]): Record<s
   return Object.fromEntries(Object.entries(tools).filter(([name]) => names.includes(name)));
 }
 
-/** Lets the main agent see and control the sessions its run started. It only
- *  ever acts on this run's own sessions. */
+/** Lets the main agent see and control its thread's sessions: the ones any
+ *  run of this thread started. It never acts on another thread's. */
 export function manageSessionsTool(deps: RuntimePorts, threadId: string, host: SessionHost, state?: AgentRunState) {
   return tool({
     description:
-      'See and control the sessions (sub-threads) your run started: list them, stop one, send one a message, take back a message, or answer an approval one waits on.',
+      'See and control the sessions (sub-threads) this thread started: list them, stop one, send one a message, take back a message, answer an approval one waits on, or reopen one that ended.',
     inputSchema: z.object({
-      action: z.enum(['list', 'stop', 'message', 'cancel_message', 'answer'])
-        .describe('What to do: list your sessions; stop one; send one a message; take back a message it has not read yet; or answer one of its approvals'),
+      action: z.enum(['list', 'stop', 'message', 'cancel_message', 'answer', 'resume'])
+        .describe('What to do: list your sessions; stop one; send one a message; take back a message it has not read yet; answer one of its approvals; or resume one with a new message (an ended one carries on; one still going gets it as a message)'),
       runId: z.string().optional().describe("The session's run id (from list). Needed for every action but list"),
-      message: z.string().optional().describe('For message: the text to send'),
+      message: z.string().optional().describe('For message and resume: the text to send'),
       interrupt: z.boolean().optional()
         .describe("For message: cut the session's current step and read the message now, instead of after the step"),
       messageId: z.string().optional().describe('For cancel_message: the id message gave back'),
@@ -680,7 +756,7 @@ export function manageSessionsTool(deps: RuntimePorts, threadId: string, host: S
       action: string; runId?: string; message?: string; interrupt?: boolean;
       messageId?: string; toolCallId?: string; approved?: boolean;
     }) => {
-      const list = await withLiveState(deps, await listSessions(deps, threadId, host.runId));
+      const list = await withLiveState(deps, await listSessions(deps, threadId));
       if (input.action === 'list') return { sessions: list };
       const target = list.find((s) => s.runId === input.runId);
       if (!target) return { error: `No session of yours has run id ${input.runId}` };
@@ -697,6 +773,14 @@ export function manageSessionsTool(deps: RuntimePorts, threadId: string, host: S
           });
         case 'cancel_message':
           return cancelSteer(deps, { threadId: target.threadId, messageId: input.messageId ?? '', ...(state ? { state } : {}) });
+        case 'resume': {
+          if (!input.message?.trim()) return { error: 'resume needs a message' };
+          // run() sees the session link and reopens an ended session; one
+          // still going gets the message queued into its run.
+          return run(deps, host.agent, {
+            threadId: target.threadId, prompt: input.message, ifActive: 'queue', ...(state ? { state } : {}),
+          });
+        }
         case 'answer':
           return respond(deps, {
             threadId: target.threadId, toolCallId: input.toolCallId ?? '', approved: input.approved === true,
@@ -704,6 +788,112 @@ export function manageSessionsTool(deps: RuntimePorts, threadId: string, host: S
           });
       }
       return { error: `Unknown action ${input.action}` };
+    },
+  } as any);
+}
+
+/** What run() needs to reopen an ended session on its thread. */
+export interface SessionResume {
+  agent: RegisteredAgent;
+  link: SessionLink;
+}
+
+/** Called by run() for a new run on a thread that is not running. When the
+ *  thread is a session's, the run carries the session on: it runs the
+ *  session's own agent, stays linked to the main thread and billed to it.
+ *  It does not report by itself when it ends (only the first task does).
+ *  Null when the thread is not a session's. A reason is a refusal:
+ *  `session_closed` or `session_limit`, with why. */
+export async function prepareSessionResume(
+  deps: RuntimePorts,
+  agent: RegisteredAgent,
+  threadId: string,
+): Promise<SessionResume | { reason: 'session_closed' | 'session_limit'; error: string } | null> {
+  // Most threads are not sessions: the marker is one cheap read.
+  if (!(await isSessionThread(deps, threadId))) return null;
+  const link = await loadSessionLink(deps, threadId);
+  if (!link) return null;
+  // Decided by how the session itself ended: one stopped with its main
+  // thread or run is closed; any other can carry on.
+  if ((await deps.kv.get(sessionClosedKey(threadId))) !== null) {
+    return { reason: 'session_closed', error: 'This session was stopped with its main thread, so it can not be carried on' };
+  }
+  const target = agentLookup(agent)?.(link.agent) ?? null;
+  if (!target) {
+    return { reason: 'session_closed', error: `The session's agent ${JSON.stringify(link.agent)} is not registered here` };
+  }
+  // The run before this one may have ended a moment ago, before its end was
+  // handled. Handle it now, so its end (and a first task's report) is not
+  // lost when the link moves to the new run.
+  if ((await deps.kv.get(sessionDoneKey(link.runId))) === null) {
+    const thread = await deps.storage.threads.get(threadId).catch(() => null);
+    await finishSession(deps, threadId, link.runId, thread?.state ?? 'COMPLETED', undefined, agentLookup(agent));
+  }
+  const running = (await listSessions(deps, link.parentThreadId))
+    .filter((s) => s.state === 'running' && s.threadId !== threadId).length;
+  if (running >= deps.config.sessionMaxConcurrent) {
+    return { reason: 'session_limit', error: `The main thread already has ${running} sessions going (sessionMaxConcurrent)` };
+  }
+  return { agent: target, link };
+}
+
+/** Called by run() once a resumed session's run is admitted: the link now
+ *  names the new run, and the main thread hears the session is back. */
+export async function markSessionResumed(deps: RuntimePorts, threadId: string, resume: SessionResume, runId: string): Promise<void> {
+  const prev = resume.link;
+  // The new run books its own spend: the run that first started the session
+  // has usually settled long ago.
+  await publish(deps, threadId, 'SESSION_LINK', { ...prev, runId, billingRunId: runId });
+  await publish(deps, prev.parentThreadId, 'SESSION_RESUMED', {
+    toolCallId: prev.toolCallId, threadId, runId, name: prev.name,
+    agent: prev.agent, parentRunId: prev.parentRunId,
+  }, prev.parentRunId);
+}
+
+/** The static prompt the kit adds to an agent's system prompt when it runs
+ *  as a session. */
+export const SESSION_PROMPT =
+  'You are a session: an independent worker started by a main thread. Work on your own. ' +
+  'When you finish the task you were started for, the main thread hears about it by itself. ' +
+  'Use the reportToMain tool when the user asks you to update the main thread, ' +
+  'or when something the main thread must know has changed. ' +
+  'reportToMain does not wait for a reply: after you send an update, carry on with your task. ' +
+  'Never send the same update twice. If you cannot go on without an answer, send one question ' +
+  'and end your turn: the answer comes to you as a new message.';
+
+/** The kinds of status a session sends its main thread. */
+export const SESSION_STATUSES = ['done', 'waiting', 'working', 'problem', 'question'] as const;
+export type SessionStatus = (typeof SESSION_STATUSES)[number];
+
+/** The built-in tool every session's run gets to send its main thread a
+ *  status update. */
+export function reportToMainTool(deps: RuntimePorts, threadId: string, link: SessionLink, lookup: AgentLookup, state?: AgentRunState) {
+  return tool({
+    description:
+      'Send a short status update to the main thread that started you. Use it when the user asks you to update the main thread, ' +
+      'or when something it must know has changed. If the main agent is busy it reads the update at its next step; if it is idle, it wakes up to read it.',
+    inputSchema: z.object({
+      status: z.enum(SESSION_STATUSES).optional()
+        .describe('done: you finished something; waiting: you wait on an approval or input; working: progress; problem: something went wrong; question: the main thread must decide something. Default working'),
+      text: z.string().describe('What to tell the main thread'),
+    }),
+    execute: async (input: { status?: SessionStatus; text: string }) => {
+      const text = input.text?.trim();
+      if (!text) return { sent: false, error: 'text is empty' };
+      const status = input.status ?? 'working';
+      const agent = lookup(link.parentAgent);
+      if (!agent) return { sent: false, error: "The main thread's agent is not registered here" };
+      await publish(deps, link.parentThreadId, 'SESSION_STATUS', {
+        toolCallId: link.toolCallId, threadId, runId: link.runId, name: link.name, status, text,
+        parentRunId: link.parentRunId,
+      }, link.parentRunId).catch((err) => warn(deps, 'session status not published on the main thread', { err }));
+      const prompt = `[session status] Session ${JSON.stringify(link.name)} (run ${link.runId}): ${status}\n${text}`;
+      const r = await run(deps, agent, {
+        threadId: link.parentThreadId, prompt, ifActive: 'queue', ...(state ? { state } : {}),
+        [SESSION_REPORT]: { type: 'session-report', session: link.name, status, text: prompt },
+      } as RunInput);
+      if (!r.accepted) return { sent: false, error: r.error ?? 'not sent' };
+      return { sent: true, ...(r.steered ? { queued: true } : { woke: true }) };
     },
   } as any);
 }

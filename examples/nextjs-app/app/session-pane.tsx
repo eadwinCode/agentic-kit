@@ -1,9 +1,16 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useAgentThread, type SessionView } from 'use-agentenkit';
 
 const live = (state: string) => state === 'running' || state === 'waiting';
+
+const endedText: Record<string, string> = {
+  completed: 'finished',
+  failed: 'failed',
+  cancelled: 'was cancelled',
+  timed_out: 'timed out',
+};
 
 /** One session, opened on its own sub-thread. It is a second useAgentThread
  *  bound to the session's thread, so everything the main page shows for a
@@ -19,6 +26,7 @@ export function SessionPane({ session, onClose }: { session: SessionView; onClos
     subagents,
     queuedMessages,
     respondToInput,
+    run,
     steer,
     stop,
   } = useAgentThread({
@@ -30,13 +38,31 @@ export function SessionPane({ session, onClose }: { session: SessionView; onClos
   });
   const [text, setText] = useState('');
   const [interrupt, setInterrupt] = useState(false);
+  const [sendError, setSendError] = useState<string | null>(null);
+  // An old error goes away once the session moves on.
+  useEffect(() => setSendError(null), [session.state]);
+  // The brief is the first user message; later ones are yours.
+  const briefId = useMemo(() => entries.find((x) => x.role === 'user')?.id, [entries]);
   const running = agentState === 'QUEUED' || agentState === 'RUNNING' || agentState === 'WAITING_FOR_INPUT';
+  // The pane's own state is idle until its history loads, so the session
+  // list's state counts too: a live session always gets the message steered.
+  const working = running || live(session.state);
 
-  const send = (e: React.FormEvent) => {
+  const send = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!text.trim()) return;
-    void steer(text.trim(), { interrupt });
+    const msg = text.trim();
+    if (!msg) return;
     setText('');
+    setSendError(null);
+    // While the session works, the message joins its run. Once it is done,
+    // the message carries it on: a new run on its thread, still linked to
+    // the main thread. Ask it to update the main thread when you want it to.
+    const res = working ? await steer(msg, { interrupt }) : await run(msg);
+    if (!res.accepted) {
+      // Refused (the session may have just ended): give the text back.
+      setText(msg);
+      setSendError(res.error ?? res.reason ?? 'The session did not take this message.');
+    }
   };
 
   return (
@@ -73,7 +99,7 @@ export function SessionPane({ session, onClose }: { session: SessionView; onClos
             <p key={e.id} className="tool">{e.text}</p>
           ) : e.kind === 'reasoning' ? null : (
             <div key={e.id} className={`message ${e.role}`}>
-              <span className="message-role">{e.role === 'user' ? 'Brief' : 'Session'}</span>
+              <span className="message-role">{e.role !== 'user' ? 'Session' : e.id === briefId ? 'Brief' : 'You'}</span>
               <div className="bubble">{e.text}</div>
             </div>
           ),
@@ -122,17 +148,32 @@ export function SessionPane({ session, onClose }: { session: SessionView; onClos
         ))}
       </div>
 
-      {live(session.state) && running && (
-        <form className="session-composer" onSubmit={send}>
-          <input value={text} onChange={(e) => setText(e.target.value)} placeholder="Message this session…" />
+      {/* The chat box: send the session a message. While it works, the
+          message is read at its next step (or now, with interrupt). */}
+      {sendError && <p className="session-send-error" role="alert">✕ {sendError}</p>}
+      {!live(session.state) && !running && (
+        <p className="session-ended">
+          This session {endedText[session.state] ?? `ended (${session.state})`}. A new message carries it on. Ask it to update the main thread when you want it to.
+        </p>
+      )}
+      <form className="session-composer" onSubmit={(e) => void send(e)}>
+        <input
+          value={text}
+          onChange={(e) => {
+            setText(e.target.value);
+            if (sendError) setSendError(null);
+          }}
+          placeholder="Message this session…"
+        />
+        {working && (
           <label title="Cut its current step and read this now">
             <input type="checkbox" checked={interrupt} onChange={(e) => setInterrupt(e.target.checked)} /> interrupt
           </label>
-          <button type="submit" className="send" disabled={!text.trim()}>
-            Send
-          </button>
-        </form>
-      )}
+        )}
+        <button type="submit" className="composer-action send" disabled={!text.trim()} aria-label="Send to session" title="Send">
+          ↑
+        </button>
+      </form>
     </aside>
   );
 }

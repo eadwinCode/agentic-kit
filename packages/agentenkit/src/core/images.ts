@@ -20,7 +20,10 @@ const isImagePart = (p: unknown): p is ImagePart =>
 function isUserTurn(m: { role: string; content: unknown }): boolean {
   if (m.role !== 'user' || summaryOf(m)) return false;
   if (!Array.isArray(m.content) || m.content.length === 0) return true;
-  return m.content.some((p) => (p as { type?: unknown } | null)?.type !== 'park-result');
+  return m.content.some((p) => {
+    const type = (p as { type?: unknown } | null)?.type;
+    return type !== 'park-result' && type !== 'session-report';
+  });
 }
 
 /** The line an image left out of the prompt becomes. A data: URL is the

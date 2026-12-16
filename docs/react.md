@@ -232,6 +232,9 @@ See [Run steering](./steering.md) for the server side and the events.
 
 ## Sessions
 
+> **Experimental.** Sessions are not fully built yet. Their API and
+> behaviour may change in any release, without a major version bump.
+
 A [session](./sessions.md) is an agent run on its own sub-thread, started by a
 tool of this thread's run. The hook lists them in `sessions` and lets the user
 control them:
@@ -240,7 +243,7 @@ control them:
 const { sessions, stopSession, answerSession, messageSession, loadSessions } = useAgentThread();
 
 {sessions.map((s) => (
-  <div key={s.runId}>
+  <div key={s.threadId}>
     {s.name}: {s.state}
     {s.approvals?.map((a) => (
       <button key={a.toolCallId} onClick={() => answerSession(s.threadId, a.toolCallId, true)}>
@@ -253,13 +256,21 @@ const { sessions, stopSession, answerSession, messageSession, loadSessions } = u
 ```
 
 - `sessions` is read from the `sessions` route when the thread opens, then kept
-  live from `SESSION_STARTED`, `SESSION_COMPLETED` and `SESSION_FAILED`.
+  live from `SESSION_STARTED`, `SESSION_RESUMED`, `SESSION_COMPLETED` and
+  `SESSION_FAILED`.
+- Key sessions by `threadId`. A session that
+  [carries on](./sessions.md#carrying-on-after-it-ends) keeps its thread and
+  gets a new `runId`.
+- A session's reports and status updates arrive in the main thread's chat as
+  normal messages; the hook keeps no copy.
 - The `waiting` state and `approvals` come only from the route. Nothing on the
   main thread says a session waits on an approval, so call `loadSessions()`
   when you want them fresh (on focus, or on a timer while a session runs).
   Each control call also re-reads them.
 - `stopSession`, `answerSession` and `messageSession` post to the usual `stop`,
-  `respond` and `steer` routes with the **session's** thread id. They return
+  `respond` and `steer` routes with the **session's** thread id. When the
+  session has ended, `messageSession` posts to the `run` route instead, which
+  carries it on. They return
   `false` and set `error` when the call does not go through. Your routes see
   the session's thread id there: check access with `runtime.mainThreadOf`
   (see [Who may control a session](./sessions.md#who-may-control-a-session)).
@@ -273,6 +284,11 @@ The server needs one more route for the list:
 const sessions = await runtime.listSessions(threadId);
 return Response.json({ sessions });
 ```
+
+A session's report to the main thread (its first-task report, or a
+`reportToMain` update) is the session agent speaking. Its entry has
+`role: 'assistant'` and `session` set to the session's name, so show it under
+that name, not as the user. It never shows in `queued`.
 
 ## Routes
 

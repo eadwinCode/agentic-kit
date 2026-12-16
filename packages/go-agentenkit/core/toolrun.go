@@ -94,8 +94,7 @@ func WithToolRun(tools []ports.Tool, run ToolRun) []ports.Tool {
 			output, err := callWithSandboxHook(ContextWithToolRun(ctx, run), run, name, func(ctx context.Context) (string, error) {
 				return inner(ctx, input)
 			})
-			afterSessionCall(ctx, run, box, output, err)
-			return output, err
+			return afterSessionCall(ctx, run, box, output, err)
 		}
 		out = append(out, wrapped)
 	}

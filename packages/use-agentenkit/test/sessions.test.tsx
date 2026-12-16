@@ -4,6 +4,8 @@ import { mergeSessions, useAgentThread } from '../src/useAgentThread.js';
 import type { FetchLike } from '../src/config.js';
 import type { SessionView, ThreadSnapshot } from '../src/types.js';
 import { harness } from './helpers.js';
+import { messageToEntry } from '../src/format.js';
+import { defaultFormat } from '../src/config.js';
 
 // Sessions: agent runs on their own sub-threads, started by a tool of this
 // thread's run.
@@ -25,7 +27,7 @@ const running: ThreadSnapshot = {
   activeEvents: [],
 };
 
-async function mount(listed: SessionView[] = []) {
+async function mount(listed: SessionView[] = [], onCustom?: (name: string, value: unknown) => void) {
   const h = harness({ snapshot: running });
   const inner = h.config.fetch!;
   const fetch: FetchLike = async (input, init) => {
@@ -35,7 +37,7 @@ async function mount(listed: SessionView[] = []) {
     }
     return inner(input, init);
   };
-  const view = renderHook(() => useAgentThread({ initialThreadId: 't1', ...h.config, fetch }));
+  const view = renderHook(() => useAgentThread({ initialThreadId: 't1', ...h.config, fetch, ...(onCustom ? { onCustom } : {}) }));
   await waitFor(() => expect(view.result.current.historyLoading).toBe(false));
   return { ...h, view };
 }
@@ -85,6 +87,85 @@ describe('sessions', () => {
     });
     expect(bodyOf(calls, '/api/agent/steer')).toMatchObject({ threadId: 's1', prompt: 'use the blue theme', mode: 'interrupt' });
   });
+
+  it('a session status update is a platform event, not a custom one', async () => {
+    const seen: string[] = [];
+    const { emit } = await mount([], (name) => seen.push(name));
+    act(() => {
+      emit({ kind: 'thread', event: { seq: 5, type: 'SESSION_STATUS', payload: { toolCallId: 'c1', threadId: 's1', runId: 'sr1', name: 'hero:design', status: 'working', text: 'halfway' } } } as any);
+      emit({ kind: 'thread', event: { seq: 6, type: 'mine', payload: { id: 1 } } } as any);
+    });
+    await waitFor(() => expect(seen).toContain('mine'));
+    expect(seen).not.toContain('SESSION_STATUS');
+  });
+
+  it('a resumed session runs again on its new run', async () => {
+    const { view, emit } = await mount();
+    act(() => {
+      emit({ seq: 5, type: 'SESSION_STARTED', payload: { toolCallId: 'c1', threadId: 's1', runId: 'sr1', name: 'hero:design' } });
+      emit({ seq: 6, type: 'SESSION_COMPLETED', payload: { toolCallId: 'c1', threadId: 's1', runId: 'sr1', state: 'completed' } });
+      emit({ seq: 7, type: 'SESSION_RESUMED', payload: { toolCallId: 'c1', threadId: 's1', runId: 'sr2', previousRunId: 'sr1', name: 'hero:design' } });
+    });
+    await waitFor(() => expect(view.result.current.sessions[0]?.runId).toBe('sr2'));
+    const s = view.result.current.sessions[0]!;
+    expect(s.runId).toBe('sr2');
+    expect(s.state).toBe('running');
+    // The old run's end, read late, does not end the new run.
+    act(() => {
+      emit({ seq: 9, type: 'SESSION_COMPLETED', payload: { threadId: 's1', runId: 'sr1', state: 'completed' } });
+    });
+    expect(view.result.current.sessions[0]!.state).toBe('running');
+  });
+
+  it('messaging an ended session starts a new run on its thread', async () => {
+    const { view, emit, calls } = await mount();
+    act(() => {
+      emit({ seq: 5, type: 'SESSION_STARTED', payload: { toolCallId: 'c1', threadId: 's1', runId: 'sr1', name: 'hero:design' } });
+      emit({ seq: 6, type: 'SESSION_COMPLETED', payload: { toolCallId: 'c1', threadId: 's1', runId: 'sr1', state: 'completed' } });
+    });
+    await waitFor(() => expect(view.result.current.sessions[0]?.state).toBe('completed'));
+    await act(async () => {
+      await view.result.current.messageSession('s1', 'shorter please');
+    });
+    expect(bodyOf(calls, '/api/agent/run')).toMatchObject({ threadId: 's1', prompt: 'shorter please' });
+  });
+});
+
+describe('messageSession when the list is behind', () => {
+  it('steers first, and starts a run when the session had just ended', async () => {
+    const h = harness({ snapshot: running });
+    const inner = h.config.fetch!;
+    const fetch: FetchLike = async (input, init) => {
+      const url = String(input);
+      if (url.includes('/api/agent/sessions')) {
+        return new Response(JSON.stringify({ sessions: [{ name: 's', threadId: 's1', runId: 'sr1', toolCallId: 'c1', state: 'running' }] }), { headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url.includes('/api/agent/steer')) {
+        h.calls.push({ url, init });
+        return new Response(JSON.stringify({ accepted: false, reason: 'no_active_run' }), { status: 409, headers: { 'Content-Type': 'application/json' } });
+      }
+      return inner(input, init);
+    };
+    const view = renderHook(() => useAgentThread({ initialThreadId: 't1', ...h.config, fetch }));
+    await waitFor(() => expect(view.result.current.sessions).toHaveLength(1));
+    let ok = false;
+    await act(async () => {
+      ok = await view.result.current.messageSession('s1', 'carry on');
+    });
+    expect(h.calls.some((c) => c.url.includes('/api/agent/steer'))).toBe(true);
+    expect(bodyOf(h.calls, '/api/agent/run')).toMatchObject({ threadId: 's1', prompt: 'carry on' });
+    expect(ok).toBe(true);
+  });
+});
+
+describe('a session report', () => {
+  it('is the session agent speaking, not the user', () => {
+    const entry = messageToEntry({
+      id: 'm1', role: 'user',
+      content: [{ type: 'session-report', session: 'hero:design', status: 'completed', text: '[session report] done' }],
+    }, defaultFormat);
+    expect(entry).toMatchObject({ role: 'assistant', session: 'hero:design', kind: 'text', text: '[session report] done' });
+  });
 });
 
 describe('mergeSessions', () => {
@@ -98,5 +179,22 @@ describe('mergeSessions', () => {
   it('does not undo an end an event already showed', () => {
     const merged = mergeSessions([s('a', 'completed')], [s('a', 'running')]);
     expect(merged[0]!.state).toBe('completed');
+  });
+
+  it('follows a resumed session, and keeps a newer run an event showed', () => {
+    // The answer knows the new run: it wins.
+    const old = s('a', 'completed');
+    const listedNew = { ...old, runId: 'a2', state: 'running' };
+    expect(mergeSessions([old], [listedNew])[0]!.runId).toBe('a2');
+    // An event showed the new run; the answer still has the old one.
+    const seenNew = { ...old, runId: 'a2', state: 'running' };
+    expect(mergeSessions([seenNew], [old], new Map([['t-a', 'a2']]))[0]!.runId).toBe('a2');
+  });
+
+  it('trusts the answer when the hook missed an old run\'s end', () => {
+    // The hook still shows an old run going; no event named it as resumed.
+    const stale = { ...s('a', 'running'), runId: 'a1' };
+    const listed = { ...s('a', 'completed'), runId: 'a2' };
+    expect(mergeSessions([stale], [listed])[0]).toMatchObject({ runId: 'a2', state: 'completed' });
   });
 });

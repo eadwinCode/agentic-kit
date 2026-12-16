@@ -100,7 +100,7 @@ func Steer(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgent,
 	// always finds the item.
 	messageID := NewID()
 	if _, err := Publish(ctx, deps, threadID, "MESSAGE_QUEUED", messageQueuedPayload{
-		MessageID: messageID, RunID: runID, Mode: mode, Content: UserContent(input.Prompt, input.Attachments),
+		MessageID: messageID, RunID: runID, Mode: mode, Content: inputContent(ctx, input.Prompt, input.Attachments),
 		ClientMessageID: input.ClientMessageID, QueuedAt: time.Now(),
 	}); err != nil {
 		return ports.SteerResult{}, err

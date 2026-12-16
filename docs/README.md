@@ -38,7 +38,7 @@ a requirement.
 - **[Run steering](./steering.md)** — sending a message to a run that is still
   going, and parks that step aside so the run can go on.
 - **[Subagents](./subagents.md)** — delegation as nested runs.
-- **[Sessions](./sessions.md)** — a tool runs an agent on its own sub-thread
+- **[Sessions](./sessions.md)** (experimental) — a tool runs an agent on its own sub-thread
   and waits for its result.
 - **[Context and tokens](./context-and-tokens.md)** — compaction, prompt
   caching, and how spend is attributed.
