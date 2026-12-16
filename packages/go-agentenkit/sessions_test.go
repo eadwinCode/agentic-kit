@@ -501,3 +501,66 @@ func TestToolRunSpawnSubagent(t *testing.T) {
 	mustEqual(t, len(subs.started), 1, "the same events as the built-in tool")
 	mustEqual(t, len(subs.completed), 1, "and it finished")
 }
+
+// kickoffAgent starts a session and does not wait for it.
+func kickoffAgent(h *harness, extra ...agentenkit.Tool) *agentenkit.AgentHandle {
+	tools := append([]agentenkit.Tool{tool("kickoff", func(ctx context.Context, _ map[string]any) (string, error) {
+		run, _ := agentenkit.ToolRunFromContext(ctx)
+		hd, err := run.StartSession(ctx, agentenkit.SessionRequest{Name: "bg", Instructions: "do it"})
+		if err != nil {
+			return "", err
+		}
+		return `{"started":"` + hd.RunID + `"}`, nil
+	})}, extra...)
+	return h.rt.CreateStreamTextAgent(agentenkit.StreamTextAgentSpec{Name: "chat", Model: "gpt-4o", Tools: tools})
+}
+
+// A main run the user stopped is not started again by a session's report.
+func TestSession_NoReportToAStoppedMainRun(t *testing.T) {
+	model := scripted(
+		step{calls: []call{{"c1", "kickoff", `{}`}}},
+		step{calls: []call{{"c2", "deploy", `{}`}}}, // the main run waits on an approval
+	)
+	h := makeRuntime(t, model, func(c *agentenkit.AgentConfig) { c.HITLTTL = time.Hour })
+	deploy := agentenkit.MarkRequiresConfirmation(tool("deploy", func(context.Context, map[string]any) (string, error) { return "ok", nil }))
+	chat := kickoffAgent(h, deploy)
+	ran := h.run(t, chat, agentenkit.RunInput{Prompt: "go"})
+	h.handleNext(t) // the main run, up to its park; the session is queued
+	if stop, err := chat.Stop(h.ctx, ran.ThreadID, nil); err != nil || !stop.Accepted {
+		t.Fatalf("stop: %v %+v", err, stop)
+	}
+	h.drain(t)
+	mustEqual(t, h.thread(t, ran.ThreadID).State, agentenkit.StateCancelled, "the main thread stays stopped")
+	for _, m := range h.storage.MessageRows(ran.ThreadID) {
+		if strings.Contains(string(m.Content), "[session report]") {
+			t.Fatal("a stopped main run got a session report")
+		}
+	}
+}
+
+// A session started earlier in a segment shows in the main agent's prompt
+// from the next step.
+func TestSession_NoteShowsInTheSameSegment(t *testing.T) {
+	model := scripted(
+		step{calls: []call{{"c1", "kickoff", `{}`}}},
+		step{text: "started it"},
+		step{text: "bg done"},
+		step{text: "noted"},
+	)
+	h := makeRuntime(t, model)
+	chat := kickoffAgent(h)
+	h.run(t, chat, agentenkit.RunInput{Prompt: "go"})
+	h.handleNext(t)
+	second := model.Params()[1]
+	found := false
+	for _, m := range second.Messages {
+		for _, p := range m.Content {
+			if strings.Contains(p.Text, "Your sessions") {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatal("the next step of the same segment does not list the new session")
+	}
+}

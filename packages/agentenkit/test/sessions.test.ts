@@ -256,3 +256,28 @@ describe('sessions', () => {
     expect(JSON.stringify(toolRows[0]!.content)).toContain('child answer');
   });
 });
+
+describe('session fixes', () => {
+  async function kickoff(steps: Step[]) {
+    const r = await setup(steps, { noPark: true });
+    return r;
+  }
+
+  it('a stopped main run gets no session report', async () => {
+    const r = await kickoff([calls('c1', 'design'), calls('c2', 'deploy')]);
+    const ran = await r.chat.run({ prompt: 'go' });
+    await r.runtime.worker.handleJob(r.queue.items.shift()!); // the main run, up to its park
+    expect((await r.chat.stop(ran.threadId)).accepted).toBe(true);
+    await r.drain();
+    expect(await r.state(ran.threadId)).toBe('CANCELLED');
+    const msgs = r.storage.messages.store.get(ran.threadId)!;
+    expect(msgs.some((m) => JSON.stringify(m.content).includes('[session report]'))).toBe(false);
+  });
+
+  it('a session started earlier in a segment shows in the next step', async () => {
+    const r = await kickoff([calls('c1', 'design'), text('started it'), text('bg done'), text('noted')]);
+    await r.chat.run({ prompt: 'go' });
+    await r.runtime.worker.handleJob(r.queue.items.shift()!);
+    expect(JSON.stringify(r.prompts[1])).toContain('Your sessions');
+  });
+});

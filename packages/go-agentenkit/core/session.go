@@ -198,6 +198,19 @@ type sessionHost struct {
 	maxSteps         int
 	// link is this run's own link when it is a session; nil otherwise.
 	link *sessionLink
+	// started is set once a call of this segment starts a session, so the
+	// prompt note shows it from the next step.
+	started bool
+	// hadSessions is whether the run had sessions when the segment began.
+	hadSessions bool
+}
+
+// noteDue reports whether the prompt note needs reading: the run has
+// sessions, or a call of this segment started one.
+func (h *sessionHost) noteDue() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.hadSessions || h.started
 }
 
 func (h *sessionHost) lookup(name string) *RegisteredAgent {
@@ -234,7 +247,8 @@ func afterSessionCall(ctx context.Context, run ToolRun, box *sessionCall, output
 	box.mu.Lock()
 	h := box.started
 	box.mu.Unlock()
-	if h == nil {
+	// A resumed call has already been answered: nothing waits on a report.
+	if h == nil || ApprovalFromContext(ctx) != nil {
 		return
 	}
 	if _, parked := IsParked(output); parked {
@@ -368,31 +382,51 @@ func (t ToolRun) StartSession(ctx context.Context, req SessionRequest) (SessionH
 		release()
 		return SessionHandle{}, err
 	}
+	// Started is written before the run is queued, so a session that ends at
+	// once never has its end before its start.
+	if _, err := PublishFor(ioCtx, deps, t.ThreadID, host.runID, "SESSION_STARTED", map[string]any{
+		"toolCallId": toolCallID, "threadId": thread.ID, "runId": runID, "name": name,
+		"agent": target.Name, "depth": depth, "parentRunId": host.runID,
+	}); err != nil {
+		release()
+		dropSessionThread(ioCtx, deps, thread.ID)
+		return SessionHandle{}, err
+	}
 	res, err := run(ioCtx, deps, target, ports.RunInput{
 		ThreadID: thread.ID, Prompt: req.Instructions, State: t.State, Model: model, RunID: runID,
 		TokenBudget: host.tokenBudget, CostBudgetMicros: host.costBudgetMicros,
 		ProviderOptions: host.providerOptions,
 	}, runOptions{parentRunID: host.runID, depth: depth})
+	if err == nil && !res.Accepted {
+		err = fmt.Errorf("agentenkit: session not started: %s", res.Error)
+	}
 	if err != nil {
 		release()
+		// It never ran: the main thread hears it failed, and no hidden
+		// thread is left behind.
+		_, _ = deps.Kv.Set(ioCtx, sessionDoneKey(runID), string(ports.StateFailed), ports.SetOptions{Expiry: sessionKeyTTL})
+		_, _ = PublishFor(ioCtx, deps, t.ThreadID, host.runID, "SESSION_FAILED", map[string]any{
+			"toolCallId": toolCallID, "threadId": thread.ID, "runId": runID, "name": name,
+			"parentRunId": host.runID, "state": SessionFailed, "error": err.Error(),
+		})
+		dropSessionThread(ioCtx, deps, thread.ID)
 		return SessionHandle{}, err
-	}
-	if !res.Accepted {
-		release()
-		return SessionHandle{}, fmt.Errorf("agentenkit: session not started: %s", res.Error)
 	}
 	h := SessionHandle{ThreadID: thread.ID, RunID: runID, Name: name, ToolCallID: toolCallID, Depth: depth}
 	if _, err := deps.Kv.Set(ioCtx, sessionCallKey(toolCallID), string(MarshalPayload(h)), ports.SetOptions{Expiry: sessionKeyTTL}); err != nil {
 		Logger(deps).Warn("session handle not kept; a retried call may start a second one", "toolCall", toolCallID, "err", err)
 	}
-	if _, err := PublishFor(ioCtx, deps, t.ThreadID, host.runID, "SESSION_STARTED", map[string]any{
-		"toolCallId": toolCallID, "threadId": thread.ID, "runId": runID, "name": name,
-		"agent": target.Name, "depth": depth, "parentRunId": host.runID,
-	}); err != nil {
-		return h, err
-	}
+	host.started = true
 	markSessionCall(ctx, h)
 	return h, nil
+}
+
+// dropSessionThread removes a session thread that never ran.
+func dropSessionThread(ctx context.Context, deps ports.RuntimePorts, threadID string) {
+	if err := deps.Storage.Threads.Delete(ctx, threadID); err != nil {
+		Logger(deps).Warn("unused session thread not deleted", "thread", threadID, "err", err)
+	}
+	_ = deps.Kv.Del(ctx, sessionThreadKey(threadID))
 }
 
 func markSessionCall(ctx context.Context, h SessionHandle) {
@@ -612,6 +646,12 @@ func sessionParked(ctx context.Context, deps ports.RuntimePorts, threadID, toolC
 // reportSession tells the main thread a session ended, as a message: queued
 // for its running run, or a new run when it has none.
 func reportSession(ctx context.Context, deps ports.RuntimePorts, link *sessionLink, res SessionResult, lookup func(string) *RegisteredAgent) {
+	// A main run the user stopped, or that failed, is not started again by
+	// a report: its sessions were stopped with it.
+	if rec, err := deps.Admin.Runs().Get(ctx, link.ParentRunID); err == nil && rec != nil &&
+		(rec.State == ports.StateCancelled || rec.State == ports.StateFailed) {
+		return
+	}
 	won, err := deps.Kv.Set(ctx, sessionDoneKey(link.RunID)+":report", "1", ports.SetOptions{Expiry: sessionKeyTTL, OnlyIfNotExists: true})
 	if err != nil || !won {
 		return
@@ -704,23 +744,34 @@ func sessionOfPark(p PendingHitl) (SessionHandle, bool) {
 }
 
 // timeOutSession stops the session a park waits on, once the park's TTL ran
-// out. Its result is "timed_out", not "cancelled": the done key is taken
-// first, so the stop does not answer the park itself.
+// out. Its result is "timed_out", unless it ended on its own just before.
 func timeOutSession(ctx context.Context, deps ports.RuntimePorts, h SessionHandle, lookup func(string) *RegisteredAgent) SessionResult {
+	return endParkedSession(ctx, deps, h, SessionTimedOut, "the session ran past its time limit and was stopped", lookup)
+}
+
+// endParkedSession stops the session a park waits on and says how it ended.
+// The done key is taken first, so the stop does not answer the park itself.
+// A session that ended on its own just before keeps its own result: its
+// end holds the done key, and its result follows in a moment.
+func endParkedSession(ctx context.Context, deps ports.RuntimePorts, h SessionHandle, state, errMsg string, lookup func(string) *RegisteredAgent) SessionResult {
 	ctx = context.WithoutCancel(ctx)
-	res := SessionResult{ThreadID: h.ThreadID, RunID: h.RunID, State: SessionTimedOut, Error: "the session ran past its time limit and was stopped"}
+	res := SessionResult{ThreadID: h.ThreadID, RunID: h.RunID, State: state, Error: errMsg}
 	won, err := deps.Kv.Set(ctx, sessionDoneKey(h.RunID), string(ports.StateCancelled), ports.SetOptions{Expiry: sessionKeyTTL, OnlyIfNotExists: true})
 	if err == nil && !won {
-		// It ended on its own just now: its own result stands.
-		if raw, found, _ := deps.Kv.Get(ctx, sessionResultKey(h.ToolCallID)); found {
-			var own SessionResult
-			if json.Unmarshal([]byte(raw), &own) == nil && own.State != "" {
-				return own
+		// Wait a little for its result: finishSession writes it right after
+		// it takes the key.
+		for i := 0; i < 50; i++ {
+			if raw, found, _ := deps.Kv.Get(ctx, sessionResultKey(h.ToolCallID)); found {
+				var own SessionResult
+				if json.Unmarshal([]byte(raw), &own) == nil && own.State != "" {
+					return own
+				}
 			}
+			time.Sleep(20 * time.Millisecond)
 		}
 	}
 	if _, err := stopSessionThread(ctx, deps, h.ThreadID, lookup); err != nil {
-		Logger(deps).Warn("timed out session not stopped", "thread", h.ThreadID, "err", err)
+		Logger(deps).Warn("session not stopped", "thread", h.ThreadID, "err", err)
 	}
 	if won {
 		link, _ := loadSessionLink(ctx, deps, h.ThreadID)
@@ -741,7 +792,7 @@ func sessionNote(list []SessionInfo) string {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString("Your sessions (sub-threads you started; manage them with the manageSessions tool):\n")
+	b.WriteString("Your sessions (sub-threads you started; the manageSessions tool, when you have it, controls them):\n")
 	for _, s := range list {
 		fmt.Fprintf(&b, "- %s: run %s, %s", s.Name, s.RunID, s.State)
 		if len(s.Approvals) > 0 {
@@ -847,13 +898,17 @@ func keepTools(tools []ports.Tool, names []string) []ports.Tool {
 
 // withSessionNote adds the run's session list to the end of each step's
 // prompt, after the app's own PrepareStep.
-func withSessionNote(deps ports.RuntimePorts, threadID, runID string, inner ports.PrepareStepFunc) ports.PrepareStepFunc {
+func withSessionNote(deps ports.RuntimePorts, threadID string, host *sessionHost, inner ports.PrepareStepFunc) ports.PrepareStepFunc {
+	runID := host.runID
 	return func(ctx context.Context, tid string, state ports.AgentRunState, messages []provider.Message) ([]provider.Message, error) {
 		if inner != nil {
 			var err error
 			if messages, err = inner(ctx, tid, state, messages); err != nil {
 				return nil, err
 			}
+		}
+		if !host.noteDue() {
+			return messages, nil
 		}
 		list, err := ListSessions(ctx, deps, threadID, runID)
 		if err != nil {

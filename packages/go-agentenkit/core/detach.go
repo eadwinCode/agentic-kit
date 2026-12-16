@@ -54,12 +54,6 @@ func detachPark(ctx context.Context, deps ports.RuntimePorts, threadID, runID st
 // skipPark closes one park an interrupt passes over: an approval is denied,
 // any other park is cancelled, and a late answer then finds nothing open.
 func skipPark(ctx context.Context, deps ports.RuntimePorts, threadID string, p PendingHitl) error {
-	// Nothing waits on a skipped session any more: it is stopped.
-	if h, ok := sessionOfPark(p); ok {
-		if _, err := stopSessionThread(ctx, deps, h.ThreadID, nil); err != nil {
-			Logger(deps).Warn("skipped session not stopped", "thread", h.ThreadID, "err", err)
-		}
-	}
 	cancelled := map[string]any{"cancelled": true, "reason": steeredReason}
 	result := cancelled
 	if p.IsApproval() {
@@ -70,6 +64,12 @@ func skipPark(ctx context.Context, deps ports.RuntimePorts, threadID string, p P
 	}
 	if _, err := Publish(ctx, deps, threadID, "INPUT_EXPIRED", map[string]any{"toolCallId": p.ToolCallID, "reason": "steered"}); err != nil {
 		return err
+	}
+	// Nothing waits on a skipped session any more: it is stopped, once its
+	// park is closed, so its end cannot answer the park too. No agent is at
+	// hand here; the stopped run is settled by the late-settle sweep.
+	if h, ok := sessionOfPark(p); ok {
+		endParkedSession(ctx, deps, h, SessionCancelled, steeredReason, nil)
 	}
 	// The skip marker stays in HitlKey until it lapses: an answer that read
 	// the park as open a moment ago must still lose its write, and be refused.

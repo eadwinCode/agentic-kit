@@ -157,6 +157,11 @@ export interface SessionHost {
   link: SessionLink | null;
   /** Serialises the cap check of calls that start sessions side by side. */
   lock: Promise<unknown>;
+  /** Whether the run had sessions when the segment began. */
+  hadSessions?: boolean;
+  /** Set once a call of this segment starts a session, so the prompt note
+   *  shows it from the next step. */
+  started?: boolean;
 }
 
 export function hostLookup(host: SessionHost | undefined): AgentLookup {
@@ -188,6 +193,8 @@ export async function withSessionCall(
   call: (opts: object) => Promise<unknown>,
 ): Promise<unknown> {
   const box: SessionCall = {};
+  // A resumed call has already been answered: nothing waits on a report.
+  if ((opts as { approval?: unknown }).approval !== undefined) return call(opts);
   let result: unknown;
   try {
     result = await call({ ...opts, [SESSION_CALL]: box });
@@ -277,21 +284,38 @@ export async function startSession(opts: unknown, req: SessionRequest): Promise<
       // The marker hides the thread from listThreads; the link is the truth.
       await deps.kv.set(sessionThreadKey(thread.id), t.threadId);
       await publish(deps, thread.id, 'SESSION_LINK', link);
-      const res = await run(deps, target, {
+      // Started is written before the run is queued, so a session that ends
+      // at once never has its end before its start.
+      await publish(deps, t.threadId, 'SESSION_STARTED', {
+        toolCallId, threadId: thread.id, runId, name, agent: target.name, depth, parentRunId: host.runId,
+      }, host.runId);
+      let res;
+      try {
+        res = await run(deps, target, {
         threadId: thread.id, prompt: req.instructions, model, runId,
         ...(t.state ? { state: t.state } : {}),
         ...(host.tokenBudget ? { tokenBudget: host.tokenBudget } : {}),
         ...(host.costBudgetMicros ? { costBudgetMicros: host.costBudgetMicros } : {}),
         ...(host.providerOptions ? { providerOptions: host.providerOptions } : {}),
       }, { parentRunId: host.runId, depth });
-      if (!res.accepted) throw new Error(`agentenkit: session not started: ${res.error}`);
+        if (!res.accepted) throw new Error(`agentenkit: session not started: ${res.error}`);
+      } catch (err) {
+        // It never ran: the main thread hears it failed, and no hidden thread
+        // is left behind.
+        await deps.kv.set(sessionDoneKey(runId), 'FAILED', { exSeconds: SESSION_KEY_TTL_SECONDS }).catch(() => false);
+        await publish(deps, t.threadId, 'SESSION_FAILED', {
+          toolCallId, threadId: thread.id, runId, name, parentRunId: host.runId,
+          state: 'failed', error: err instanceof Error ? err.message : String(err),
+        }, host.runId).catch(() => undefined);
+        await deps.storage.threads.delete(thread.id).catch(() => undefined);
+        await deps.kv.del(sessionThreadKey(thread.id)).catch(() => undefined);
+        throw err;
+      }
       const h: SessionHandle = { threadId: thread.id, runId, name, toolCallId, depth };
       await deps.kv.set(sessionCallKey(toolCallId), JSON.stringify(h), { exSeconds: SESSION_KEY_TTL_SECONDS }).catch((err) => {
         warn(deps, 'session handle not kept; a retried call may start a second one', { toolCallId, err });
       });
-      await publish(deps, t.threadId, 'SESSION_STARTED', {
-        toolCallId, threadId: thread.id, runId, name, agent: target.name, depth, parentRunId: host.runId,
-      }, host.runId);
+      host.started = true;
       markSessionCall(opts, h);
       return h;
     } catch (err) {
@@ -451,6 +475,10 @@ export async function sessionParked(deps: RuntimePorts, threadId: string, toolCa
 /** Tell the main thread a session ended, as a message: queued for its running
  *  run, or a new run when it has none. */
 async function reportSession(deps: RuntimePorts, link: SessionLink, res: SessionResult, lookup?: AgentLookup) {
+  // A main run the user stopped, or that failed, is not started again by a
+  // report: its sessions were stopped with it.
+  const parent = await deps.admin.runs.get(link.parentRunId).catch(() => null);
+  if (parent && (parent.state === 'CANCELLED' || parent.state === 'FAILED')) return;
   const won = await deps.kv.set(`${sessionDoneKey(link.runId)}:report`, '1', {
     exSeconds: SESSION_KEY_TTL_SECONDS, onlyIfNotExists: true,
   });
@@ -513,22 +541,33 @@ export function sessionOfPark(p: Pick<PendingHitl, 'reason' | 'arguments'>): Ses
 }
 
 /** Stop the session a park waits on, once the park's TTL ran out. Its result
- *  is "timed_out", not "cancelled": the done key is taken first, so the stop
- *  does not answer the park itself. */
-export async function timeOutSession(deps: RuntimePorts, h: SessionHandle, lookup?: AgentLookup): Promise<SessionResult> {
-  const res: SessionResult = {
-    threadId: h.threadId, runId: h.runId, state: 'timed_out', error: 'the session ran past its time limit and was stopped',
-  };
+ *  is "timed_out", unless it ended on its own just before. */
+export function timeOutSession(deps: RuntimePorts, h: SessionHandle, lookup?: AgentLookup): Promise<SessionResult> {
+  return endParkedSession(deps, h, 'timed_out', 'the session ran past its time limit and was stopped', lookup);
+}
+
+/** Stop the session a park waits on and say how it ended. The done key is
+ *  taken first, so the stop does not answer the park itself. A session that
+ *  ended on its own just before keeps its own result: its end holds the done
+ *  key, and its result follows in a moment. */
+export async function endParkedSession(
+  deps: RuntimePorts, h: SessionHandle, state: SessionState, error: string, lookup?: AgentLookup,
+): Promise<SessionResult> {
+  const res: SessionResult = { threadId: h.threadId, runId: h.runId, state, error };
   const won = await deps.kv.set(sessionDoneKey(h.runId), 'CANCELLED', { exSeconds: SESSION_KEY_TTL_SECONDS, onlyIfNotExists: true });
   if (!won) {
-    // It ended on its own just now: its own result stands.
-    const raw = await deps.kv.get(sessionResultKey(h.toolCallId));
-    if (raw) {
-      const own = JSON.parse(raw) as SessionResult;
-      if (own.state) return own;
+    // Wait a little for its result: finishSession writes it right after it
+    // takes the key.
+    for (let i = 0; i < 50; i++) {
+      const raw = await deps.kv.get(sessionResultKey(h.toolCallId));
+      if (raw) {
+        const own = JSON.parse(raw) as SessionResult;
+        if (own.state) return own;
+      }
+      await new Promise((r) => setTimeout(r, 20));
     }
   }
-  await stopSessionThread(deps, h.threadId, lookup).catch((err) => warn(deps, 'timed out session not stopped', { err }));
+  await stopSessionThread(deps, h.threadId, lookup).catch((err) => warn(deps, 'session not stopped', { err }));
   if (won) {
     const link = await loadSessionLink(deps, h.threadId);
     if (link) {
@@ -566,7 +605,7 @@ export async function afterRunEnds(
 /** The short list of a run's sessions the main agent sees each step. */
 export function sessionNote(list: SessionInfo[]): string {
   if (list.length === 0) return '';
-  let out = 'Your sessions (sub-threads you started; manage them with the manageSessions tool):\n';
+  let out = 'Your sessions (sub-threads you started; the manageSessions tool, when you have it, controls them):\n';
   for (const s of list) {
     out += `- ${s.name}: run ${s.runId}, ${s.state}`;
     if (s.approvals?.length) {
@@ -583,13 +622,15 @@ export function sessionNote(list: SessionInfo[]): string {
 export function withSessionNote(
   deps: RuntimePorts,
   threadId: string,
-  runId: string,
+  host: SessionHost,
   inner?: (threadId: string, state: AgentRunState, messages: any[]) => any[] | Promise<any[]>,
 ) {
   return async (tid: string, state: AgentRunState, messages: any[]) => {
     if (inner) messages = await inner(tid, state, messages);
+    // Read only once the run has sessions, so a run without any pays nothing.
+    if (!host.hadSessions && !host.started) return messages;
     try {
-      const note = sessionNote(await withLiveState(deps, await listSessions(deps, threadId, runId)));
+      const note = sessionNote(await withLiveState(deps, await listSessions(deps, threadId, host.runId)));
       return note ? [...messages, { role: 'system', content: note }] : messages;
     } catch (err) {
       warn(deps, 'session list not read for the prompt', { threadId, err });

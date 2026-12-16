@@ -1110,9 +1110,14 @@ func Execute(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 		return "", err
 	}
 	prepareStep := agent.Args.PrepareStep
-	if len(ownSessions) > 0 && runID != "" {
-		rawTools = append(rawTools, manageSessionsTool(deps, threadID, sessions, input.State))
-		prepareStep = withSessionNote(deps, threadID, runID, prepareStep)
+	if runID != "" {
+		sessions.hadSessions = len(ownSessions) > 0
+		// The note is read only once the run has sessions, so a run without
+		// any pays nothing for it.
+		prepareStep = withSessionNote(deps, threadID, sessions, prepareStep)
+		if sessions.hadSessions {
+			rawTools = append(rawTools, manageSessionsTool(deps, threadID, sessions, input.State))
+		}
 	}
 	// The main agent's own toolset: nothing is waiting on its parks (§2.7).
 	// Every tool also sees the run's state (§2.10) and can publish its own

@@ -43,7 +43,7 @@ import { isPermanentError } from './permanent.js';
 import { runLoop, seedRunLedger, Steering, type LoopOutcome } from './loop.js';
 import {
   agentLookup, hostLookup, keepTools, listSessions, loadSessionLink, manageSessionsTool, sessionOfPark,
-  stopSessionThread, timeOutSession, withSessionNote, type SessionHost,
+  endParkedSession, timeOutSession, withSessionNote, type SessionHost,
 } from './session.js';
 import { enqueueJob, Lease, parseLockValue, runLockKey, RunLockLostError } from './lease.js';
 import { activeSegment, closeLostSegment, openSegment, type SegmentStream } from './segment.js';
@@ -218,13 +218,15 @@ async function detachPark(deps: RuntimePorts, threadId: string, p: PendingHitl, 
  *  denied, any other park cancelled, and a late answer then finds nothing to
  *  answer. */
 async function skipPark(deps: RuntimePorts, threadId: string, p: PendingHitl): Promise<void> {
-  // Nothing waits on a skipped session any more: it is stopped.
-  const skipped = sessionOfPark(p);
-  if (skipped) await stopSessionThread(deps, skipped.threadId).catch(() => undefined);
   const reason = 'the user sent a new message';
   const cancelled = { cancelled: true, reason };
   await closePark(deps, threadId, p, isApprovalPark(p) ? { denied: true, reason } : cancelled, cancelled);
   await publish(deps, threadId, 'INPUT_EXPIRED', { toolCallId: p.toolCallId, reason: 'steered' });
+  // Nothing waits on a skipped session any more: it is stopped, once its park
+  // is closed, so its end cannot answer the park too. No agent is at hand
+  // here; the stopped run is settled by the late-settle sweep.
+  const skipped = sessionOfPark(p);
+  if (skipped) await endParkedSession(deps, skipped, 'cancelled', reason);
   // The skip marker stays in the answer's key until it lapses: a late answer
   // meets it and is refused.
   await deps.queue.cancel(expiryJobKey(p.toolCallId)).catch((err) => {
@@ -862,8 +864,8 @@ export async function execute(
         ...(input.costBudgetMicros ? { costBudgetMicros: input.costBudgetMicros } : {}),
         ...(input.providerOptions ? { providerOptions: input.providerOptions } : {}),
       };
-      const hasSessions = !!runId && (await listSessions(deps, threadId, runId)).length > 0;
-      if (hasSessions) rawTools.manageSessions = manageSessionsTool(deps, threadId, sessions, input.state);
+      sessions.hadSessions = !!runId && (await listSessions(deps, threadId, runId)).length > 0;
+      if (sessions.hadSessions) rawTools.manageSessions = manageSessionsTool(deps, threadId, sessions, input.state);
       // The main agent's own toolset: nothing is waiting on its parks (§2.7).
       // Every tool also sees the run's state (§2.10).
       // Every tool also sees the run's state (§2.10) and can publish its own
@@ -1014,7 +1016,7 @@ export async function execute(
               providerOptions,
               tokenBudget,
               systemFn: userArgs.systemFn,
-              prepareStep: hasSessions ? withSessionNote(deps, threadId, runId!, userArgs.prepareStep) : userArgs.prepareStep,
+              prepareStep: runId ? withSessionNote(deps, threadId, sessions, userArgs.prepareStep) : userArgs.prepareStep,
               state: input.state ?? {},
               costBudgetMicros: costBudget,
               billingRunId,

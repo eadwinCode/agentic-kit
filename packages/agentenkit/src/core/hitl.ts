@@ -412,7 +412,8 @@ export async function parkForApproval(deps: RuntimePorts, i: ParkInput): Promise
         'park expiry not scheduled; reclamation covers the thread', { threadId: i.threadId, toolCallId: i.toolCallId, err },
       );
     }
-  }  // A session that ended before this park was written left its result.
+  }
+  // A session that ended before this park was written left its result.
   if (i.reason === REASON_SESSION) await sessionParked(deps, i.threadId, i.toolCallId);
 }
 
