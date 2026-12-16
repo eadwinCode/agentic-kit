@@ -88,6 +88,28 @@ describe('images in the prompt (§2.6)', () => {
     expect(contentTokens(prompt)).toBeLessThanOrEqual(IMAGE_TOKEN_ESTIMATE + 50); // the prompt is counted the same way
   });
 
+  it('a park result is not a user turn', () => {
+    const history = [
+      { id: '1', role: 'user', content: userContent('check this', [{ url: 'https://cdn.example/cat.png' }]) },
+      { id: '2', role: 'assistant', content: 'working on it' },
+      {
+        id: '3', role: 'user',
+        content: [{ type: 'park-result', toolCallId: 'p1', toolName: 'render', status: 'finished', result: 'done' }],
+      },
+    ];
+    expect(trimOldImages(history, 1)).toBe(history); // the user's latest image stays while a job reports back
+  });
+
+  it('a summary keeping a data image counts it as one image', () => {
+    const data = `data:image/png;base64,${'A'.repeat(400_000)}`;
+    const userTurn = userContent('make it like this', [{ url: data }]);
+    const tokens = historyTokens([
+      { content: { type: 'CONTEXT_SUMMARY', text: 'the story so far', coversUpTo: '1', userTurn } },
+    ]);
+    expect(tokens).toBeGreaterThanOrEqual(IMAGE_TOKEN_ESTIMATE);
+    expect(tokens).toBeLessThanOrEqual(IMAGE_TOKEN_ESTIMATE + 100);
+  });
+
   it('a negative keep image turns is refused', () => {
     expect(() => resolveConfig({ keepImageTurns: -1 })).toThrow();
     expect(resolveConfig().keepImageTurns).toBe(0); // off by default

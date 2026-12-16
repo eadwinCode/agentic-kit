@@ -102,6 +102,28 @@ func TestImages_AnImageCountsAsTheFixedEstimateNotItsLength(t *testing.T) {
 	}
 }
 
+func TestImages_AParkResultIsNotAUserTurn(t *testing.T) {
+	history := []ports.MessageDTO{
+		{ID: "1", Role: ports.RoleUser, Content: core.UserContent("check this", []ports.Attachment{{URL: "https://cdn.example/cat.png"}})},
+		{ID: "2", Role: ports.RoleAssistant, Content: core.TextContent("working on it")},
+		{ID: "3", Role: ports.RoleUser, Content: []byte(`[{"type":"park-result","toolCallId":"p1","toolName":"render","status":"finished","result":"done"}]`)},
+	}
+	trimmed := core.TrimOldImages(history, 1)
+	if string(trimmed[0].Content) != string(history[0].Content) {
+		t.Fatalf("the user's latest image stays while a job reports back: %s", trimmed[0].Content)
+	}
+}
+
+func TestImages_ASummaryKeepingADataImageCountsItAsOneImage(t *testing.T) {
+	data := "data:image/png;base64," + strings.Repeat("A", 400_000)
+	turn := core.UserContent("make it like this", []ports.Attachment{{URL: data}})
+	summary := []byte(`{"type":"CONTEXT_SUMMARY","text":"the story so far","coversUpTo":"1","userTurn":` + string(turn) + `}`)
+	tokens := core.HistoryTokens([]ports.MessageDTO{{Role: ports.RoleSystem, Content: summary}})
+	if tokens < core.ImageTokenEstimate || tokens > core.ImageTokenEstimate+100 {
+		t.Fatalf("the kept turn's image counts as one image, got %d", tokens)
+	}
+}
+
 func TestImages_ANegativeKeepImageTurnsIsRefused(t *testing.T) {
 	if _, err := ports.ResolveConfig(&agentenkit.AgentConfig{KeepImageTurns: -1}); err == nil {
 		t.Fatal("a negative KeepImageTurns is refused")

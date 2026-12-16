@@ -615,7 +615,7 @@ export async function runLoop(
         stepsRun + 1,
         partial.text,
         input.abortSignal.aborted || steered() ? 'aborted' : 'error',
-        lastInput || contentTokens(input.messages),
+        lastInput || contentTokens(prompt),
       );
       if (cut.totalTokens > 0) {
         const priced = await ledger.record(deps, threadId, cut);
@@ -636,7 +636,7 @@ export async function runLoop(
     if (limit.expired && !step.finished && !input.abortSignal.aborted && !steered()) {
       // The step's own deadline cut the stream: billed like any cut call,
       // then a failure for the retry policy.
-      const cut = unfinishedUsage(input, stepsRun + 1, partial.text, 'error', lastInput || contentTokens(input.messages));
+      const cut = unfinishedUsage(input, stepsRun + 1, partial.text, 'error', lastInput || contentTokens(prompt));
       if (cut.totalTokens > 0) {
         const priced = await ledger.record(deps, threadId, cut);
         addAttribution(attribution, priced);
@@ -653,7 +653,7 @@ export async function runLoop(
         stepsRun + 1,
         partial.text,
         input.abortSignal.aborted || steered() ? 'aborted' : 'error',
-        lastInput || contentTokens(input.messages),
+        lastInput || contentTokens(prompt),
       );
       if (cut.totalTokens > 0) {
         const priced = await ledger.record(deps, threadId, cut);

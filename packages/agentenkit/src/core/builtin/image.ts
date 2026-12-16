@@ -8,6 +8,9 @@ export interface ViewImageOptions {
 
 const HTTP = /^https?:\/\//i;
 const failed = (error: string) => ({ error });
+/** How many attached images a refusal names, the latest ones, so a long
+ *  thread does not make a long result. */
+const MAX_LISTED_IMAGES = 10;
 
 /** Opens one image for the model's next step. Its result names the image;
  *  the loop puts the image itself in the next prompt (see withViewedImages),
@@ -25,7 +28,11 @@ export async function runViewImage(
   if (!allowed) {
     return failed(
       `view_image can only open an image the user attached in this conversation, by its exact link; ${url} is not one.` +
-        (shared.length > 0 ? ` The user attached: ${shared.join(', ')}` : ' The user has attached none.'),
+        (shared.length > MAX_LISTED_IMAGES
+          ? ` The latest ${MAX_LISTED_IMAGES} the user attached: ${shared.slice(-MAX_LISTED_IMAGES).join(', ')}`
+          : shared.length > 0
+            ? ` The user attached: ${shared.join(', ')}`
+            : ' The user has attached none.'),
     );
   }
   return { ok: true, viewing: url };

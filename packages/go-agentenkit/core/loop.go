@@ -767,7 +767,7 @@ func RunLoop(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 			if lastInput == 0 {
 				// Nothing finished on this run yet, so estimate the prompt that
 				// was certainly sent rather than billing the call as free.
-				lastInput = EstimateMessages(messages)
+				lastInput = EstimateMessages(prompt)
 			}
 			if u := unfinishedUsage(input, out.Steps+1, step, outcome, lastInput); u.TotalTokens() > 0 {
 				u = ledger.Record(ctx, deps, threadID, u)

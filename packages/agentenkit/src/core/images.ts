@@ -1,4 +1,4 @@
-import { summaryOf } from './messages.js';
+import { summaryOf, summaryUserTurn } from './messages.js';
 
 /** What one image is counted as in the token estimate (§2.6), whatever its
  *  URL or data. Providers bill an image by its pixels, not by its link: about
@@ -13,6 +13,15 @@ interface ImagePart {
 
 const isImagePart = (p: unknown): p is ImagePart =>
   !!p && typeof p === 'object' && (p as { type?: unknown }).type === 'image';
+
+/** Whether a stored message is something a person sent. A summary is not,
+ *  and neither is a detached park's result, which is stored on a user row but
+ *  is the platform reporting back. */
+function isUserTurn(m: { role: string; content: unknown }): boolean {
+  if (m.role !== 'user' || summaryOf(m)) return false;
+  if (!Array.isArray(m.content) || m.content.length === 0) return true;
+  return m.content.some((p) => (p as { type?: unknown } | null)?.type !== 'park-result');
+}
 
 /** The line an image left out of the prompt becomes. A data: URL is the
  *  image itself, so it is not repeated. The Go package writes the same. */
@@ -32,8 +41,7 @@ export function trimOldImages<T extends { role: string; content: unknown }>(hist
   let cut = -1;
   let seen = 0;
   for (let i = history.length - 1; i >= 0; i -= 1) {
-    const m = history[i]!;
-    if (m.role !== 'user' || summaryOf(m)) continue;
+    if (!isUserTurn(history[i]!)) continue;
     seen += 1;
     if (seen === keepTurns) {
       cut = i;
@@ -78,8 +86,9 @@ function viewedImage(part: { type?: unknown; toolName?: unknown; result?: unknow
 
 /** The prompt with the images view_image opened in the latest step added as
  *  one user turn at the end. Only the results after the last assistant turn
- *  count, so each image shows on one step and is gone from the next. The
- *  added turn is never stored. */
+ *  count, so each image shows on one model call and is gone from the next. A
+ *  run that stopped before that call shows it on the first call of the next
+ *  run. The added turn is never stored. */
 export function withViewedImages<T extends { role: string; content: unknown }>(messages: T[]): T[] {
   let start = messages.length;
   while (start > 0 && messages[start - 1]!.role !== 'assistant') start -= 1;
@@ -107,10 +116,15 @@ function imageParts(value: unknown): ImagePart[] {
 
 /** The token estimate with each image counted as IMAGE_TOKEN_ESTIMATE rather
  *  than the length of its URL or data. Takes one turn's content or a list of
- *  prompt messages. */
+ *  prompt messages. A summary's kept user turn is counted the same way. */
 export function contentTokens(value: unknown): number {
-  const images = imageParts(value);
   const json = JSON.stringify(value) ?? '';
+  const turn = summaryUserTurn({ content: value });
+  if (turn !== undefined) {
+    const rest = Math.max(json.length - (JSON.stringify(turn) ?? '').length, 0);
+    return Math.ceil(rest / 4) + contentTokens(turn);
+  }
+  const images = imageParts(value);
   if (images.length === 0) return Math.ceil(json.length / 4);
   const imageUnits = images.reduce((sum, p) => sum + (typeof p.image === 'string' ? p.image.length : 0), 0);
   return Math.ceil(Math.max(json.length - imageUnits, 0) / 4) + images.length * IMAGE_TOKEN_ESTIMATE;

@@ -82,7 +82,8 @@ user's attachment stays in the history for good. With `keepImageTurns: 1`,
 only the images of the latest user turn go to the model; each older one goes
 as a line of text with its link, "[An image from an earlier turn, not shown
 again: https://…]". A `data:` URL is the image itself, so its line leaves the
-data out. Only the prompt changes: the stored turns, and what clients show,
+data out. A detached job's result, stored on a user row, does not count as a
+user turn. Only the prompt changes: the stored turns, and what clients show,
 keep their images.
 
 ```ts
@@ -91,8 +92,9 @@ config: { keepImageTurns: 1 } // Go: AgentConfig{KeepImageTurns: 1}
 
 Give the agent the built-in `view_image` tool so it can look at an older image
 again when it needs to. It takes the link from the line, and the image is shown
-on the model's next step only, as a user turn added to that one prompt and
-never stored. It opens images a user attached anywhere in the thread; `allow`
+on the model's next call only, as a user turn added to that one prompt and
+never stored. If the run stops before that call, the image shows on the first
+call of the next run. It opens images a user attached anywhere in the thread; `allow`
 (Go: `ViewImageOptions.Allow`) can open other links your app vouches for, such
 as images it made. Leave it out for a model that cannot read images.
 

@@ -28,7 +28,7 @@ func TrimOldImages(history []ports.MessageDTO, keepTurns int) []ports.MessageDTO
 	}
 	cut, seen := -1, 0
 	for i := len(history) - 1; i >= 0; i-- {
-		if _, isSummary := summaryOf(history[i]); isSummary || history[i].Role != ports.RoleUser {
+		if !isUserTurn(history[i]) {
 			continue
 		}
 		if seen++; seen == keepTurns {
@@ -51,6 +51,22 @@ func TrimOldImages(history []ports.MessageDTO, keepTurns int) []ports.MessageDTO
 		return history
 	}
 	return out
+}
+
+// isUserTurn reports whether a stored message is something a person sent.
+// A summary is not, and neither is a detached park's result, which is
+// stored on a user row but is the platform reporting back.
+func isUserTurn(m ports.MessageDTO) bool {
+	if _, isSummary := summaryOf(m); isSummary || m.Role != ports.RoleUser {
+		return false
+	}
+	parts := ParseContent(m.Content)
+	for _, p := range parts {
+		if p.Type != "park-result" {
+			return true
+		}
+	}
+	return len(parts) == 0
 }
 
 // ImagePlaceholder is the line an image left out of the prompt becomes. A
@@ -101,10 +117,14 @@ func withoutImages(content json.RawMessage) (json.RawMessage, bool) {
 
 // contentTokens is the estimate for one stored turn: its JSON as text,
 // except that each image counts ImageTokenEstimate rather than the length
-// of its URL or data.
+// of its URL or data. A summary's kept user turn is counted the same way.
 func contentTokens(content json.RawMessage) int {
 	if !bytes.Contains(content, []byte(`"image"`)) {
 		return estimateTokens(content)
+	}
+	if turn := summaryUserTurnContent(ports.MessageDTO{Content: content}); turn != nil {
+		rest := max(utf16Units(string(content))-utf16Units(string(turn)), 0)
+		return (rest+3)/4 + contentTokens(turn)
 	}
 	images, imageUnits := 0, 0
 	for _, p := range ParseContent(content) {
