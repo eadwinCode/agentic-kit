@@ -244,11 +244,19 @@ export class RunLedger {
   tokensUsed = 0;
   costMicros = 0;
   currency: string | undefined;
+  /** When set, the thread every row is stored on: a session's rows go on the
+   *  main thread, with the session's run id as their agent id, so the main
+   *  run's caps and bill include them. */
+  billTo?: { threadId: string; agentId: string; agentName: string };
 
   /** Price one call, store its row and book it (§4). A run is priced in one
    *  currency: a call priced in another is stored unpriced, with an error
    *  logged, rather than mixed into a bill that cannot add it up. */
   async record(deps: RuntimePorts, threadId: string, usage: NewUsage): Promise<NewUsage> {
+    if (this.billTo) {
+      threadId = this.billTo.threadId;
+      if (!usage.agentId) usage = { ...usage, agentId: this.billTo.agentId, agentName: this.billTo.agentName };
+    }
     const priced = await price(deps, usage);
     if (priced.cost) {
       this.currency ??= priced.cost.currency;

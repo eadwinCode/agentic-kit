@@ -310,6 +310,13 @@ An approval can also be closed by the user: a steer message in `interrupt`
 mode closes it as denied (`INPUT_EXPIRED` with `reason: "steered"`), and the
 run goes on with the message. See [Run steering](./steering.md).
 
+## Approvals inside a session
+
+A [session](./sessions.md) asks for approvals on its own thread, and they are
+answered there. `listSessions` on the main thread shows the session as
+`waiting`, with its open approvals. The main agent can also answer them with
+its `manageSessions` tool, which means the model, not a person, decides.
+
 ## Building the UI
 
 With [`use-agentenkit`](./react.md) it is two fields and a call:

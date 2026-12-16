@@ -592,8 +592,18 @@ export interface AgentConfig {
   subagentMaxConcurrent: number;
   /** AI-SDK step ceiling per subagent run (§2.7) — tighter than `maxSteps` */
   subagentMaxSteps: number;
-  /** Characters of a subagent result handed back to the parent (§2.7) */
+  /** Characters of a subagent result handed back to the parent (§2.7). A
+   *  session's result is capped the same way. */
   subagentResultCapChars: number;
+  /** How deep sessions go: a session started by a session is one level
+   *  deeper. Default 2. */
+  sessionMaxDepth: number;
+  /** The sessions one run has going at a time. Default 3. */
+  sessionMaxConcurrent: number;
+  /** How long a tool waits for a session when it sets no `ttlMs` of its own.
+   *  Past it the session is stopped and the tool gets "timed_out". Default
+   *  one hour. */
+  sessionTtlMs: number;
   /** Record payloads into the operational store (§2.9): the prompt and state a
    *  run was dispatched with, and the text and tool arguments/results each step
    *  produced. Off means timings and counts only.
@@ -824,6 +834,9 @@ export const DEFAULT_CONFIG: AgentConfig = {
   subagentMaxConcurrent: 3,
   subagentMaxSteps: 10,
   subagentResultCapChars: 8_000,
+  sessionMaxDepth: 2,
+  sessionMaxConcurrent: 3,
+  sessionTtlMs: 60 * 60_000,
   recordPayloads: true,
   payloadCapChars: 2_000,
   contextCeilingTokens: 265_000,

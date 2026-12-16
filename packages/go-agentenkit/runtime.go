@@ -145,8 +145,32 @@ func (c *AgentCore) BuiltinTools(names []string, opts BuiltinToolOptions) ([]Too
 
 // ListThreads lists threads most recent first. Takes the run state (§2.10)
 // so a tenant-scoped Storage can filter; a read has no dispatch ticket.
+//
+// Session threads (sub-threads a tool started, see StartSession) are left
+// out: reach them through their main thread with ListSessions.
 func (c *AgentCore) ListThreads(ctx context.Context, state AgentRunState) ([]ThreadDTO, error) {
-	return c.scope(state, "").Storage.Threads.List(ctx)
+	deps := c.scope(state, "")
+	all, err := deps.Storage.Threads.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := all[:0]
+	for _, t := range all {
+		sub, err := core.IsSessionThread(ctx, deps, t.ID)
+		if err != nil {
+			return nil, err
+		}
+		if !sub {
+			out = append(out, t)
+		}
+	}
+	return out, nil
+}
+
+// ListSessions lists the sessions started on a thread, oldest first, with
+// the approvals each one waits on. An empty runID lists every run's.
+func (c *AgentCore) ListSessions(ctx context.Context, threadID, runID string, state AgentRunState) ([]SessionInfo, error) {
+	return core.ListAllSessions(ctx, c.scope(state, ""), threadID, runID)
 }
 
 // DeleteThread deletes a thread and everything that follows it (§3.2).

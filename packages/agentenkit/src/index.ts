@@ -134,6 +134,22 @@ export { countTokens, sumUsage, emptyTotals, UsageMerger, type UsageGroup } from
 export * as pricing from './pricing.js';
 export type { ModelPrice, PriceTable, ReceiptReader, ToolPrice, ToolPriceTable } from './pricing.js';
 export {
+  startSession,
+  parkOnSession,
+  sessionResultOf,
+  listSessions,
+  listAllSessions,
+  isSessionThread,
+  REASON_SESSION,
+  type SessionRequest,
+  type SessionHandle,
+  type SessionResult,
+  type SessionState,
+  type SessionInfo,
+  type ParkOnSessionOptions,
+} from './core/session.js';
+export { spawnSubagent, toolRunOf, type ToolRun } from './core/builtin/run.js';
+export {
   respond,
   parkForApproval,
   parkForInput,

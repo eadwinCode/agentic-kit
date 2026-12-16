@@ -10,6 +10,9 @@ That one decision buys everything else: a subagent can use tools, can park for a
 human, can be resumed after an approval, and shows up in the operational store
 next to every other run. Nothing had to be built twice.
 
+> To start a subagent from your own tool code, or to run an agent on its own
+> thread that a tool waits for, see [Sessions](./sessions.md).
+
 ## Turning it on
 
 Delegation is opt-in:

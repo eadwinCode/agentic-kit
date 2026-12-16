@@ -7,6 +7,7 @@ import { currentRunId } from './keys.js';
 import type { RegisteredAgent } from './agent.js';
 import { Lease } from './lease.js';
 import { settleEndedRun } from './settle.js';
+import { finishSession, stopChildSessions } from './session.js';
 
 export interface StopOptions {
   /** Resolves the registered agent a run belongs to, by the name on its
@@ -46,6 +47,10 @@ export async function stop(deps: RuntimePorts, threadId: string, opts: StopOptio
   if (runId) {
     await recordStoppedRun(deps, runId, endedAt);
     if (opts.agent) await settleAfterStop(deps, opts.agent, threadId, runId);
+    // A stopped run's sessions stop with it, and a stopped session tells its
+    // main thread at once.
+    await stopChildSessions(deps, threadId, runId, opts.agent);
+    await finishSession(deps, threadId, runId, 'CANCELLED', undefined, opts.agent);
   }
   await publish(deps, threadId, 'STATE_CHANGE', {
     state: 'CANCELLED', stopReason: 'cancelled', runId, endedAt,

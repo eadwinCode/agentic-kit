@@ -125,6 +125,7 @@ Common stream events (the shapes follow [AG-UI](https://docs.ag-ui.com)):
 | `MESSAGE_APPENDED` | A message was saved |
 | `INPUT_REQUIRED` | A tool is waiting for a human |
 | `SUBAGENT_STARTED` / `SUBAGENT_EVENT` / `SUBAGENT_FINISHED` | Nested run activity |
+| `SESSION_STARTED` / `SESSION_COMPLETED` / `SESSION_FAILED` | A [session](./sessions.md) on its own sub-thread (stored on the main thread) |
 | `CUSTOM` | Your own event, `{ name, value }` |
 | `RUN_FINISHED` / `RUN_ERROR` | The segment ended; always the last item |
 

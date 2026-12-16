@@ -614,7 +614,7 @@ func startFromInbox(ctx context.Context, deps ports.RuntimePorts, agent *Registe
 		ThreadID: input.ThreadID, Model: input.Model, State: input.State, TokenBudget: input.TokenBudget,
 		CostBudgetMicros: input.CostBudgetMicros, ProviderOptions: input.ProviderOptions,
 		MaxSteps: input.MaxSteps, PartitionKey: input.PartitionKey,
-	}, true)
+	}, runOptions{fromInbox: true})
 	if err != nil || res.Accepted || res.Reason == ports.RefusedActiveRun {
 		return err
 	}

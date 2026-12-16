@@ -41,6 +41,8 @@ var RecordEventTypes = map[string]bool{
 	"PARK_DETACHED": true, "PARK_RESULT_QUEUED": true, "PARK_RESULT_DELIVERED": true,
 	// Approval modes: a thread's mode, and what ran without a person.
 	"APPROVAL_MODE_SET": true, "TOOL_AUTO_APPROVED": true,
+	// Sessions: a sub-thread's link, and its start and end on the main thread.
+	"SESSION_LINK": true, "SESSION_STARTED": true, "SESSION_COMPLETED": true, "SESSION_FAILED": true,
 }
 
 // runOf is the run an entry belongs to: the one its payload names, as

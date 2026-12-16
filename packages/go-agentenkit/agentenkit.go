@@ -321,6 +321,14 @@ type (
 	ToolRun       = core.ToolRun
 	ThreadSandbox = core.ThreadSandbox
 
+	SubagentRequest      = core.SubagentRequest
+	SessionRequest       = core.SessionRequest
+	SessionHandle        = core.SessionHandle
+	SessionResult        = core.SessionResult
+	SessionInfo          = core.SessionInfo
+	SessionApproval      = core.SessionApproval
+	ParkOnSessionOptions = core.ParkOnSessionOptions
+
 	BuiltinToolOptions    = core.BuiltinToolOptions
 	BuiltinToolDefinition = core.BuiltinToolDefinition
 	WebSearchOptions      = core.WebSearchOptions
@@ -409,6 +417,8 @@ var (
 	Respond           = core.Respond
 	ParkForApproval   = core.ParkForApproval
 	ParkForInput      = core.ParkForInput
+	ParkOnSession     = core.ParkOnSession
+	SessionResultFrom = core.SessionResultFrom
 	AsParkRequest     = core.AsParkRequest
 	LoadPendingHitl   = core.LoadPendingHitl
 	LoadOpenHitls     = core.LoadOpenHitls

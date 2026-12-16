@@ -386,6 +386,9 @@ func ParkForApproval(ctx context.Context, deps ports.RuntimePorts, i ParkInput) 
 		reason = ReasonApproval
 	}
 	ttl := i.TTL
+	if ttl <= 0 && reason == ReasonSession {
+		ttl = deps.Config.SessionTTL
+	}
 	if ttl <= 0 {
 		ttl = deps.Config.HITLTTL
 	}
@@ -423,6 +426,10 @@ func ParkForApproval(ctx context.Context, deps ports.RuntimePorts, i ParkInput) 
 		MaxSteps: i.Resume.MaxSteps,
 	}, &ports.EnqueueOptions{Delay: ttl + deps.Config.ReclaimGrace, Key: expiryJobKey(i.ToolCallID), Priority: ports.PriorityLow}); err != nil && !errors.Is(err, ports.ErrDuplicateJob) {
 		Logger(deps).Warn("park expiry not scheduled; reclamation covers the thread", "thread", i.ThreadID, "toolCall", i.ToolCallID, "err", err)
+	}
+	// A session that ended before this park was written left its result.
+	if reason == ReasonSession {
+		sessionParked(ctx, deps, i.ThreadID, i.ToolCallID)
 	}
 	return nil
 }

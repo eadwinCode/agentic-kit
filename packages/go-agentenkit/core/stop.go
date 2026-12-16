@@ -67,6 +67,10 @@ func StopRun(ctx context.Context, deps ports.RuntimePorts, threadID string, opts
 		if opts.Agent != nil {
 			settleAfterStop(ctx, deps, opts.Agent, threadID, runID)
 		}
+		// A stopped run's sessions stop with it, and a stopped session tells
+		// its main thread at once.
+		stopChildSessions(ctx, deps, threadID, runID, opts.Agent)
+		finishSession(ctx, deps, threadID, runID, ports.StateCancelled, "", opts.Agent)
 	}
 	if _, err := Publish(ctx, deps, threadID, "STATE_CHANGE", map[string]any{
 		"state": ports.StateCancelled, "stopReason": "cancelled", "runId": runID, "endedAt": endedAt,

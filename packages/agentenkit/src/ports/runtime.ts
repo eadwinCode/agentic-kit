@@ -624,6 +624,14 @@ export interface AgentCore {
    *  ticket to carry it on. */
   listThreads(state?: AgentRunState): Promise<ThreadDTO[]>;
 
+  /** The sessions started on a thread, oldest first, with the approvals each
+   *  one waits on. Absent `runId` lists every run's. */
+  listSessions(
+    threadId: string,
+    runId?: string,
+    state?: AgentRunState,
+  ): Promise<import('../core/session.js').SessionInfo[]>;
+
   /** One call for UIs / history routes: thread + messages + recent events. */
   getThreadSnapshot(threadId: string, state?: AgentRunState): Promise<ThreadSnapshot | null>;
 

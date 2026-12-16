@@ -101,6 +101,23 @@ func settleVerdict(ctx, genCtx context.Context, deps ports.RuntimePorts, threadI
 		return nil, false, err
 	}
 	if _, marked := steerMarker(raw); !found || marked {
+		// A park on a session that ran out of time: the session is stopped,
+		// and the tool runs again with "timed_out", so it can finish its
+		// own work.
+		if h, ok := sessionOfPark(pending); ok && !found {
+			payload := MarshalPayload(HitlResponse{Approved: true, Payload: timeOutSession(ctx, deps, h, toolRun.sessions.lookup)})
+			written, err := deps.Kv.Set(ctx, HitlKey(pending.ToolCallID), string(payload), ports.SetOptions{Expiry: time.Hour, OnlyIfNotExists: true})
+			if err != nil {
+				return nil, false, err
+			}
+			if !written {
+				// The session's own answer got there first.
+				return settleVerdict(ctx, genCtx, deps, threadID, pending, target, state, toolRun)
+			}
+			res, _ := SessionResultFromPayload(payload)
+			result, err := runApprovedCall(ctx, genCtx, deps, threadID, pending, MarshalPayload(res), target, state, toolRun)
+			return result, false, err
+		}
 		// No answer: a steer marker only held the key.
 		return MarshalPayload(map[string]any{"responded": false, "cancelled": true, "reason": "timeout"}), true, nil
 	}
@@ -398,11 +415,14 @@ func settleRun(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAg
 	if !claimed {
 		rec, err := deps.Admin.Runs().Get(ctx, info.RunID)
 		if err == nil && rec == nil {
-			return true, hook() // no record to claim: settled unclaimed
+			hookErr := hook() // no record to claim: settled unclaimed
+			afterRunEnds(ctx, deps, agent, info, hookErr)
+			return true, hookErr
 		}
 		return false, nil // settled already, or being settled by someone else
 	}
 	hookErr := hook()
+	afterRunEnds(ctx, deps, agent, info, hookErr)
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
 			time.Sleep(time.Duration(attempt) * 200 * time.Millisecond)
@@ -989,7 +1009,22 @@ func Execute(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 	// same caps the main agent is checked against (§2.7), and it starts from
 	// what the run spent before a park or a retry, so no segment gets a
 	// fresh budget.
-	ledger := SeedRunLedger(ctx, deps, threadID, runID)
+	// A session's spend is booked on the main run (see session.go), so its
+	// caps count the main run's spend and every other session's too.
+	link, err := loadSessionLink(ctx, deps, threadID)
+	if err != nil {
+		return "", err
+	}
+	billingRunID := runID
+	var ledger *RunLedger
+	if link != nil && link.RunID == runID {
+		billingRunID = link.BillingRunID
+		ledger = SeedRunLedger(ctx, deps, link.BillingThreadID, link.BillingRunID)
+		ledger.billTo(link.BillingThreadID, runID, link.Name)
+	} else {
+		link = nil
+		ledger = SeedRunLedger(ctx, deps, threadID, runID)
+	}
 
 	// Pickup (§2.8): the run has a worker now. A QUEUED thread becomes
 	// RUNNING on every home, its record takes the moment work started, and
@@ -1051,19 +1086,39 @@ func Execute(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 			// Made per run: the cap is this run's, never shared with others.
 			Slots: NewRunSlots(deps.Config.SubagentMaxConcurrent),
 			Sub:   *agent.Spec.Subagents, Agent: agent, Ledger: ledger, Resume: resume,
-			TokenBudget: tokenBudget, CostBudgetMicros: costBudget, BillingRunID: runID,
+			TokenBudget: tokenBudget, CostBudgetMicros: costBudget, BillingRunID: billingRunID,
 			ProviderOptions: providerOptions, Aborted: aborted, Fenced: lease.Lost, Parks: parks, State: input.State,
 		}
 	}
-	rawTools := slices.Clone(withDefaultTools(agent.Args.Tools, nil))
+	agentTools := agent.Args.Tools
+	if link != nil && link.Tools != nil {
+		agentTools = keepTools(agentTools, link.Tools)
+	}
+	rawTools := slices.Clone(withDefaultTools(agentTools, nil))
 	if subCtx != nil {
 		rawTools = append(rawTools, SpawnSubagentTool(subCtx))
+	}
+	// Sessions: the tools start them through their ToolRun. Once the run has
+	// any, the main agent also gets manageSessions and a note in its prompt.
+	sessions := &sessionHost{
+		agent: agent, runID: runID, model: input.Model, tokenBudget: input.TokenBudget,
+		costBudgetMicros: input.CostBudgetMicros, providerOptions: input.ProviderOptions,
+		maxSteps: input.MaxSteps, link: link,
+	}
+	ownSessions, err := ListSessions(ctx, deps, threadID, runID)
+	if err != nil {
+		return "", err
+	}
+	prepareStep := agent.Args.PrepareStep
+	if len(ownSessions) > 0 && runID != "" {
+		rawTools = append(rawTools, manageSessionsTool(deps, threadID, sessions, input.State))
+		prepareStep = withSessionNote(deps, threadID, runID, prepareStep)
 	}
 	// The main agent's own toolset: nothing is waiting on its parks (§2.7).
 	// Every tool also sees the run's state (§2.10) and can publish its own
 	// events on the thread.
 	// ...and the run it is part of: its ports, its ledger, its ids.
-	toolRun := ToolRun{Deps: deps, ThreadID: threadID, RunID: runID, AgentName: agent.Name, Ledger: ledger, State: input.State}
+	toolRun := ToolRun{Deps: deps, ThreadID: threadID, RunID: runID, AgentName: agent.Name, Ledger: ledger, State: input.State, billRunID: billingRunID, sessions: sessions, sub: subCtx}
 	tools := WithToolRun(WithRunState(WithPublishEvent(deps, threadID, WithHitl(deps, threadID, rawTools, HitlCtx{Resume: resume, Parks: parks})), input.State), toolRun)
 
 	// takeFromInbox moves what waits in the inbox into the history (see
@@ -1204,8 +1259,8 @@ func Execute(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 				DropParks:   func() { parks.take() },
 				TakeInbox:   takeFromInbox, Steering: steering,
 				ProviderOptions: providerOptions, TokenBudget: tokenBudget,
-				SystemFn: agent.Args.SystemFn, PrepareStep: agent.Args.PrepareStep, State: input.State,
-				CostBudgetMicros: costBudget, BillingRunID: runID,
+				SystemFn: agent.Args.SystemFn, PrepareStep: prepareStep, State: input.State,
+				CostBudgetMicros: costBudget, BillingRunID: billingRunID,
 				ModelKey: input.Model, ModelID: model.WireID(input.Model), AgentName: agent.Name,
 				CacheSystemPrompt: deps.Config.PromptCaching,
 				// One canonical path for every client: durable log + live bus (§2.1,

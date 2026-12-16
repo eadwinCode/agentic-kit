@@ -62,6 +62,7 @@ export default defineConfig({
           { text: 'Human in the loop', link: '/human-in-the-loop' },
           { text: 'Run steering', link: '/steering' },
           { text: 'Subagents', link: '/subagents' },
+          { text: 'Sessions', link: '/sessions' },
           { text: 'Context and tokens', link: '/context-and-tokens' },
           { text: 'Cost and pricing', link: '/cost-and-pricing' },
           { text: 'Provider options', link: '/provider-options' },

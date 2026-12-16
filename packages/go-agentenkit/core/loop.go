@@ -346,6 +346,20 @@ type RunLedger struct {
 	tokensUsed int
 	costMicros int64
 	currency   string
+	// billThreadID, when set, is the thread every row is stored on: a
+	// session's rows go on the main thread, under the session's run id as
+	// their agent id, so the main run's caps and bill include them.
+	billThreadID  string
+	billAgentID   string
+	billAgentName string
+}
+
+// billTo sends every row this ledger records to another thread, tagged with
+// agentID where a row has none.
+func (l *RunLedger) billTo(threadID, agentID, agentName string) {
+	l.mu.Lock()
+	l.billThreadID, l.billAgentID, l.billAgentName = threadID, agentID, agentName
+	l.mu.Unlock()
 }
 
 // SeedRunLedger starts a ledger from the run's usage rows (§4). A failed
@@ -390,6 +404,16 @@ func (l *RunLedger) Spent() (int64, string) {
 // in one currency: a call priced in another is stored unpriced, with an
 // error logged, rather than mixed into a bill that cannot add it up.
 func (l *RunLedger) Record(ctx context.Context, deps ports.RuntimePorts, threadID string, u ports.NewUsage) ports.NewUsage {
+	if l != nil {
+		l.mu.Lock()
+		if l.billThreadID != "" {
+			threadID = l.billThreadID
+			if u.AgentID == "" {
+				u.AgentID, u.AgentName = l.billAgentID, l.billAgentName
+			}
+		}
+		l.mu.Unlock()
+	}
 	u = price(ctx, deps, u)
 	if l != nil && u.Cost != nil {
 		l.mu.Lock()

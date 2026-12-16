@@ -38,6 +38,9 @@ type RegisteredAgent struct {
 	Kind ports.AgentKind
 	Spec SpecDefaults
 	Args AgentArgs
+	// lookup finds the agents registered beside this one, by name: a
+	// session may run another agent. Nil outside a runtime.
+	lookup func(name string) *RegisteredAgent
 }
 
 // ScopeFn resolves the ports for one call, binding that call's state to
@@ -58,7 +61,10 @@ type Handle struct {
 // name. Stop needs it: the run it ends may belong to any of them, and the
 // settle hook that closes that run's books is that agent's (§5.6). Without
 // one, a stop settles only this handle's own runs.
-func (h *Handle) Registry(lookup func(name string) *RegisteredAgent) { h.lookup = lookup }
+func (h *Handle) Registry(lookup func(name string) *RegisteredAgent) {
+	h.lookup = lookup
+	h.agent.lookup = lookup
+}
 
 // resolveAgent is the run record's agent name back to its registration.
 func (h *Handle) resolveAgent(name string) *RegisteredAgent {
