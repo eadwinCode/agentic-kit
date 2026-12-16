@@ -76,6 +76,7 @@ export type {
   SnapshotStream,
   SubagentStatus,
   SubagentView,
+  SessionView,
   ThreadListItem,
   ThreadRun,
   ThreadSnapshot,

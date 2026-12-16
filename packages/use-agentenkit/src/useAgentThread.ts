@@ -26,6 +26,7 @@ import type {
   AgentState,
   Attachment,
   BackgroundJob,
+  SessionView,
   ChatEntry,
   ConnectionState,
   EntryPart,
@@ -92,12 +93,24 @@ export interface UseAgentThread {
   /** Tools that stepped aside so the run could go on (detached parks). A job
    *  stays here until the run has taken its result. */
   backgroundJobs: BackgroundJob[];
+  /** Sessions started by this thread's runs: agent runs on their own
+   *  sub-threads. Kept live from SESSION_* events; `loadSessions` re-reads
+   *  them with the approvals each one waits on. */
+  sessions: SessionView[];
   /** The thread's approval mode: which calls run without a person (see
    *  ApprovalMode). Null on a new chat until it is known: the server's
    *  default applies, unless `setApprovalMode` picks one first. */
   approvalMode: ApprovalMode | null;
   loadThreads: () => Promise<void>;
   loadUsage: (threadId?: string) => Promise<void>;
+  /** Re-read the sessions (the `sessions` route), with their approvals. */
+  loadSessions: () => Promise<void>;
+  /** Stop one session. Its tool gets "cancelled" and the run goes on. */
+  stopSession: (sessionThreadId: string) => Promise<boolean>;
+  /** Answer an approval a session waits on, on the session's thread. */
+  answerSession: (sessionThreadId: string, toolCallId: string, approved: boolean, payload?: unknown) => Promise<boolean>;
+  /** Send a session a message. `interrupt: true` cuts its current step. */
+  messageSession: (sessionThreadId: string, text: string, options?: { interrupt?: boolean }) => Promise<boolean>;
   newThread: () => void;
   selectThread: (threadId: string) => void;
   deleteThread: (threadId: string) => Promise<boolean>;
@@ -266,6 +279,7 @@ const PLATFORM_TYPES: ReadonlySet<string> = new Set([
   'RUN_REFUSED', 'TOKEN_BUDGET_EXHAUSTED', 'COST_BUDGET_EXHAUSTED', 'RUN_STARTED', 'RUN_ENDED',
   'RECORD_CHANGED', 'SNAPSHOT', 'MESSAGE_QUEUED', 'MESSAGE_STEERED', 'MESSAGE_UNQUEUED', 'PARK_DETACHED',
   'PARK_RESULT_QUEUED', 'PARK_RESULT_DELIVERED', 'STEP_INTERRUPTED', 'APPROVAL_MODE_SET', 'TOOL_AUTO_APPROVED',
+  'SESSION_STARTED', 'SESSION_COMPLETED', 'SESSION_FAILED',
 ]);
 
 function isApprovalMode(m: unknown): m is ApprovalMode {
@@ -331,6 +345,7 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
   const [queuedMessages, setQueuedMessages] = useState<QueuedMessage[]>([]);
   const [returnedMessages, setReturnedMessages] = useState<ReturnedMessage[]>([]);
   const [backgroundJobs, setBackgroundJobs] = useState<BackgroundJob[]>([]);
+  const [sessions, setSessions] = useState<SessionView[]>([]);
   /** The queue as last set. Kept beside the state so an event can read the
    *  item it moves (to `returnedMessages`) in the same pass. */
   const queuedRef = useRef<QueuedMessage[]>([]);
@@ -457,6 +472,7 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
     setQueuedMessages([]);
     setReturnedMessages([]);
     setBackgroundJobs([]);
+    setSessions([]);
     parkInfo.current = new Map();
   }, []);
 
@@ -500,6 +516,22 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
     },
     [request],
   );
+
+  /** The thread's sessions, with the approvals they wait on. Best-effort: an
+   *  app without the route simply has none until events arrive. */
+  const loadSessions = useCallback(async () => {
+    const cfg = cfgRef.current;
+    const target = threadRef.current;
+    if (!target) return;
+    try {
+      const res = await request(routeUrl(cfg.routes.sessions, { threadId: target }, cfg.baseUrl));
+      if (!res.ok) return;
+      const data = (await res.json()) as { sessions?: SessionView[] };
+      if (threadRef.current === target && Array.isArray(data.sessions)) setSessions(data.sessions);
+    } catch {
+      // a read-only extra — never break the conversation over it
+    }
+  }, [request]);
 
   /** Thread picker / sidebar: best-effort refresh, most recent first. Only
    *  the latest request lands: an older, slower answer never replaces it. */
@@ -939,6 +971,33 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
         }
 
         // The run took the result; its notice shows in the conversation.
+        // Sessions: agent runs on their own sub-threads.
+        case 'SESSION_STARTED': {
+          if (typeof p.runId !== 'string') break;
+          const view: SessionView = {
+            name: String(p.name ?? 'session'), threadId: String(p.threadId ?? ''), runId: p.runId,
+            toolCallId: String(p.toolCallId ?? ''), ...(typeof p.agent === 'string' ? { agent: p.agent } : {}),
+            state: 'running',
+          };
+          setSessions((prev) => (prev.some((s) => s.runId === view.runId) ? prev : [...prev, view]));
+          setActivity({ phase: 'tool-call', label: labels.sessionWorking, detail: view.name });
+          break;
+        }
+        case 'SESSION_COMPLETED':
+        case 'SESSION_FAILED': {
+          if (typeof p.runId !== 'string') break;
+          const state = String(p.state ?? (data.type === 'SESSION_COMPLETED' ? 'completed' : 'failed'));
+          const error = typeof p.error === 'string' && p.error ? p.error : undefined;
+          setSessions((prev) =>
+            prev.map((s) => {
+              if (s.runId !== p.runId) return s;
+              const { approvals: _gone, ...rest } = s;
+              return { ...rest, state, ...(error ? { error } : {}) };
+            }),
+          );
+          break;
+        }
+
         case 'PARK_RESULT_DELIVERED':
           setBackgroundJobs((prev) => prev.filter((j) => j.toolCallId !== p.toolCallId));
           break;
@@ -1140,6 +1199,7 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
       updateQueued((prev) => prev.filter((m) => m.status === 'sending'));
       setBackgroundJobs([]);
       void loadUsage(forThread);
+      void loadSessions();
       // The latest run's clocks. An end this client already saw on the
       // wire stands over a snapshot that does not carry it yet.
       const run = latestRun(snapshot.runs);
@@ -1199,7 +1259,7 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
       }
       lastSeqRef.current = Math.max(lastSeqRef.current, snapshot.lastEventSeq);
     },
-    [applyEvent, applyStreamItem, flushDeltas, loadUsage, setActivity, updateQueued],
+    [applyEvent, applyStreamItem, flushDeltas, loadSessions, loadUsage, setActivity, updateQueued],
   );
 
   /** Where the hook is, as the server reads it. */
@@ -1596,6 +1656,41 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
     [postJson, setActivity],
   );
 
+  /** One control call on a session's own thread. */
+  const sessionAction = useCallback(
+    async (url: string, body: Record<string, unknown>, field: 'accepted' | 'delivered') => {
+      const cfg = cfgRef.current;
+      try {
+        const response = await postJson(cfg.baseUrl + url, body);
+        await checkControlResponse(response, field, cfg.labels.sessionActionFailed);
+        void loadSessions();
+        return true;
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+        return false;
+      }
+    },
+    [postJson, loadSessions],
+  );
+
+  const stopSession = useCallback(
+    (sessionThreadId: string) => sessionAction(cfgRef.current.routes.stop, { threadId: sessionThreadId }, 'accepted'),
+    [sessionAction],
+  );
+  const answerSession = useCallback(
+    (sessionThreadId: string, toolCallId: string, approved: boolean, payload?: unknown) =>
+      sessionAction(cfgRef.current.routes.respond, { threadId: sessionThreadId, toolCallId, approved, payload }, 'delivered'),
+    [sessionAction],
+  );
+  const messageSession = useCallback(
+    (sessionThreadId: string, text: string, options: { interrupt?: boolean } = {}) =>
+      sessionAction(cfgRef.current.routes.steer, {
+        threadId: sessionThreadId, prompt: text, mode: options.interrupt ? 'interrupt' : 'queue',
+        clientMessageId: newClientMessageId(),
+      }, 'accepted'),
+    [sessionAction],
+  );
+
   const setApprovalMode = useCallback(
     async (mode: ApprovalMode) => {
       const cfg = cfgRef.current;
@@ -1644,9 +1739,14 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
     queuedMessages,
     returnedMessages,
     backgroundJobs,
+    sessions,
     approvalMode,
     loadThreads,
     loadUsage,
+    loadSessions,
+    stopSession,
+    answerSession,
+    messageSession,
     newThread,
     selectThread,
     deleteThread,
