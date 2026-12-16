@@ -823,3 +823,4 @@ table.runs .sub { display: block; color: var(--muted); font-size: 10px; }
   .app-shell:has(.session-pane) { grid-template-columns: 1fr; }
   .session-pane { position: fixed; right: 0; top: 0; width: min(420px, 100vw); background: var(--bg, #111); z-index: 20; }
 }
+.session-ended { margin: 0; padding: 10px 12px; border-top: 1px solid var(--border, #333); font-size: 12px; color: var(--muted); }

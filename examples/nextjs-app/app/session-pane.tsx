@@ -68,12 +68,12 @@ export function SessionPane({ session, onClose }: { session: SessionView; onClos
 
       <div className="session-body">
         {historyLoading && <p className="empty">Loading session…</p>}
-        {entries.map((e) =>
+        {entries.map((e, i) =>
           e.kind === 'tool' ? (
             <p key={e.id} className="tool">{e.text}</p>
           ) : e.kind === 'reasoning' ? null : (
             <div key={e.id} className={`message ${e.role}`}>
-              <span className="message-role">{e.role === 'user' ? 'Brief' : 'Session'}</span>
+              <span className="message-role">{e.role !== 'user' ? 'Session' : entries.findIndex((x) => x.role === 'user') === i ? 'Brief' : 'You'}</span>
               <div className="bubble">{e.text}</div>
             </div>
           ),
@@ -122,7 +122,9 @@ export function SessionPane({ session, onClose }: { session: SessionView; onClos
         ))}
       </div>
 
-      {live(session.state) && running && (
+      {/* The chat box: send the session a message. While it works, the
+          message is read at its next step (or now, with interrupt). */}
+      {live(session.state) ? (
         <form className="session-composer" onSubmit={send}>
           <input value={text} onChange={(e) => setText(e.target.value)} placeholder="Message this session…" />
           <label title="Cut its current step and read this now">
@@ -132,6 +134,8 @@ export function SessionPane({ session, onClose }: { session: SessionView; onClos
             Send
           </button>
         </form>
+      ) : (
+        <p className="session-ended">This session has {session.state}. It can no longer get messages.</p>
       )}
     </aside>
   );
