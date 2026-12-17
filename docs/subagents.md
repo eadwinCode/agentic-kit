@@ -90,17 +90,56 @@ Subagents: &agentenkit.SubagentsConfig{
 ```
 
 With profiles set, `spawnSubagent`'s description lists the names and what
-each one does, and `name` must be one of them; an unknown name comes back to
+each one does, and `name` must be one of them (unless you turn on
+`allowUnnamed`, below); an unknown name comes back to
 the model as a tool error, not a crash. The child takes the profile's
 persona (`systemFn` wins over `system`), model, tools and step cap. Everything
 else is unchanged: it is still a run, it still parks for approval, and it is
 re-entered under the same profile after one.
 
-With profiles, the calling model does not pick the child's model. The tool has
-no `model` field, and a `model` sent anyway is dropped. The child runs on the
+With profiles (and `allowUnnamed` off), the calling model does not pick the
+child's model. The tool has no `model` field, and a `model` sent anyway is dropped. The child runs on the
 profile's `model`, then `subagents.model`, then the default. This keeps your
 choice of model in your hands: a model cannot copy its own key into the call,
 or ask for a costly one, to get around it.
+
+### Profiles and plain subagents together
+
+By default, once profiles are set, every name must be a profile. Turn on
+`allowUnnamed` (`AllowUnnamed` in Go) to keep plain subagents too. A name that
+is a profile still gets its profile. Any other name runs a plain subagent: the
+shared `tools` and `model`, exactly as when no profiles are set.
+
+```ts
+subagents: {
+  tools: sharedTools,
+  model: 'gpt-4o-mini',
+  allowUnnamed: true,
+  profiles: { 'section-builder': { description: 'builds page sections', tools: builderTools, model: 'builder' } },
+},
+```
+
+```go
+Subagents: &agentenkit.SubagentsConfig{
+	Tools:        sharedTools,
+	Model:        "gpt-4o-mini",
+	AllowUnnamed: true,
+	Profiles: map[string]agentenkit.SubagentProfile{
+		"section-builder": {Description: "builds page sections", Tools: builderTools, Model: "builder"},
+	},
+},
+```
+
+The tool's description lists the profiles and says that other names run as
+plain subagents with the shared tools. `name` is free text, and the tool keeps
+its `model` field. Only a plain subagent uses that field: a profile still runs
+on its own model. If you need to limit which plain names may run, check the
+name in your own code, for example in a shared tool.
+
+Two things to know. A plain subagent may name any model key you resolve, as
+it can with no profiles; give your `resolveModel` only the keys you are happy
+to pay for. And a plain subagent only has the shared `tools`: if you set none,
+it can do little more than reply.
 
 ## What a child gets
 

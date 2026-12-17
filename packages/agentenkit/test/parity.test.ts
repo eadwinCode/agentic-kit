@@ -313,6 +313,57 @@ describe('subagent profiles (§2.7)', () => {
     expect(result).toContain('researcher');
   });
 
+  it('allowUnnamed runs other names as plain subagents', async () => {
+    const h = await harness([
+      // A profile name: its own tools and model, whatever the call asks for.
+      { calls: [{ id: 's1', name: 'spawnSubagent', args: { name: 'builder', instructions: 'build it', model: 'picked-model' } }] },
+      { calls: [{ id: 'd1', name: 'design', args: {} }] },
+      { text: 'builder: done' },
+      // Another name: the shared tools and model.
+      { calls: [{ id: 's2', name: 'spawnSubagent', args: { name: 'cms:cms-data', instructions: 'fetch it' } }] },
+      { calls: [{ id: 'f1', name: 'fetch', args: {} }] },
+      { text: 'cms: done' },
+      // Another name that asks for a model gets it.
+      { calls: [{ id: 's3', name: 'spawnSubagent', args: { name: 'cms:other', instructions: 'x', model: 'picked-model' } }] },
+      { text: 'other: done' },
+      { text: 'parent: done' },
+    ]);
+    const ran: string[] = [];
+    const mark = (name: string) =>
+      tool({ inputSchema: z.object({}), execute: async () => { ran.push(name); return { ok: true }; } });
+    const chat = h.runtime.createStreamTextAgent({
+      name: 'chat', model: 'gpt-4o',
+      subagents: {
+        model: 'shared-model', tools: { fetch: mark('fetch') }, allowUnnamed: true,
+        profiles: { builder: { description: 'builds sections', model: 'builder-model', tools: { design: mark('design') } } },
+      },
+    });
+    const run = await chat.run({ prompt: 'go' });
+    await h.next();
+    expect(h.lastTerminal(run.threadId)?.state).toBe('COMPLETED');
+    expect(ran).toEqual(['design', 'fetch']); // each child ran its own tool
+    const offered = (i: number) => h.calls[i]!.tools.map((t: any) => t.name);
+    expect(offered(1)).toContain('design');
+    expect(offered(1)).not.toContain('fetch');
+    expect(offered(4)).toContain('fetch');
+    expect(offered(4)).not.toContain('design');
+    const started = (await subagents(h.runtime.ports(), run.threadId)).started;
+    expect(started).toHaveLength(3);
+    const recs = await Promise.all(started.map((s) => h.admin.runs.get(s.subagentId)));
+    expect(recs.map((r) => [r?.agent, r?.model])).toEqual([
+      ['builder', 'builder-model'],
+      ['cms:cms-data', 'shared-model'],
+      ['cms:other', 'picked-model'],
+    ]);
+    // The model is told about the profiles and the plain fallback, and may
+    // name a model (only a plain subagent uses it).
+    const spawn = h.calls[0]!.tools.find((t: any) => t.name === 'spawnSubagent');
+    expect(spawn.description).toContain('builder (builds sections)');
+    expect(spawn.description).toContain('Any other name runs a plain subagent with the shared tools');
+    expect(spawn.description).not.toContain('MUST');
+    expect(spawnSchemaProps(h)).toContain('model');
+  });
+
   it("a profile tool parks and resumes with the profile's tool", async () => {
     const h = await harness([
       { calls: [{ id: 's1', name: 'spawnSubagent', args: { name: 'mailer', instructions: 'send it' } }] },

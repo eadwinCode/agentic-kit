@@ -153,11 +153,17 @@ export function nestedRawTools(ctx: SubagentCtx, d: NestedDescriptor | undefined
 
 /** The child's model. A profile's model always wins: the app chose it, and a
  *  model asking for another one (its own key, or a costly one) must not
- *  override that. Only a free-form delegation (no profiles) may name its own
- *  model. */
+ *  override that. Only a free-form delegation (no profiles, or a name that is
+ *  not one under `allowUnnamed`) may name its own model. */
 function nestedModelName(ctx: SubagentCtx, profile: SubagentProfile | undefined, requested?: string): string {
   if (profile) return profile.model || ctx.sub.model || 'gpt-4o';
   return requested || ctx.sub.model || 'gpt-4o';
+}
+
+/** Whether `spawnSubagent` must name a profile: profiles are set and
+ *  `allowUnnamed` is off. */
+function onlyProfiles(ctx: SubagentCtx): boolean {
+  return profileNames(ctx).length > 0 && !ctx.sub.allowUnnamed;
 }
 
 /** The specialists, sorted, for the tool's description and its errors. */
@@ -177,13 +183,16 @@ function spawnDescription(ctx: SubagentCtx): string {
       return d ? `${name} (${d})` : name;
     })
     .join('; ');
+  if (ctx.sub.allowUnnamed) {
+    return `${desc}. Available subagents: ${list}. Any other name runs a plain subagent with the shared tools`;
+  }
   return `${desc}. name MUST be one of the available subagents: ${list}`;
 }
 
-/** The delegation tool's input. With profiles there is no `model` field:
- *  each profile's model is chosen by the app, not by the model making the
- *  call, so the schema does not offer one. A model that sends one anyway has
- *  it dropped when the input is parsed. */
+/** The delegation tool's input. When it must name a profile there is no
+ *  `model` field: each profile's model is chosen by the app, not by the model
+ *  making the call, so the schema does not offer one. A model that sends one
+ *  anyway has it dropped when the input is parsed. */
 function spawnInputSchema(ctx: SubagentCtx) {
   const base = z.object({
     name: z.string().describe('Short name for the sub-task'),
@@ -191,7 +200,7 @@ function spawnInputSchema(ctx: SubagentCtx) {
       .string()
       .describe('Complete, self-contained brief: goal, constraints, expected output format'),
   });
-  if (profileNames(ctx).length > 0) return base;
+  if (onlyProfiles(ctx)) return base;
   return base.extend({ model: z.string().optional().describe('Optional model registry key') });
 }
 
@@ -209,9 +218,10 @@ export function spawnSubagentTool(ctx: SubagentCtx) {
         return { error: `Max subagent depth (${ctx.ports.config.subagentMaxDepth}) reached` };
       }
       // With profiles, an unknown name is ordinary bad input reported to the
-      // model, never a crash (§2.7).
+      // model, never a crash (§2.7). Under `allowUnnamed` it runs as a plain
+      // subagent instead.
       const profile = profileFor(ctx, name);
-      if (profileNames(ctx).length > 0 && !profile) {
+      if (onlyProfiles(ctx) && !profile) {
         return { error: `Unknown subagent ${JSON.stringify(name)}; use one of: ${profileNames(ctx).join(', ')}` };
       }
 
