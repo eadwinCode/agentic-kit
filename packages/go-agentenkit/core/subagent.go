@@ -205,6 +205,17 @@ func nestedModelName(sctx *SubagentCtx, profile *ports.SubagentProfile, requeste
 	return parent, nil
 }
 
+// inheritsModel reports whether nestedModelName's pick was InheritModel.
+func inheritsModel(sctx *SubagentCtx, profile *ports.SubagentProfile, requested string) bool {
+	switch {
+	case profile != nil && profile.Model != "":
+		return profile.Model == ports.InheritModel
+	case profile == nil && requested != "":
+		return requested == ports.InheritModel
+	}
+	return sctx.Sub.Model == ports.InheritModel
+}
+
 // onlyProfiles reports whether spawnSubagent must name a profile: profiles
 // are set and AllowUnnamed is off.
 func onlyProfiles(sctx *SubagentCtx) bool {
@@ -292,6 +303,14 @@ func spawnSubagent(ctx context.Context, sctx *SubagentCtx, in spawnInput) (strin
 	}
 	// Worked out once: the run record and the child must name the same model.
 	model, err := nestedModelName(sctx, profile, in.Model)
+	if err == nil && inheritsModel(sctx, profile, in.Model) {
+		// An inherited key must resolve as it is. The usual fallback for a
+		// bad key (resolveNestedModel) would run the child on the main run's
+		// model, which below depth 1 is not the parent's.
+		if _, rerr := sctx.Ports.ResolveModel(model); rerr != nil {
+			err = fmt.Errorf("subagent model is %q but the parent's model %q did not resolve: %w", ports.InheritModel, model, rerr)
+		}
+	}
 	if err != nil {
 		return jsonString(map[string]any{"error": err.Error()}), nil
 	}

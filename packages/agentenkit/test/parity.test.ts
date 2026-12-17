@@ -513,6 +513,24 @@ describe('subagent profiles (§2.7)', () => {
     const out = await spawnSubagentTool(ctx).execute!({ name: 'builder', instructions: 'x' } as any, {} as any);
     expect(JSON.stringify(out)).toContain("the parent's model is not known");
   });
+
+  it('an inherited key that does not resolve fails the spawn', async () => {
+    // It must not fall back to the main run's model, which below depth 1 is
+    // not the parent's.
+    const ctx = {
+      depth: 1,
+      model: 'parent-model',
+      descriptor: { agentId: 'a1', name: 'planner', model: 'parent-model', depth: 1 },
+      ports: {
+        config: { subagentMaxDepth: 3 },
+        resolveModel: () => { throw new Error('no such key'); },
+      },
+      sub: { profiles: { builder: { model: INHERIT_MODEL } } },
+      resume: { agent: 'chat', model: 'main-model' },
+    } as unknown as SubagentCtx;
+    const out = await spawnSubagentTool(ctx).execute!({ name: 'builder', instructions: 'x' } as any, {} as any);
+    expect(JSON.stringify(out)).toContain('parent\'s model \\"parent-model\\" did not resolve');
+  });
 });
 
 describe('overload (§2.8)', () => {

@@ -171,8 +171,8 @@ spawning subagent's own model deeper down, so it chains. The child's run
 record, `resolveModel`, the context window and pricing all see that real key.
 `resolveModel` is never given `"@parent"`.
 
-A profile still ignores any model the call asks for. If the parent's model is
-not known, the spawn fails with a clear error; the child never runs on some
+A profile still ignores any model the call asks for. If the parent's model is not known, or its key does not resolve,
+the spawn fails with a clear error; the child never runs on some
 other model instead.
 
 ## What a child gets

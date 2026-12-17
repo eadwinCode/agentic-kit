@@ -243,6 +243,19 @@ export function spawnSubagentTool(ctx: SubagentCtx) {
       let childModel: string;
       try {
         childModel = nestedModelName(ctx, profile, model);
+        const picked = (profile ? profile.model : model) || ctx.sub.model;
+        if (picked === INHERIT_MODEL) {
+          // An inherited key must resolve as it is. The usual fallback for a
+          // bad key (resolveNestedModel) would run the child on the main
+          // run's model, which below depth 1 is not the parent's.
+          try {
+            ctx.ports.resolveModel(childModel);
+          } catch (err) {
+            throw new Error(
+              `subagent model is ${JSON.stringify(INHERIT_MODEL)} but the parent's model ${JSON.stringify(childModel)} did not resolve: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        }
       } catch (err) {
         return { error: err instanceof Error ? err.message : String(err) };
       }
