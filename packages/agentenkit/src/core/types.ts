@@ -523,11 +523,17 @@ export interface SubagentsConfig {
    *  allows. 0 or absent keeps the step's limit. */
   timeoutMs?: number;
   /** Named specialists (§2.7). When set, `spawnSubagent` must name one of
-   *  them: the child takes the profile's persona, model, tools and step cap
+   *  them (unless `allowUnnamed`): the child takes the profile's persona, model, tools and step cap
    *  instead of the shared defaults above. The model still writes the brief;
    *  the profile says who reads it. The tool then has no `model` field, so
    *  the calling model cannot pick the child's model. */
   profiles?: Record<string, SubagentProfile>;
+  /** Lets `spawnSubagent` take a name that is not a profile. Such a child runs
+   *  as a plain subagent, on the shared `tools` and `model` above, just as when
+   *  no profiles are set; the tool keeps its `model` field, which only a plain
+   *  subagent uses. A profile name still gets its profile. Off by default:
+   *  with profiles set, an unknown name is an error. */
+  allowUnnamed?: boolean;
 }
 
 /** One named specialist a run may delegate to. */

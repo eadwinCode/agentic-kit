@@ -170,7 +170,8 @@ func nestedRawTools(sctx *SubagentCtx, d *ports.NestedDescriptor) []ports.Tool {
 // nestedModelName picks the child's model. A profile's model always wins:
 // the app chose it, and a model asking for another one (its own key, or a
 // costly one) must not override that. Only a free-form delegation (no
-// profiles) may name its own model.
+// profiles, or a name that is not one under AllowUnnamed) may name its own
+// model.
 func nestedModelName(sctx *SubagentCtx, profile *ports.SubagentProfile, requested string) string {
 	if profile != nil {
 		if profile.Model != "" {
@@ -183,6 +184,12 @@ func nestedModelName(sctx *SubagentCtx, profile *ports.SubagentProfile, requeste
 		return sctx.Sub.Model
 	}
 	return DefaultModel
+}
+
+// onlyProfiles reports whether spawnSubagent must name a profile: profiles
+// are set and AllowUnnamed is off.
+func onlyProfiles(sctx *SubagentCtx) bool {
+	return len(sctx.Sub.Profiles) > 0 && !sctx.Sub.AllowUnnamed
 }
 
 // profileNames lists the specialists, sorted, for the tool's description and
@@ -205,7 +212,11 @@ func spawnDescription(sctx *SubagentCtx) string {
 	}
 	var b strings.Builder
 	b.WriteString(desc)
-	b.WriteString(". name MUST be one of the available subagents: ")
+	if sctx.Sub.AllowUnnamed {
+		b.WriteString(". Available subagents: ")
+	} else {
+		b.WriteString(". name MUST be one of the available subagents: ")
+	}
 	for i, name := range profileNames(sctx) {
 		if i > 0 {
 			b.WriteString("; ")
@@ -217,14 +228,17 @@ func spawnDescription(sctx *SubagentCtx) string {
 			b.WriteString(")")
 		}
 	}
+	if sctx.Sub.AllowUnnamed {
+		b.WriteString(". Any other name runs a plain subagent with the shared tools")
+	}
 	return b.String()
 }
 
-// SpawnSubagentTool builds the run-scoped delegation tool (§2.7). With
-// profiles its input has no model field (see spawnProfileInput).
+// SpawnSubagentTool builds the run-scoped delegation tool (§2.7). When it
+// must name a profile its input has no model field (see spawnProfileInput).
 func SpawnSubagentTool(sctx *SubagentCtx) ports.Tool {
 	var gt goai.Tool
-	if len(sctx.Sub.Profiles) > 0 {
+	if onlyProfiles(sctx) {
 		gt = goai.NewTool("spawnSubagent", spawnDescription(sctx),
 			func(ctx context.Context, in spawnProfileInput) (string, error) {
 				return spawnSubagent(ctx, sctx, spawnInput{Name: in.Name, Instructions: in.Instructions})
@@ -250,9 +264,10 @@ func spawnSubagent(ctx context.Context, sctx *SubagentCtx, in spawnInput) (strin
 		return jsonString(map[string]any{"error": fmt.Sprintf("Max subagent depth (%d) reached", cfg.SubagentMaxDepth)}), nil
 	}
 	// With profiles, an unknown name is ordinary bad input reported
-	// to the model, never a crash (§2.7).
+	// to the model, never a crash (§2.7). Under AllowUnnamed it runs as a
+	// plain subagent instead.
 	profile := profileFor(sctx, in.Name)
-	if len(sctx.Sub.Profiles) > 0 && profile == nil {
+	if onlyProfiles(sctx) && profile == nil {
 		return jsonString(map[string]any{"error": fmt.Sprintf(
 			"Unknown subagent %q; use one of: %s", in.Name, strings.Join(profileNames(sctx), ", "))}), nil
 	}

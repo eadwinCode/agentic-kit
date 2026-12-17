@@ -489,6 +489,88 @@ func TestSubagents_AnUnknownProfileIsReportedToTheModel(t *testing.T) {
 	}
 }
 
+// offered is the tools a model call was offered, by name.
+func offered(p provider.GenerateParams) map[string]bool {
+	out := map[string]bool{}
+	for _, td := range p.Tools {
+		out[td.Name] = true
+	}
+	return out
+}
+
+func TestSubagents_AllowUnnamedRunsOtherNamesAsPlainSubagents(t *testing.T) {
+	h := makeRuntime(t, scripted(
+		// A profile name: its own tools and model, whatever the call asks for.
+		step{calls: []call{{"s1", "spawnSubagent", `{"name":"builder","instructions":"build it","model":"picked-model"}`}}},
+		step{calls: []call{{"d1", "design", `{}`}}},
+		step{text: "builder: done"},
+		// Another name: the shared tools and model.
+		step{calls: []call{{"s2", "spawnSubagent", `{"name":"cms:cms-data","instructions":"fetch it"}`}}},
+		step{calls: []call{{"f1", "fetch", `{}`}}},
+		step{text: "cms: done"},
+		// Another name that asks for a model gets it.
+		step{calls: []call{{"s3", "spawnSubagent", `{"name":"cms:other","instructions":"x","model":"picked-model"}`}}},
+		step{text: "other: done"},
+		step{text: "parent: done"},
+	))
+	var ran []string
+	mark := func(name string) agentenkit.Tool {
+		return tool(name, func(context.Context, map[string]any) (string, error) {
+			ran = append(ran, name)
+			return `{"ok":true}`, nil
+		})
+	}
+	chat := h.rt.CreateStreamTextAgent(agentenkit.StreamTextAgentSpec{
+		Name: "chat", Model: "gpt-4o",
+		Subagents: &agentenkit.SubagentsConfig{
+			Model: "shared-model", Tools: []agentenkit.Tool{mark("fetch")}, AllowUnnamed: true,
+			Profiles: map[string]agentenkit.SubagentProfile{
+				"builder": {Description: "builds sections", Model: "builder-model", Tools: []agentenkit.Tool{mark("design")}},
+			},
+		},
+	})
+	run := h.run(t, chat, agentenkit.RunInput{Prompt: "go"})
+	h.handleNext(t)
+
+	mustEqual(t, h.lastTerminal(run.ThreadID)["state"], "COMPLETED", "state")
+	mustStrings(t, ran, []string{"design", "fetch"}, "each child ran its own tool")
+	params := h.model.Params()
+	if names := offered(params[1]); !names["design"] || names["fetch"] {
+		t.Fatalf("the profile child was offered %v", names)
+	}
+	if names := offered(params[4]); !names["fetch"] || names["design"] {
+		t.Fatalf("the plain child was offered %v", names)
+	}
+	started := subagentsOf(t, h, run.ThreadID).started
+	mustEqual(t, len(started), 3, "three children")
+	for i, want := range []struct{ agent, model string }{
+		{"builder", "builder-model"}, {"cms:cms-data", "shared-model"}, {"cms:other", "picked-model"},
+	} {
+		rec, _ := h.admin.Runs().Get(h.ctx, started[i].SubagentID)
+		mustEqual(t, rec.Agent, want.agent, "agent")
+		mustEqual(t, rec.Model, want.model, "model of "+want.agent)
+	}
+	// The model is told about the profiles and the plain fallback, and may
+	// name a model (only a plain subagent uses it).
+	var desc string
+	for _, td := range params[0].Tools {
+		if td.Name == "spawnSubagent" {
+			desc = td.Description
+		}
+	}
+	for _, want := range []string{"builder (builds sections)", "Any other name runs a plain subagent with the shared tools"} {
+		if !strings.Contains(desc, want) {
+			t.Fatalf("spawn description %q lacks %q", desc, want)
+		}
+	}
+	if strings.Contains(desc, "MUST") {
+		t.Fatalf("spawn description still demands a profile: %q", desc)
+	}
+	if _, ok := spawnSchemaProps(t, h)["model"]; !ok {
+		t.Fatal("with AllowUnnamed the spawn schema offers model")
+	}
+}
+
 func TestSubagents_AProfileToolParksAndResumesWithTheProfilesTool(t *testing.T) {
 	h := makeRuntime(t, scripted(
 		step{calls: []call{{"s1", "spawnSubagent", `{"name":"mailer","instructions":"send it"}`}}},
