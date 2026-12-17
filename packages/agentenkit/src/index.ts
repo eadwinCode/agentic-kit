@@ -62,6 +62,8 @@ export type {
   SettleFn,
   SystemFn,
   PrepareStepFn,
+  FinishCheckFn,
+  FinishCheckInfo,
   ReclaimReport,
   SteerMode,
   SteerInput,
@@ -69,6 +71,8 @@ export type {
   CancelSteerInput,
   CancelSteerResult,
 } from './ports/runtime.js';
+
+export { DEFAULT_MAX_FINISH_CHECKS } from './ports/runtime.js';
 
 // runtime — the factory that binds ports to behaviors
 export { setupAgentCore, UnknownAgentError } from './runtime.js';
@@ -200,7 +204,7 @@ export {
 } from './core/publish.js';
 export { stop } from './core/stop.js';
 export { isPermanentError } from './core/permanent.js';
-export { repairDanglingToolCalls, DANGLING_CALL_RESULT, parkResultText, type ParkResultPart } from './core/messages.js';
+export { repairDanglingToolCalls, DANGLING_CALL_RESULT, parkResultText, type ParkResultPart, HOST_NOTE_TYPE, FINISH_CHECK_SOURCE, isHostNote, type HostNotePart } from './core/messages.js';
 
 // types
 export {

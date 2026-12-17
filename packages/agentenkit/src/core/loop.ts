@@ -3,7 +3,9 @@ import type { LanguageModel } from 'ai';
 import type { RuntimePorts, StepRecord } from '../ports/runtime.js';
 import type { AgentKind, ProviderOptions } from './types.js';
 import type { AgentRunState } from './state.js';
-import type { PrepareStepFn, SystemFn } from '../ports/runtime.js';
+import type { FinishCheckFn, FinishCheckInfo, PrepareStepFn, SystemFn } from '../ports/runtime.js';
+import { DEFAULT_MAX_FINISH_CHECKS } from '../ports/runtime.js';
+import { FINISH_CHECK_SOURCE, hostNoteContent } from './messages.js';
 import type { RegisteredAgent } from './agent.js';
 import { systemCacheMessage } from './cache.js';
 import {
@@ -110,6 +112,8 @@ export async function executeStep(
     systemFn: _systemFn,
     prepareStep: _prepareStep,
     onSettle: _onSettle,
+    beforeFinish: _beforeFinish,
+    maxFinishChecks: _maxFinishChecks,
     ...userArgs
   } = agent.args as Record<string, any>;
 
@@ -304,6 +308,55 @@ export interface LoopInput {
   /** Forgets the parks a cut step raised: the step is dropped, so they never
    *  happened. */
   dropParks?: () => void;
+  /** Checked before the run ends on a final answer (see FinishCheckFn). Main
+   *  loop only; absent never checks. */
+  finishCheck?: FinishCheck;
+}
+
+/** The main loop's check before a run ends on a final answer. One is made per
+ *  run segment and shared by every loop in it, so a retry after a too-long
+ *  prompt does not get a fresh count. */
+export class FinishCheck {
+  private done = 0;
+  private loaded = false;
+
+  constructor(
+    private readonly check: FinishCheckFn,
+    /** The most notes the check may add in one run. */
+    private readonly max: number | undefined,
+    /** Reads how many notes the run already has (from earlier segments of
+     *  it: a park, a retry). Absent means none. */
+    private readonly count?: () => Promise<number>,
+  ) {}
+
+  /** Runs the check, once the run has room for another note. Returns the
+   *  trimmed note, or '' when the run should end. A check that throws is
+   *  logged and read as ''. */
+  async note(deps: RuntimePorts, info: Omit<FinishCheckInfo, 'check'>): Promise<string> {
+    const log = (deps.log ?? console) as { warn?: (m: string, ...r: unknown[]) => void };
+    if (!this.loaded && this.count) {
+      try {
+        this.done = await this.count();
+      } catch (err) {
+        log.warn?.('finish check skipped: could not count the run\'s notes', { run: info.runId, err });
+        return '';
+      }
+    }
+    this.loaded = true;
+    const limit = this.max && this.max > 0 ? this.max : DEFAULT_MAX_FINISH_CHECKS;
+    if (this.done >= limit) return '';
+    let note: string | undefined;
+    try {
+      note = await this.check({ ...info, check: this.done + 1 });
+    } catch (err) {
+      // A stop is not a failure.
+      if (!info.abortSignal.aborted) log.warn?.('finish check failed; the run ends', { run: info.runId, err });
+      return '';
+    }
+    const trimmed = typeof note === 'string' ? note.trim() : '';
+    if (trimmed) this.done += 1;
+    return trimmed;
+  }
 }
 
 /** One segment's steering state (main agent only). An interrupt cuts the
@@ -811,13 +864,46 @@ export async function runLoop(
     }
 
     // Budget checks BETWEEN steps (§2.1, §4).
-    const willContinue = step.finishReason === 'tool-calls';
+    let willContinue = step.finishReason === 'tool-calls';
     if (await capHit(marker, willContinue)) break;
 
     // What the user sent while the step ran goes in now, after the step's
     // tool results. Taken, it keeps the run going even past a final answer:
     // the run goes on to answer it.
     const took = stepsLeft > 0 && !input.abortSignal.aborted ? await takeInbox() : 0;
+
+    // The run is about to end on a final answer: the host may add a note and
+    // give the model one more step to act on it (see FinishCheck). Only on a
+    // normal finish with nothing else to answer and a step left to take.
+    if (!willContinue && took === 0 && input.finishCheck && step.finishReason === 'stop'
+      && stepsLeft > 0 && !input.abortSignal.aborted) {
+      // The hook gets the run's abort signal, so a stop reaches it.
+      const note = await input.finishCheck.note(deps, {
+        threadId, ...(input.runId ? { runId: input.runId } : {}), state: input.state ?? {},
+        text: step.text ?? '', steps: stepsRun, abortSignal: input.abortSignal,
+      });
+      if (note && !input.abortSignal.aborted) {
+        // The caps again, now that another step would follow. No budget for
+        // it: the run still ends on its own answer, a normal finish, not a
+        // budget stop.
+        if (await capHit(marker, true)) {
+          tokenExhausted = false;
+          costExhausted = false;
+        } else {
+          if (input.fenced?.()) throw new RunLockLostError();
+          // Stored so the next request and any replay carry it, on a
+          // host-note part a client hides.
+          const content = hostNoteContent(note, FINISH_CHECK_SOURCE, input.runId);
+          const row = await deps.storage.messages.append(threadId, { role: 'user', content, agentId: input.agentId });
+          await publish(deps, threadId, 'MESSAGE_APPENDED', {
+            id: row.id, role: row.role, content: row.content, agentId: row.agentId ?? null, createdAt: row.createdAt,
+          });
+          input.messages.push({ role: 'user', content });
+          promptTokens += contentTokens(content);
+          willContinue = true;
+        }
+      }
+    }
 
     // 'tool-calls' → the SDK executed the step's tools; the loop feeds the
     // results back. Anything else ('stop', 'length', …) ends the run, unless

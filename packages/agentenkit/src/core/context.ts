@@ -4,7 +4,7 @@ import type { ContextUsage, MessageDTO, NewUsage } from './types.js';
 import { publish } from './publish.js';
 import { fillTokens, providerMeta, recordCall, type RunLedger } from './usage.js';
 import { wireId } from './types.js';
-import { promptHistory, summaryOf, summaryUserTurn } from './messages.js';
+import { isHostNote, promptHistory, summaryOf, summaryUserTurn } from './messages.js';
 import { contentTokens, trimOldImages } from './images.js';
 
 /** Universal context ceiling across all models (§2.6) */
@@ -151,7 +151,7 @@ export async function compactContext(
     // much. The latest user turn and what came after stay verbatim when they
     // fit the tail share, so the user's own words are kept; otherwise only the
     // latest step does.
-    tailStart = history.map((m) => m.role).lastIndexOf('user');
+    tailStart = history.map((m) => m.role === 'user' && !isHostNote(m)).lastIndexOf(true);
     if (tailStart < 0 || historyTokens(history.slice(tailStart)) > tailBudget) {
       tailStart = stepStartAtOrAfter(history, history.length);
     }
@@ -176,7 +176,7 @@ export async function compactContext(
   // summary carries the latest one word for word. Only when it fits the tail
   // share: a turn larger than that is what made the prompt too big, and
   // keeping it would send the same prompt again.
-  const latest = tail.some((m) => m.role === 'user') ? undefined : latestUserTurn(older);
+  const latest = tail.some((m) => m.role === 'user' && !isHostNote(m)) ? undefined : latestUserTurn(older);
   const userTurn = latest !== undefined && contentTokens(latest) <= tailBudget ? latest : undefined;
   const summary = await deps.storage.messages.append(threadId, {
     role: 'system',
@@ -208,11 +208,11 @@ function stepStartAtOrAfter(history: MessageDTO[], start: number): number {
 }
 
 /** The content of the newest user turn in a history: a user message, or
- *  failing that the one an earlier summary carried. */
+ *  failing that the one an earlier summary carried. A host note is skipped. */
 function latestUserTurn(history: MessageDTO[]): unknown {
   for (let i = history.length - 1; i >= 0; i -= 1) {
     const m = history[i]!;
-    if (m.role === 'user') return m.content;
+    if (m.role === 'user' && !isHostNote(m)) return m.content;
     const kept = summaryUserTurn(m);
     if (kept !== undefined) return kept;
   }

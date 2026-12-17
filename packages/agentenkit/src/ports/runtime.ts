@@ -437,6 +437,40 @@ export interface CompactResult {
  *  written, can see the same run twice. */
 export type SettleFn = (info: RunFinishInfo) => void | Promise<void>;
 
+/** What a spec's `beforeFinish` sees when the run is about to end on a final
+ *  answer. */
+export interface FinishCheckInfo {
+  threadId: string;
+  runId?: string;
+  /** The run's state (§2.10). */
+  state: AgentRunState;
+  /** The final answer the model just gave. */
+  text: string;
+  /** How many steps this part of the run has made so far. */
+  steps: number;
+  /** Which check this is in the run, counted from 1. */
+  check: number;
+  /** Aborts on a user stop: keep the hook quick, and let it end with the
+   *  stop. */
+  abortSignal: AbortSignal;
+}
+
+/** A spec's check at the end of a run. It runs when the model gave a final
+ *  answer (no tool calls) and the run is about to end. A non-empty note is
+ *  added to the conversation as a host note and the run takes one more step,
+ *  so the model can act on it. An empty note lets the run end. A throw is
+ *  logged and the run ends as if the note were empty.
+ *
+ *  Called only when nothing else keeps the run going (no tool calls, no
+ *  message waiting in the inbox) and a step is left. Never on a stop, a
+ *  failure, a spent budget or a park. `info.abortSignal` aborts on a user
+ *  stop. */
+export type FinishCheckFn = (info: FinishCheckInfo) => string | undefined | Promise<string | undefined>;
+
+/** How many notes `beforeFinish` may add in one run when the spec sets no
+ *  `maxFinishChecks`. */
+export const DEFAULT_MAX_FINISH_CHECKS = 1;
+
 /** Builds the persona per step with the run's state (§3.1). It wins over the
  *  static `system` when set. A throw fails the step, like a model error. */
 export type SystemFn = (threadId: string, state: AgentRunState) => string | Promise<string>;
@@ -513,6 +547,14 @@ export type StreamTextAgentSpec = {
   prepareStep?: PrepareStepFn;
   tools?: ToolSet;
   onChunk?: (para: any) => void | Promise<void>;   // chained after platform persistence
+  /** Checked when the run is about to end on a final answer. A note it
+   *  returns is added as a hidden host note and the run takes one more step.
+   *  Absent, the default, changes nothing. See FinishCheckFn. It runs for
+   *  this agent's own runs only, never for the subagents it spawns. */
+  beforeFinish?: FinishCheckFn;
+  /** The most notes `beforeFinish` may add in one run. 0 or absent means
+   *  DEFAULT_MAX_FINISH_CHECKS (1). */
+  maxFinishChecks?: number;
   /** Charges the run (§5.6). See SettleFn. */
   onSettle?: SettleFn;
   /** Fires once, after the platform finalized the run, with what the run did
@@ -539,6 +581,14 @@ export type GenerateTextAgentSpec = {
   systemFn?: SystemFn;
   /** Edits the prompt per step, for context that must not be saved. */
   prepareStep?: PrepareStepFn;
+  /** Checked when the run is about to end on a final answer. A note it
+   *  returns is added as a hidden host note and the run takes one more step.
+   *  Absent, the default, changes nothing. See FinishCheckFn. It runs for
+   *  this agent's own runs only, never for the subagents it spawns. */
+  beforeFinish?: FinishCheckFn;
+  /** The most notes `beforeFinish` may add in one run. 0 or absent means
+   *  DEFAULT_MAX_FINISH_CHECKS (1). */
+  maxFinishChecks?: number;
   /** Charges the run (§5.6). See SettleFn. */
   onSettle?: SettleFn;
   /** Fires once, after the platform finalized the run (§4). */

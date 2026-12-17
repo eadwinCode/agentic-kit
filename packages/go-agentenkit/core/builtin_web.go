@@ -126,7 +126,8 @@ func userLinks(ctx context.Context, run ToolRun) (map[string]bool, error) {
 	}
 	links := map[string]bool{}
 	for _, m := range msgs {
-		if m.Role != ports.RoleUser {
+		// A host note is the host's text, not the user's.
+		if m.Role != ports.RoleUser || isHostNote(m) {
 			continue
 		}
 		for _, link := range reUserLink.FindAllString(messageText(m.Content), -1) {

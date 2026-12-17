@@ -195,7 +195,7 @@ func CompactContext(ctx context.Context, deps ports.RuntimePorts, threadID, mode
 		// otherwise only the latest step does.
 		tailStart = len(history)
 		for i := len(history) - 1; i >= 0; i-- {
-			if history[i].Role == ports.RoleUser {
+			if history[i].Role == ports.RoleUser && !isHostNote(history[i]) {
 				tailStart = i
 				break
 			}
@@ -290,10 +290,11 @@ func stepStartAtOrAfter(history []ports.MessageDTO, start int) int {
 	return len(history)
 }
 
-// hasUserTurn reports whether a history holds a user turn.
+// hasUserTurn reports whether a history holds a user turn. A host note is
+// not one: the host wrote it, not the user.
 func hasUserTurn(history []ports.MessageDTO) bool {
 	for _, m := range history {
-		if m.Role == ports.RoleUser {
+		if m.Role == ports.RoleUser && !isHostNote(m) {
 			return true
 		}
 	}
@@ -302,9 +303,10 @@ func hasUserTurn(history []ports.MessageDTO) bool {
 
 // latestUserTurn is the content of the newest user turn in a history: a user
 // message, or failing that the one an earlier summary carried. Nil if none.
+// A host note is skipped.
 func latestUserTurn(history []ports.MessageDTO) json.RawMessage {
 	for i := len(history) - 1; i >= 0; i-- {
-		if history[i].Role == ports.RoleUser {
+		if history[i].Role == ports.RoleUser && !isHostNote(history[i]) {
 			return history[i].Content
 		}
 		if turn := summaryUserTurnContent(history[i]); turn != nil {

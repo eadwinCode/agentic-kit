@@ -519,6 +519,66 @@ type LoopInput struct {
 	// Compaction keeps the prompt under the compaction line between steps
 	// (§2.6). Nil never compacts inside the loop.
 	Compaction *StepCompaction
+	// FinishCheck is checked before the run ends on a final answer (see
+	// ports.FinishCheckFunc). Main loop only; nil never checks.
+	FinishCheck *FinishCheck
+}
+
+// FinishCheck is the main loop's check before a run ends on a final answer.
+// One is made per run segment and shared by every loop in it, so a retry
+// after a too-long prompt does not get a fresh count.
+type FinishCheck struct {
+	Check ports.FinishCheckFunc
+	// Max is the most notes the check may add in one run.
+	Max int
+	// Count reads how many notes the run already has (from earlier
+	// segments of it, a park or a retry). Nil means none.
+	Count func(ctx context.Context) (int, error)
+
+	done   int
+	loaded bool
+}
+
+// note runs the check, once the run has room for another note. It returns
+// the trimmed note, or "" when the run should end. A failed or panicking
+// check is logged and read as "". ctx is for the count's storage read;
+// hookCtx, which a stop cancels, is the hook's.
+func (f *FinishCheck) note(ctx, hookCtx context.Context, deps ports.RuntimePorts, info ports.FinishCheckInfo) string {
+	if f == nil || f.Check == nil {
+		return ""
+	}
+	if !f.loaded && f.Count != nil {
+		n, err := f.Count(ctx)
+		if err != nil {
+			Logger(deps).Warn("finish check skipped: could not count the run's notes", "run", info.RunID, "err", err)
+			return ""
+		}
+		f.done = n
+	}
+	f.loaded = true
+	limit := f.Max
+	if limit <= 0 {
+		limit = ports.DefaultMaxFinishChecks
+	}
+	if f.done >= limit {
+		return ""
+	}
+	info.Check = f.done + 1
+	var note string
+	if err := CallSafely(func() (err error) {
+		note, err = f.Check(hookCtx, info)
+		return err
+	}); err != nil {
+		if hookCtx.Err() == nil { // a stop is not a failure
+			Logger(deps).Warn("finish check failed; the run ends", "run", info.RunID, "err", err)
+		}
+		return ""
+	}
+	note = strings.TrimSpace(note)
+	if note != "" {
+		f.done++
+	}
+	return note
 }
 
 // StepCompaction is what the loop needs to compact a thread between the
@@ -970,6 +1030,42 @@ func RunLoop(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 				return out, err
 			}
 			willContinue = willContinue || took
+		}
+
+		// The run is about to end on a final answer: the host may add a
+		// note and give the model one more step to act on it (see
+		// FinishCheck). Only on a normal finish with nothing else to answer
+		// and a step left to take.
+		if !willContinue && step.FinishReason == provider.FinishStop && stepsLeft > 0 && !aborted() {
+			// The hook runs on genCtx, so a stop cancels it.
+			note := input.FinishCheck.note(ctx, genCtx, deps, ports.FinishCheckInfo{
+				ThreadID: threadID, RunID: input.RunID, State: input.State, Text: step.Text, Steps: out.Steps,
+			})
+			if note != "" && !aborted() {
+				// The caps again, now that another step would follow. No
+				// budget for it: the run still ends on its own answer, a
+				// normal finish, not a budget stop.
+				if capHit(marker, true) {
+					out.TokenExhausted, out.CostExhausted = false, false
+				} else {
+					if input.Fenced != nil && input.Fenced() {
+						return out, ErrRunLockLost
+					}
+					// Stored so the next request and any replay carry it, on
+					// a host-note part a client hides.
+					content := hostNoteContent(note, FinishCheckSource, input.RunID)
+					row, err := deps.Storage.Messages.Append(ctx, threadID, ports.NewMessage{Role: ports.RoleUser, Content: content, AgentID: input.AgentID})
+					if err != nil {
+						return out, err
+					}
+					if err := publishAppended(ctx, deps, threadID, row, ""); err != nil {
+						return out, err
+					}
+					messages = append(messages, provider.Message{Role: provider.RoleUser, Content: []provider.Part{{Type: provider.PartText, Text: note}}})
+					promptTokens += contentTokens(content)
+					willContinue = true
+				}
+			}
 		}
 
 		// tool-calls → goai executed the step's tools; the loop feeds the

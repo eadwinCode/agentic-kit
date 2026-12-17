@@ -94,6 +94,8 @@ type (
 	SystemFunc            = ports.SystemFunc
 	PrepareStepFunc       = ports.PrepareStepFunc
 	SettleFunc            = ports.SettleFunc
+	FinishCheckFunc       = ports.FinishCheckFunc
+	FinishCheckInfo       = ports.FinishCheckInfo
 
 	AgentRunState  = ports.AgentRunState
 	StorageContext = ports.StorageContext
@@ -173,6 +175,8 @@ const (
 	// InheritModel is the subagent model value that means "run on the
 	// parent's model". See ports.InheritModel.
 	InheritModel = ports.InheritModel
+	// DefaultMaxFinishChecks is a spec's MaxFinishChecks when it sets none.
+	DefaultMaxFinishChecks = ports.DefaultMaxFinishChecks
 
 	UsageFinished = ports.UsageFinished
 	UsageAborted  = ports.UsageAborted
@@ -371,6 +375,7 @@ const (
 	HITLTTL             = core.HITLTTL
 	ContextTokenCeiling = core.ContextTokenCeiling
 	ContextSummaryType  = core.ContextSummaryType
+	HostNoteType        = core.HostNoteType
 	ImageTokenEstimate  = core.ImageTokenEstimate
 	DefaultModel        = core.DefaultModel
 )
