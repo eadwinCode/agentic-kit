@@ -9,7 +9,7 @@ import type {
   RunRecord,
   SubagentsConfig,
 } from './types.js';
-import { wireId, type SubagentProfile } from './types.js';
+import { INHERIT_MODEL, wireId, type SubagentProfile } from './types.js';
 import type { RuntimePorts } from '../ports/runtime.js';
 import type { RegisteredAgent } from './agent.js';
 import { publish, withPublishEvent } from './publish.js';
@@ -30,6 +30,10 @@ import { compactContext, compactionLine, historyTokens } from './context.js';
 export interface SubagentCtx {
   threadId: string;
   depth: number; // 0 = called from the main agent
+  /** The model key of the run that spawns from here: the main run's at depth
+   *  0, the nested run's own below that. A child whose model is
+   *  `INHERIT_MODEL` runs on it. */
+  model?: string;
   /** This run's subagent cap (§2.7): see RunSlots. */
   slots: RunSlots;
   ports: RuntimePorts; // the §3.2 ports bundle
@@ -154,10 +158,20 @@ export function nestedRawTools(ctx: SubagentCtx, d: NestedDescriptor | undefined
 /** The child's model. A profile's model always wins: the app chose it, and a
  *  model asking for another one (its own key, or a costly one) must not
  *  override that. Only a free-form delegation (no profiles, or a name that is
- *  not one under `allowUnnamed`) may name its own model. */
+ *  not one under `allowUnnamed`) may name its own model.
+ *
+ *  When the pick is `INHERIT_MODEL`, the parent's own key takes its place, so
+ *  nothing after this ever sees `INHERIT_MODEL`. If the parent's key is not
+ *  known, this throws: the child never runs on some other model instead. */
 function nestedModelName(ctx: SubagentCtx, profile: SubagentProfile | undefined, requested?: string): string {
-  if (profile) return profile.model || ctx.sub.model || 'gpt-4o';
-  return requested || ctx.sub.model || 'gpt-4o';
+  const key = (profile ? profile.model : requested) || ctx.sub.model || 'gpt-4o';
+  if (key !== INHERIT_MODEL) return key;
+  // The main run spawns: its key is also on the dispatch ticket.
+  const parent = ctx.model || (ctx.descriptor ? undefined : ctx.resume.model);
+  if (!parent || parent === INHERIT_MODEL) {
+    throw new Error(`subagent model is ${JSON.stringify(INHERIT_MODEL)} but the parent's model is not known`);
+  }
+  return parent;
 }
 
 /** Whether `spawnSubagent` must name a profile: profiles are set and
@@ -226,7 +240,12 @@ export function spawnSubagentTool(ctx: SubagentCtx) {
       }
 
       // Worked out once: the run record and the child must name the same model.
-      const childModel = nestedModelName(ctx, profile, model);
+      let childModel: string;
+      try {
+        childModel = nestedModelName(ctx, profile, model);
+      } catch (err) {
+        return { error: err instanceof Error ? err.message : String(err) };
+      }
       const release = await ctx.slots.acquire(depth, opts.abortSignal ?? ctx.abortSignal);
       try {
         // A nested run is a run (§2.9): same table, distinguished by depth and
@@ -375,17 +394,21 @@ export async function closeNested(
 /** The toolset a nested run sees (§2.7): the delegation config's extra tools,
  *  HITL-wrapped exactly like the parent's, plus view_image and nesting while
  *  depth allows. Default is `view_image` and `spawnSubagent` alone —
- *  destructive tools reach a child only when a workflow grants them. */
+ *  destructive tools reach a child only when a workflow grants them.
+ *  `modelKey` is the key the nested run really runs on, which its own
+ *  children inherit when their model is `INHERIT_MODEL`. */
 function nestedTools(
   ctx: SubagentCtx,
   d: NestedDescriptor,
   frames: HitlFrame[],
+  modelKey: string,
   abortSignal?: AbortSignal,
 ): Record<string, any> {
   const raw: Record<string, any> = {
     ...nestedRawTools(ctx, d),
     spawnSubagent: spawnSubagentTool({
       ...ctx,
+      model: modelKey,
       depth: d.depth,
       agentId: d.agentId,
       frames,
@@ -530,7 +553,7 @@ export async function runNestedAgent(
       kind: ctx.sub.kind ?? 'stream-text',
       model: resolved.instance(),
       messages,
-      tools: nestedTools(ctx, d, frames, abortSignal),
+      tools: nestedTools(ctx, d, frames, modelKey, abortSignal),
       maxSteps,
       abortSignal: abortSignal ?? new AbortController().signal,
       fenced: ctx.fenced,

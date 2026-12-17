@@ -1086,7 +1086,7 @@ func Execute(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 	var subCtx *SubagentCtx
 	if agent.Spec.Subagents != nil {
 		subCtx = &SubagentCtx{
-			IOCtx: ctx, ThreadID: threadID, Depth: 0, Ports: deps,
+			IOCtx: ctx, ThreadID: threadID, Depth: 0, Ports: deps, Model: input.Model,
 			// Made per run: the cap is this run's, never shared with others.
 			Slots: NewRunSlots(deps.Config.SubagentMaxConcurrent),
 			Sub:   *agent.Spec.Subagents, Agent: agent, Ledger: ledger, Resume: resume,

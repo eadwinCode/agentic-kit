@@ -829,6 +829,7 @@ export async function execute(
         ? {
             threadId,
             depth: 0,
+            model: resume.model,
             // Made per run: the cap is this run's, never shared with others.
             slots: new RunSlots(deps.config.subagentMaxConcurrent),
             ports: deps,
