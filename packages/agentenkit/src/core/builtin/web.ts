@@ -3,6 +3,7 @@ import type { BuiltinToolPorts, Fetcher, Search, SearchRecency } from '../../por
 import { wireId } from '../types.js';
 import { fillTokens, providerMeta } from '../usage.js';
 import { activeSegment } from '../segment.js';
+import { isHostNote } from '../messages.js';
 import { recordToolUsage, toolUseRow, type ToolRun } from './run.js';
 
 export interface WebSearchOptions {
@@ -88,7 +89,8 @@ async function knownUrl(run: ToolRun, url: string): Promise<boolean> {
   if (await run.deps.kv.get(knownKey(run, url))) return true;
   const want = sameUrl(url);
   for (const m of await run.deps.storage.messages.list(run.threadId, { agentId: null })) {
-    if (m.role !== 'user') continue;
+    // A host note is the host's text, not the user's.
+    if (m.role !== 'user' || isHostNote(m)) continue;
     for (const link of messageText(m.content).match(USER_LINK) ?? []) {
       if (sameUrl(link.replace(/[.,;:!?]+$/, '')) === want) return true;
     }

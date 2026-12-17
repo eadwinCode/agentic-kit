@@ -29,6 +29,10 @@ type AgentArgs struct {
 	OnChunk     func(provider.StreamChunk)
 	OnSettle    ports.SettleFunc
 	OnFinish    func(ports.RunFinishInfo)
+	// BeforeFinish and MaxFinishChecks are the main run's check before it
+	// ends on a final answer (see ports.FinishCheckFunc).
+	BeforeFinish    ports.FinishCheckFunc
+	MaxFinishChecks int
 }
 
 // RegisteredAgent is the registry entry behind a handle: the bound
@@ -134,7 +138,8 @@ func NewStreamTextAgent(scope ScopeFn, spec ports.StreamTextAgentSpec) *Handle {
 		Name: spec.Name, Kind: ports.KindStreamText,
 		Spec: SpecDefaults{Model: spec.Model, Subagents: spec.Subagents, TokenBudget: spec.TokenBudget,
 			CostBudgetMicros: spec.CostBudgetMicros, ProviderOptions: spec.ProviderOptions},
-		Args: AgentArgs{System: spec.System, SystemFn: spec.SystemFn, PrepareStep: spec.PrepareStep, Tools: spec.Tools, Options: spec.Options, OnChunk: spec.OnChunk, OnSettle: spec.OnSettle, OnFinish: spec.OnFinish},
+		Args: AgentArgs{System: spec.System, SystemFn: spec.SystemFn, PrepareStep: spec.PrepareStep, Tools: spec.Tools, Options: spec.Options, OnChunk: spec.OnChunk, OnSettle: spec.OnSettle, OnFinish: spec.OnFinish,
+			BeforeFinish: spec.BeforeFinish, MaxFinishChecks: spec.MaxFinishChecks},
 	})
 }
 
@@ -144,6 +149,7 @@ func NewGenerateTextAgent(scope ScopeFn, spec ports.GenerateTextAgentSpec) *Hand
 		Name: spec.Name, Kind: ports.KindGenerateText,
 		Spec: SpecDefaults{Model: spec.Model, Subagents: spec.Subagents, TokenBudget: spec.TokenBudget,
 			CostBudgetMicros: spec.CostBudgetMicros, ProviderOptions: spec.ProviderOptions},
-		Args: AgentArgs{System: spec.System, SystemFn: spec.SystemFn, PrepareStep: spec.PrepareStep, Tools: spec.Tools, Options: spec.Options, OnSettle: spec.OnSettle, OnFinish: spec.OnFinish},
+		Args: AgentArgs{System: spec.System, SystemFn: spec.SystemFn, PrepareStep: spec.PrepareStep, Tools: spec.Tools, Options: spec.Options, OnSettle: spec.OnSettle, OnFinish: spec.OnFinish,
+			BeforeFinish: spec.BeforeFinish, MaxFinishChecks: spec.MaxFinishChecks},
 	})
 }

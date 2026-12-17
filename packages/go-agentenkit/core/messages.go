@@ -25,9 +25,20 @@ import (
 //	  "providerOptions":{"google":{"thoughtSignature":"..."}}},
 //	 {"type":"tool-result","toolCallId":"c1","toolName":"lookup","result":{...}},
 //	 {"type":"image","image":"https://…","mimeType":"image/png"}]
+//	[{"type":"host-note","text":"...","source":"finish-check","runId":"r1"}]
+//	                                                    – a host note (user row)
 
 // ContextSummaryType marks a compaction summary envelope (§2.6).
 const ContextSummaryType = "CONTEXT_SUMMARY"
+
+// HostNoteType is the part type of a host note: text the host added to the
+// conversation, not something a person typed. It is stored on a user row so
+// the model reads it as a short user turn, and a client hides it by its
+// type. The finish check (BeforeFinish) writes one.
+const HostNoteType = "host-note"
+
+// FinishCheckSource is the Source of a host note the finish check wrote.
+const FinishCheckSource = "finish-check"
 
 // ContentPart is one element of a stored parts array.
 type ContentPart struct {
@@ -51,6 +62,10 @@ type ContentPart struct {
 	// Status is a park-result part's outcome: "finished", "denied" or
 	// "timed_out" (see parkResultContent).
 	Status string `json:"status,omitempty"`
+	// Source is what wrote a host-note part, such as "finish-check".
+	Source string `json:"source,omitempty"`
+	// RunID is the run a host-note part was written in.
+	RunID string `json:"runId,omitempty"`
 	// ProviderOptions is a provider's own data on a text, reasoning or
 	// tool-call part, keyed by provider: the AI SDK field, so both runtimes
 	// read the same rows. It goes back to the provider on the next call.
@@ -396,12 +411,26 @@ func MessageFromDTO(m ports.MessageDTO) provider.Message {
 			}
 		case "park-result":
 			out.Content = append(out.Content, provider.Part{Type: provider.PartText, Text: parkResultText(p)})
-		case "session-report":
-			// A session's report: the model reads its text.
+		case "session-report", HostNoteType:
+			// A session's report, or a host note: the model reads its text.
 			out.Content = append(out.Content, provider.Part{Type: provider.PartText, Text: p.Text})
 		}
 	}
 	return out
+}
+
+// hostNoteContent is a host note's stored content: one host-note part.
+func hostNoteContent(text, source, runID string) json.RawMessage {
+	return PartsContent([]ContentPart{{Type: HostNoteType, Text: text, Source: source, RunID: runID}})
+}
+
+// isHostNote reports whether a stored message is a host note.
+func isHostNote(m ports.MessageDTO) bool {
+	if m.Role != ports.RoleUser {
+		return false
+	}
+	parts := ParseContent(m.Content)
+	return len(parts) > 0 && parts[0].Type == HostNoteType
 }
 
 // Park result statuses: how a detached park's job ended.
@@ -476,7 +505,9 @@ func MessagesFromDTOs(rows []ports.MessageDTO) []provider.Message {
 	out := make([]provider.Message, 0, len(rows))
 	for i, r := range rows {
 		if _, isSummary := summaryOf(r); isSummary {
-			asUser := i+1 == len(rows) || rows[i+1].Role != ports.RoleUser
+			// A host note is not a user turn: the summary must not go as a
+			// system message before one, or the kept request is lost.
+			asUser := i+1 == len(rows) || rows[i+1].Role != ports.RoleUser || isHostNote(rows[i+1])
 			// The kept user turn is the latest request only while no newer
 			// one follows; after that it is history, and the summary has it.
 			keep := asUser && !hasUserTurn(rows[i+1:])

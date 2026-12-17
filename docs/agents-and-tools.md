@@ -76,6 +76,82 @@ prepareStep: (threadId, state, messages) => [
 ],
 ```
 
+### A check before the run ends
+
+Sometimes the model gives its final answer but has left something undone,
+like items on a to-do list it never ticked off. `beforeFinish` (Go:
+`BeforeFinish`) lets the host check for that. It is called when the model's
+step is a final answer (no tool calls) and the run is about to end. If it
+returns a note, the kit adds the note to the conversation and runs one more
+step, so the model can act on it (call tools, then answer again). If it
+returns nothing, the run ends as usual.
+
+```ts
+runtime.createStreamTextAgent({
+  name: 'builder',
+  beforeFinish: async (info) => {
+    const open = await workflows.openItems(info.threadId);
+    return open.length > 0
+      ? "Before you finish: mark your workflow's items done or skipped, or set it incomplete."
+      : ''; // nothing to say: the run ends
+  },
+  maxFinishChecks: 1, // the default
+});
+```
+
+```go
+rt.CreateStreamTextAgent(agentenkit.StreamTextAgentSpec{
+	Name: "builder",
+	BeforeFinish: func(ctx context.Context, info agentenkit.FinishCheckInfo) (string, error) {
+		open, err := workflows.OpenItems(ctx, info.ThreadID)
+		if err != nil || len(open) == 0 {
+			return "", err // an error is logged and the run ends
+		}
+		return "Before you finish: mark your workflow's items done or skipped, or set it incomplete.", nil
+	},
+	MaxFinishChecks: 1, // the default
+})
+```
+
+The hook gets the thread id, the run id, the run's [state](./run-state.md),
+the final answer's text, the steps so far and which check this is (from 1).
+In TS it also gets `abortSignal`; in Go its `ctx` is the run's. Both end on a
+user stop, so keep the hook quick and let it stop with the run.
+
+Rules:
+
+- **Only on a normal finish.** The hook is called only when nothing else
+  keeps the run going: no tool calls, and no message from the user waiting
+  in the inbox (the run answers that first, and the check comes after). It
+  is never called when the run is stopped, fails, runs out of budget, has no
+  step left (`maxSteps`), parks on an approval or waits for a job. If a stop
+  lands while the hook runs, the hook's signal fires, the note is dropped
+  and the run ends cancelled.
+- **At most `maxFinishChecks` notes per run** (Go: `MaxFinishChecks`), 1 by
+  default. The count holds across a park and a retry, so the check can never
+  loop. An empty note does not count.
+- **The extra step is a normal step.** The budget checks run again before it
+  (with `willContinue` set), and stop, max steps and `systemFn` /
+  `prepareStep` apply as for any step. If the budget says no, the note is
+  dropped and the run ends on its answer as `completed`, not as a budget
+  stop.
+- **A failing hook ends the run normally.** A throw (Go: an error or a
+  panic) is logged and read as no note.
+- **Off by default.** A spec without the hook runs as before.
+- **Main agent only.** It runs for the agent's own runs (a
+  [session](./sessions.md) runs its own agent's hook), never for the
+  subagents it spawns; subagents have no hook of their own.
+
+The note is stored as a user turn with one `host-note` part:
+`{ type: 'host-note', text, source: 'finish-check', runId }`. The model reads
+it as a short user message, so it works the same with every provider. History
+and replay carry it, and a `MESSAGE_APPENDED` event goes out for it like any
+row. The user did not type it, so a chat UI should hide parts of type
+`host-note` (`HOST_NOTE_TYPE`, Go: `agentenkit.HostNoteType`). The kit does
+not treat it as the user's words either: compaction never keeps it as "the
+user's latest request", and a link in it does not count as one the user
+wrote for `web_fetch`.
+
 ## Models
 
 `resolveModel` turns your registry key into the two things the platform needs:

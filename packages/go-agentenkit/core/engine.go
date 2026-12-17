@@ -527,6 +527,30 @@ func finishedEarlier(ctx context.Context, deps ports.RuntimePorts, threadID, run
 	return text, true
 }
 
+// countFinishNotes counts the notes the finish check already added in a run,
+// in its earlier segments (a park, a retry). A run with no id has none.
+func countFinishNotes(ctx context.Context, deps ports.RuntimePorts, threadID, runID string) (int, error) {
+	if runID == "" {
+		return 0, nil
+	}
+	msgs, err := deps.Storage.Messages.List(ctx, threadID, ports.MainAgent)
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, m := range msgs {
+		if m.Role != ports.RoleUser {
+			continue
+		}
+		for _, p := range ParseContent(m.Content) {
+			if p.Type == HostNoteType && p.Source == FinishCheckSource && p.RunID == runID {
+				n++
+			}
+		}
+	}
+	return n, nil
+}
+
 // runSettled reports whether a run's settle already ran (§5.6). A run with
 // no record is not.
 func runSettled(ctx context.Context, deps ports.RuntimePorts, runID string) bool {
@@ -1260,6 +1284,15 @@ func Execute(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 			return messages, HistoryTokens(history), nil
 		}
 		_, line, tail := CompactionLine(deps, input.Model)
+		// The check before the run ends on a final answer, shared by both
+		// tries below so they count its notes together.
+		var finishCheck *FinishCheck
+		if agent.Args.BeforeFinish != nil {
+			finishCheck = &FinishCheck{
+				Check: agent.Args.BeforeFinish, Max: agent.Args.MaxFinishChecks,
+				Count: func(c context.Context) (int, error) { return countFinishNotes(c, deps, threadID, runID) },
+			}
+		}
 		runLoop := func(force bool, steps int) (*LoopOutcome, error) {
 			messages, tokens, err := compact(CompactOptions{Force: force})
 			if err != nil {
@@ -1277,6 +1310,7 @@ func Execute(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 				CostBudgetMicros: costBudget, BillingRunID: billingRunID,
 				ModelKey: input.Model, ModelID: model.WireID(input.Model), AgentName: agent.Name,
 				CacheSystemPrompt: deps.Config.PromptCaching,
+				FinishCheck:       finishCheck,
 				// One canonical path for every client: durable log + live bus (§2.1,
 				// §2.2), with token deltas merged (see chunkBatcher).
 				PublishChunk: func(p map[string]any) {

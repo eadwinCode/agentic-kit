@@ -15,14 +15,14 @@ const isImagePart = (p: unknown): p is ImagePart =>
   !!p && typeof p === 'object' && (p as { type?: unknown }).type === 'image';
 
 /** Whether a stored message is something a person sent. A summary is not,
- *  and neither is a detached park's result, which is stored on a user row but
- *  is the platform reporting back. */
+ *  and neither is a detached park's result or a host note, which are stored on
+ *  a user row but come from the platform or the host. */
 function isUserTurn(m: { role: string; content: unknown }): boolean {
   if (m.role !== 'user' || summaryOf(m)) return false;
   if (!Array.isArray(m.content) || m.content.length === 0) return true;
   return m.content.some((p) => {
     const type = (p as { type?: unknown } | null)?.type;
-    return type !== 'park-result' && type !== 'session-report';
+    return type !== 'park-result' && type !== 'session-report' && type !== 'host-note';
   });
 }
 

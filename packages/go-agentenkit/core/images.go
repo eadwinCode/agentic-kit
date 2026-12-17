@@ -54,15 +54,15 @@ func TrimOldImages(history []ports.MessageDTO, keepTurns int) []ports.MessageDTO
 }
 
 // isUserTurn reports whether a stored message is something a person sent.
-// A summary is not, and neither is a detached park's result, which is
-// stored on a user row but is the platform reporting back.
+// A summary is not, and neither is a detached park's result or a host note,
+// which are stored on a user row but come from the platform or the host.
 func isUserTurn(m ports.MessageDTO) bool {
 	if _, isSummary := summaryOf(m); isSummary || m.Role != ports.RoleUser {
 		return false
 	}
 	parts := ParseContent(m.Content)
 	for _, p := range parts {
-		if p.Type != "park-result" && p.Type != "session-report" {
+		if p.Type != "park-result" && p.Type != "session-report" && p.Type != HostNoteType {
 			return true
 		}
 	}

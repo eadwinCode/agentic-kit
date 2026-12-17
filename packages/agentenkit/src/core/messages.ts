@@ -46,6 +46,37 @@ export function promptMessage(m: { role: string; content: unknown }): { role: st
 
 const CONTEXT_SUMMARY = 'CONTEXT_SUMMARY';
 
+/** The part type of a host note: text the host added to the conversation,
+ *  not something a person typed. It is stored on a user row so the model
+ *  reads it as a short user turn, and a client hides it by its type. The
+ *  finish check (`beforeFinish`) writes one. */
+export const HOST_NOTE_TYPE = 'host-note';
+
+/** The `source` of a host note the finish check wrote. */
+export const FINISH_CHECK_SOURCE = 'finish-check';
+
+/** A host note as it is stored: one part on a user turn. */
+export interface HostNotePart {
+  type: 'host-note';
+  /** What the model reads. */
+  text: string;
+  /** What wrote it, such as "finish-check". */
+  source: string;
+  /** The run it was written in. */
+  runId?: string;
+}
+
+/** A host note's stored content: one host-note part. */
+export function hostNoteContent(text: string, source: string, runId?: string): HostNotePart[] {
+  return [{ type: 'host-note', text, source, ...(runId ? { runId } : {}) }];
+}
+
+/** Whether a stored message is a host note. */
+export function isHostNote(m: { role: string; content: unknown }): boolean {
+  return m.role === 'user' && Array.isArray(m.content)
+    && (m.content[0] as { type?: unknown } | undefined)?.type === HOST_NOTE_TYPE;
+}
+
 /** Reads a stored message as a compaction summary: whether it is one, and the
  *  last message it covers (null on one written before the mark). */
 export function summaryOf(m: { content: unknown }): { coversUpTo: string | null } | null {
@@ -86,10 +117,13 @@ export function promptHistory<T extends { id: string; content: unknown }>(histor
 export const promptMessages = (messages: Array<{ role: string; content: unknown }>) =>
   messages.map((m, i) => {
     if (!summaryOf(m)) return promptMessage(m);
-    const asUser = messages[i + 1]?.role !== 'user';
+    // A host note is not a user turn: the summary must not go as a system
+    // message before one, or the kept request is lost.
+    const next = messages[i + 1];
+    const asUser = next?.role !== 'user' || isHostNote(next);
     // The kept user turn is the latest request only while no newer one
     // follows; after that it is history, and the summary has it.
-    const keep = asUser && !messages.slice(i + 1).some((n) => n.role === 'user');
+    const keep = asUser && !messages.slice(i + 1).some((n) => n.role === 'user' && !isHostNote(n));
     return summaryMessage(m, asUser, keep);
   });
 

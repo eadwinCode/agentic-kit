@@ -312,6 +312,38 @@ type PrepareStepFunc func(ctx context.Context, threadID string, state AgentRunSt
 // redelivered. Keep it idempotent on RunID.
 type SettleFunc func(ctx context.Context, info RunFinishInfo) error
 
+// FinishCheckInfo is what a spec's BeforeFinish sees when the run is about
+// to end on a final answer.
+type FinishCheckInfo struct {
+	ThreadID string
+	RunID    string
+	// State is the run's state (§2.10).
+	State AgentRunState
+	// Text is the final answer the model just gave.
+	Text string
+	// Steps is how many steps this part of the run has made so far.
+	Steps int
+	// Check is which check this is in the run, counted from 1.
+	Check int
+}
+
+// FinishCheckFunc is a spec's check at the end of a run (see BeforeFinish).
+// It runs when the model gave a final answer (no tool calls) and the run is
+// about to end. A non-empty note is added to the conversation as a host note
+// and the run takes one more step, so the model can act on it. An empty note
+// lets the run end. An error is logged and the run ends as if the note were
+// empty.
+//
+// It is called only when nothing else keeps the run going (no tool calls, no
+// message waiting in the inbox) and a step is left. Never on a stop, a
+// failure, a spent budget or a park. ctx is cancelled by a user stop: keep
+// the hook quick, and it ends with the stop.
+type FinishCheckFunc func(ctx context.Context, info FinishCheckInfo) (note string, err error)
+
+// DefaultMaxFinishChecks is how many notes BeforeFinish may add in one run
+// when the spec sets no MaxFinishChecks.
+const DefaultMaxFinishChecks = 1
+
 // Why a run was refused, for a host that answers differently to each.
 const (
 	// RefusedActiveRun: the thread already has a run.
@@ -524,6 +556,15 @@ type StreamTextAgentSpec struct {
 	Options []goai.Option
 	// OnChunk fires per stream chunk, after the platform persisted it.
 	OnChunk func(chunk provider.StreamChunk)
+	// BeforeFinish is checked when the run is about to end on a final
+	// answer. A note it returns is added as a hidden host note and the run
+	// takes one more step. Nil, the default, changes nothing. See
+	// FinishCheckFunc. It runs for this agent's own runs only, never for the
+	// subagents it spawns.
+	BeforeFinish FinishCheckFunc
+	// MaxFinishChecks is the most notes BeforeFinish may add in one run.
+	// Zero means DefaultMaxFinishChecks (1).
+	MaxFinishChecks int
 	// OnSettle runs after the last step and before the terminal state is
 	// written; an error fails the run. See SettleFunc.
 	OnSettle SettleFunc
@@ -544,6 +585,9 @@ type GenerateTextAgentSpec struct {
 	PrepareStep      PrepareStepFunc
 	Tools            []Tool
 	Options          []goai.Option
-	OnSettle         SettleFunc
-	OnFinish         func(info RunFinishInfo)
+	// BeforeFinish and MaxFinishChecks: see StreamTextAgentSpec.
+	BeforeFinish    FinishCheckFunc
+	MaxFinishChecks int
+	OnSettle        SettleFunc
+	OnFinish        func(info RunFinishInfo)
 }
