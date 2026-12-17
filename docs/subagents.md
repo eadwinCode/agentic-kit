@@ -141,6 +141,40 @@ it can with no profiles; give your `resolveModel` only the keys you are happy
 to pay for. And a plain subagent only has the shared `tools`: if you set none,
 it can do little more than reply.
 
+### Running on the parent's model
+
+Sometimes a child must run on the same model as its parent, and the parent's
+model changes per run: the user picks it, an "Auto" choice picks it, or a team
+brings its own key. Set the child's model to `INHERIT_MODEL` (`InheritModel`
+in Go). Its value is `"@parent"`. It works for a profile's `model` and for
+`subagents.model`.
+
+```ts
+import { INHERIT_MODEL } from 'agentenkit';
+
+subagents: {
+  profiles: { 'section-builder': { tools: builderTools, model: INHERIT_MODEL } },
+},
+```
+
+```go
+Subagents: &agentenkit.SubagentsConfig{
+	Profiles: map[string]agentenkit.SubagentProfile{
+		"section-builder": {Tools: builderTools, Model: agentenkit.InheritModel},
+	},
+},
+```
+
+The kit swaps in the parent's real key before the child starts. "The parent"
+is the run that spawns the child: the main run's model at depth 1, and the
+spawning subagent's own model deeper down, so it chains. The child's run
+record, `resolveModel`, the context window and pricing all see that real key.
+`resolveModel` is never given `"@parent"`.
+
+A profile still ignores any model the call asks for. If the parent's model is not known, or its key does not resolve,
+the spawn fails with a clear error; the child never runs on some
+other model instead.
+
 ## What a child gets
 
 A child receives its **brief**, not the parent's transcript. Its turns are

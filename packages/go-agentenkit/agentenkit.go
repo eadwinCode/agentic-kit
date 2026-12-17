@@ -170,6 +170,9 @@ const (
 	KindTool       = ports.KindTool
 	// ToolUsePrefix starts the Model of a row for one use of a paid tool service.
 	ToolUsePrefix = ports.ToolUsePrefix
+	// InheritModel is the subagent model value that means "run on the
+	// parent's model". See ports.InheritModel.
+	InheritModel = ports.InheritModel
 
 	UsageFinished = ports.UsageFinished
 	UsageAborted  = ports.UsageAborted

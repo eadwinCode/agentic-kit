@@ -14,6 +14,9 @@ import { DEFAULT_CONFIG, resolveConfig, type AgentConfig } from '../src/core/typ
 import { PRIORITY_LOW, UnsupportedError } from '../src/ports/queue.js';
 import type { RunFinishInfo } from '../src/ports/runtime.js';
 import { subagents } from './stream-helpers.js';
+import { INHERIT_MODEL } from '../src/core/types.js';
+import { spawnSubagent } from '../src/core/builtin/run.js';
+import { spawnSubagentTool, type SubagentCtx } from '../src/core/subagent.js';
 
 // Workstream K: the features the Go runtime had and this one did not, under
 // the same test names as their Go cases (spec_hooks_test.go,
@@ -396,6 +399,137 @@ describe('subagent profiles (§2.7)', () => {
     await h.next();
     expect(sent).toEqual(['a@b.c']); // the profile's tool ran on approval
     expect(h.lastTerminal(ran.threadId)?.state).toBe('COMPLETED');
+  });
+
+  /** Each child's model, by its run record. */
+  const childModels = async (h: Awaited<ReturnType<typeof harness>>, threadId: string) => {
+    const started = (await subagents(h.runtime.ports(), threadId)).started;
+    return Promise.all(started.map(async (s) => (await h.admin.runs.get(s.subagentId))?.model));
+  };
+
+  it('a profile with INHERIT_MODEL runs on the parent model', async () => {
+    const h = await harness([
+      // The call asks for a model anyway: a profile ignores it.
+      { calls: [{ id: 's1', name: 'spawnSubagent', args: { name: 'builder', instructions: 'build', model: 'picked-model' } }] },
+      { text: 'child: built' },
+      { text: 'parent: done' },
+    ]);
+    const chat = h.runtime.createStreamTextAgent({
+      name: 'chat', model: 'gpt-4o',
+      subagents: { allowUnnamed: true, profiles: { builder: { system: 'You build.', model: INHERIT_MODEL } } },
+    });
+    // The run's own model, as an app would pick it per run.
+    const ran = await chat.run({ prompt: 'go', model: 'byok:team-1' });
+    await h.next();
+    expect(h.lastTerminal(ran.threadId)?.state).toBe('COMPLETED');
+    expect(await childModels(h, ran.threadId)).toEqual(['byok:team-1']);
+    expect(h.resolved.length).toBeGreaterThan(0);
+    for (const key of h.resolved) expect(key).toBe('byok:team-1');
+  });
+
+  it('INHERIT_MODEL chains two deep', async () => {
+    const h = await harness(
+      [
+        { calls: [{ id: 's1', name: 'spawnSubagent', args: { name: 'planner', instructions: 'plan' } }] },
+        // The planner (on its own model) spawns a builder, which inherits it.
+        { calls: [{ id: 's2', name: 'spawnSubagent', args: { name: 'builder', instructions: 'build' } }] },
+        // The builder spawns another builder, which inherits the same key.
+        { calls: [{ id: 's3', name: 'spawnSubagent', args: { name: 'builder', instructions: 'build more' } }] },
+        { text: 'inner builder: done' },
+        { text: 'builder: done' },
+        { text: 'planner: done' },
+        { text: 'parent: done' },
+      ],
+      { subagentMaxDepth: 3 },
+    );
+    const chat = h.runtime.createStreamTextAgent({
+      name: 'chat', model: 'gpt-4o',
+      subagents: {
+        profiles: {
+          planner: { system: 'You plan.', model: 'planner-model' },
+          builder: { system: 'You build.', model: INHERIT_MODEL },
+        },
+      },
+    });
+    const ran = await chat.run({ prompt: 'go', model: 'byok:team-1' });
+    await h.next();
+    expect(h.lastTerminal(ran.threadId)?.state).toBe('COMPLETED');
+    // Each builder takes the model of the run that spawned it.
+    expect(await childModels(h, ran.threadId)).toEqual(['planner-model', 'planner-model', 'planner-model']);
+    expect(h.resolved).not.toContain(INHERIT_MODEL);
+  });
+
+  it('config INHERIT_MODEL for plain subagents', async () => {
+    const h = await harness([
+      { calls: [{ id: 's1', name: 'spawnSubagent', args: { name: 'helper', instructions: 'help' } }] },
+      { text: 'child: ok' },
+      // A plain subagent may still name its own model.
+      { calls: [{ id: 's2', name: 'spawnSubagent', args: { name: 'helper', instructions: 'help', model: 'gpt-4o-mini' } }] },
+      { text: 'child: ok' },
+      { text: 'parent: done' },
+    ]);
+    const chat = h.runtime.createStreamTextAgent({ name: 'chat', model: 'gpt-4o', subagents: { model: INHERIT_MODEL } });
+    const ran = await chat.run({ prompt: 'go', model: 'auto:pick-1' });
+    await h.next();
+    expect(h.lastTerminal(ran.threadId)?.state).toBe('COMPLETED');
+    expect(await childModels(h, ran.threadId)).toEqual(['auto:pick-1', 'gpt-4o-mini']);
+    expect(h.resolved).not.toContain(INHERIT_MODEL);
+  });
+
+  it("toolRun's spawnSubagent inherits the parent model", async () => {
+    const h = await harness([
+      { calls: [{ id: 'c1', name: 'delegate' }] },
+      { text: 'child answer' },
+      { text: 'parent done' },
+    ]);
+    const chat = h.runtime.createStreamTextAgent({
+      name: 'chat', model: 'gpt-4o',
+      subagents: { profiles: { builder: { system: 'You build.', model: INHERIT_MODEL } } },
+      tools: {
+        delegate: tool({
+          inputSchema: z.object({}),
+          execute: async (_: unknown, o: any) =>
+            spawnSubagent(o, { name: 'builder', instructions: 'build', model: 'picked-model' }),
+        }),
+      },
+    });
+    const ran = await chat.run({ prompt: 'go', model: 'byok:team-1' });
+    await h.next();
+    expect(h.lastTerminal(ran.threadId)?.state).toBe('COMPLETED');
+    expect(await childModels(h, ran.threadId)).toEqual(['byok:team-1']);
+    expect(h.resolved).not.toContain(INHERIT_MODEL);
+  });
+
+  it('INHERIT_MODEL with no parent model fails the spawn', async () => {
+    // A nested spawner with no model of its own: the dispatch ticket's model
+    // is the main run's, not this parent's, so it must not be used.
+    const ctx = {
+      depth: 1,
+      descriptor: { agentId: 'a1', name: 'planner', model: '', depth: 1 },
+      ports: { config: { subagentMaxDepth: 3 } },
+      sub: { profiles: { builder: { model: INHERIT_MODEL } } },
+      resume: { agent: 'chat', model: 'main-model' },
+    } as unknown as SubagentCtx;
+    const out = await spawnSubagentTool(ctx).execute!({ name: 'builder', instructions: 'x' } as any, {} as any);
+    expect(JSON.stringify(out)).toContain("the parent's model is not known");
+  });
+
+  it('an inherited key that does not resolve fails the spawn', async () => {
+    // It must not fall back to the main run's model, which below depth 1 is
+    // not the parent's.
+    const ctx = {
+      depth: 1,
+      model: 'parent-model',
+      descriptor: { agentId: 'a1', name: 'planner', model: 'parent-model', depth: 1 },
+      ports: {
+        config: { subagentMaxDepth: 3 },
+        resolveModel: () => { throw new Error('no such key'); },
+      },
+      sub: { profiles: { builder: { model: INHERIT_MODEL } } },
+      resume: { agent: 'chat', model: 'main-model' },
+    } as unknown as SubagentCtx;
+    const out = await spawnSubagentTool(ctx).execute!({ name: 'builder', instructions: 'x' } as any, {} as any);
+    expect(JSON.stringify(out)).toContain('parent\'s model \\"parent-model\\" did not resolve');
   });
 });
 

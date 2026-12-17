@@ -125,7 +125,7 @@ export {
 export type { AgentRunState, BoundStorage, StorageContext } from './core/state.js';
 export type { AdminThread, ThreadStart, StepRecord, RunFilter, AdminThreadFilter, RunCursor, RunDeltas, RunTotals } from './ports/admin.js';
 export type { BillingCheck } from './core/types.js';
-export { isToolUse, TOOL_USE_PREFIX } from './core/types.js';
+export { INHERIT_MODEL, isToolUse, TOOL_USE_PREFIX } from './core/types.js';
 export { claimRun, inboxClaimKey, inboxKey, interruptKey, redriveKey, runIdKey } from './core/keys.js';
 export { countTokens, sumUsage, emptyTotals, UsageMerger, type UsageGroup } from './core/usage.js';
 

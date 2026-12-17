@@ -511,7 +511,8 @@ export interface SubagentsConfig {
    *  SUBAGENT_STARTED / SUBAGENT_COMPLETED / SUBAGENT_FAILED. */
   kind?: AgentKind;
   /** Registry key used when a delegation call omits `model`, or for a
-   *  profile that has no `model` of its own. */
+   *  profile that has no `model` of its own. `INHERIT_MODEL` runs the child
+   *  on the model of the run that spawns it. */
   model?: string;
   /** Extra tools merged into every spawned subagent's toolset
    *  (HITL-wrapped identically to the parent's tools). */
@@ -538,6 +539,14 @@ export interface SubagentsConfig {
   allowUnnamed?: boolean;
 }
 
+/** A reserved model value for `SubagentsConfig.model` and
+ *  `SubagentProfile.model`. It means "run on the parent's model": the model of
+ *  the run that spawns the child, whatever that run was given. The kit puts
+ *  the parent's real key in its place before the child starts, so the child's
+ *  run record, `resolveModel` and pricing all see a normal key, never this
+ *  one. At depth 2 and below the parent is itself a subagent, so it chains. */
+export const INHERIT_MODEL = '@parent';
+
 /** One named specialist a run may delegate to. */
 export interface SubagentProfile {
   /** Shown to the model beside the name, so it can choose. */
@@ -549,7 +558,8 @@ export interface SubagentProfile {
   prepareStep?: import('../ports/runtime.js').PrepareStepFn;
   /** Registry key the child always runs on, whatever the calling model
    *  asks for. Absent falls back to the config's `model`, then the
-   *  default. */
+   *  default. `INHERIT_MODEL` runs the child on the model of the run that
+   *  spawns it. */
   model?: string;
   /** The child's own tools, HITL-wrapped like the parent's. They replace the
    *  shared `tools` above. */

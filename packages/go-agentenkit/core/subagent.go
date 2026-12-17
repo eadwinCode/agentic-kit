@@ -24,6 +24,10 @@ type SubagentCtx struct {
 	IOCtx    context.Context
 	ThreadID string
 	Depth    int // 0 = called from the main agent
+	// Model is the model key of the run that spawns from here: the main
+	// run's at depth 0, the nested run's own below that. A child whose model
+	// is InheritModel runs on it.
+	Model string
 	// Slots caps how many subagents this run has going at once (§2.7).
 	Slots *RunSlots
 	Ports ports.RuntimePorts
@@ -173,18 +177,43 @@ func nestedRawTools(sctx *SubagentCtx, d *ports.NestedDescriptor) []ports.Tool {
 // costly one) must not override that. Only a free-form delegation (no
 // profiles, or a name that is not one under AllowUnnamed) may name its own
 // model.
-func nestedModelName(sctx *SubagentCtx, profile *ports.SubagentProfile, requested string) string {
-	if profile != nil {
-		if profile.Model != "" {
-			return profile.Model
-		}
-	} else if requested != "" {
-		return requested
+//
+// When the pick is InheritModel, the parent's own key takes its place, so
+// nothing after this ever sees InheritModel. If the parent's key is not
+// known, the spawn fails: it never runs on some other model instead.
+func nestedModelName(sctx *SubagentCtx, profile *ports.SubagentProfile, requested string) (string, error) {
+	key := DefaultModel
+	switch {
+	case profile != nil && profile.Model != "":
+		key = profile.Model
+	case profile == nil && requested != "":
+		key = requested
+	case sctx.Sub.Model != "":
+		key = sctx.Sub.Model
 	}
-	if sctx.Sub.Model != "" {
-		return sctx.Sub.Model
+	if key != ports.InheritModel {
+		return key, nil
 	}
-	return DefaultModel
+	parent := sctx.Model
+	if parent == "" && sctx.Descriptor == nil {
+		// The main run spawns: its key is also on the dispatch ticket.
+		parent = sctx.Resume.Model
+	}
+	if parent == "" || parent == ports.InheritModel {
+		return "", fmt.Errorf("subagent model is %q but the parent's model is not known", ports.InheritModel)
+	}
+	return parent, nil
+}
+
+// inheritsModel reports whether nestedModelName's pick was InheritModel.
+func inheritsModel(sctx *SubagentCtx, profile *ports.SubagentProfile, requested string) bool {
+	switch {
+	case profile != nil && profile.Model != "":
+		return profile.Model == ports.InheritModel
+	case profile == nil && requested != "":
+		return requested == ports.InheritModel
+	}
+	return sctx.Sub.Model == ports.InheritModel
 }
 
 // onlyProfiles reports whether spawnSubagent must name a profile: profiles
@@ -272,6 +301,19 @@ func spawnSubagent(ctx context.Context, sctx *SubagentCtx, in spawnInput) (strin
 		return jsonString(map[string]any{"error": fmt.Sprintf(
 			"Unknown subagent %q; use one of: %s", in.Name, strings.Join(profileNames(sctx), ", "))}), nil
 	}
+	// Worked out once: the run record and the child must name the same model.
+	model, err := nestedModelName(sctx, profile, in.Model)
+	if err == nil && inheritsModel(sctx, profile, in.Model) {
+		// An inherited key must resolve as it is. The usual fallback for a
+		// bad key (resolveNestedModel) would run the child on the main run's
+		// model, which below depth 1 is not the parent's.
+		if _, rerr := sctx.Ports.ResolveModel(model); rerr != nil {
+			err = fmt.Errorf("subagent model is %q but the parent's model %q did not resolve: %w", ports.InheritModel, model, rerr)
+		}
+	}
+	if err != nil {
+		return jsonString(map[string]any{"error": err.Error()}), nil
+	}
 	release, err := sctx.Slots.Acquire(ctx, depth)
 	if err != nil {
 		return "", err
@@ -288,7 +330,7 @@ func spawnSubagent(ctx context.Context, sctx *SubagentCtx, in spawnInput) (strin
 	}
 	rec := ports.NewRunRecord{
 		ID: NewID(), ThreadID: sctx.ThreadID, ParentRunID: parent, Depth: depth,
-		Agent: in.Name, Model: nestedModelName(sctx, profile, in.Model),
+		Agent: in.Name, Model: model,
 	}
 	if cfg.RecordPayloads {
 		// A nested run's "prompt" is the brief it was delegated (§2.7).
@@ -396,8 +438,12 @@ func closeNested(ctx context.Context, sctx *SubagentCtx, run *ports.RunRecord, o
 // view_image and nesting while depth allows. Default is view_image and
 // spawnSubagent alone; destructive tools reach a child only when a workflow
 // grants them.
-func nestedTools(sctx *SubagentCtx, d ports.NestedDescriptor, frames []HitlFrame) []ports.Tool {
+//
+// modelKey is the key the nested run really runs on, which its own children
+// inherit when their model is InheritModel.
+func nestedTools(sctx *SubagentCtx, d ports.NestedDescriptor, frames []HitlFrame, modelKey string) []ports.Tool {
 	child := *sctx
+	child.Model = modelKey
 	child.Depth = d.Depth
 	child.AgentID = d.AgentID
 	child.Frames = frames
@@ -532,7 +578,7 @@ func RunNestedAgent(genCtx context.Context, sctx *SubagentCtx, d ports.NestedDes
 		Kind:     kind,
 		Model:    model.Instance(),
 		Messages: messages,
-		Tools:    nestedTools(sctx, d, frames),
+		Tools:    nestedTools(sctx, d, frames, modelKey),
 		MaxSteps: maxSteps,
 		GenCtx:   genCtx, Aborted: sctx.Aborted, Fenced: sctx.Fenced,
 		ProviderOptions: sctx.ProviderOptions,

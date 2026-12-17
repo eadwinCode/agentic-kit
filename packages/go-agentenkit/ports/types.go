@@ -803,7 +803,8 @@ type SubagentsConfig struct {
 	// Kind is the generation flavor for spawned subagents. Default: stream-text.
 	Kind AgentKind
 	// Model is the registry key used when a delegation call omits one, or
-	// for a profile that has no Model of its own.
+	// for a profile that has no Model of its own. InheritModel runs the
+	// child on the model of the run that spawns it.
 	Model string
 	// Tools are merged into every spawned subagent's toolset (HITL-wrapped
 	// identically to the parent's tools).
@@ -830,6 +831,14 @@ type SubagentsConfig struct {
 	AllowUnnamed bool
 }
 
+// InheritModel is a reserved model value for SubagentsConfig.Model and
+// SubagentProfile.Model. It means "run on the parent's model": the model of
+// the run that spawns the child, whatever that run was given. The kit puts
+// the parent's real key in its place before the child starts, so the child's
+// run record, ResolveModel and pricing all see a normal key, never this one.
+// At depth 2 and below the parent is itself a subagent, so it chains.
+const InheritModel = "@parent"
+
 // SubagentProfile is one named specialist a run may delegate to.
 type SubagentProfile struct {
 	// Description is shown to the model beside the name, so it can choose.
@@ -841,7 +850,8 @@ type SubagentProfile struct {
 	PrepareStep PrepareStepFunc
 	// Model is the registry key the child always runs on, whatever the
 	// calling model asks for. Empty falls back to the config's Model, then
-	// DefaultModel.
+	// DefaultModel. InheritModel runs the child on the model of the run that
+	// spawns it.
 	Model string
 	// Tools are the child's own set, HITL-wrapped like the parent's. They
 	// replace the shared Tools above.
