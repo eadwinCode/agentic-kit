@@ -122,7 +122,8 @@ type spawnInput struct {
 	Model        string `json:"model,omitempty" jsonschema:"description=Optional model registry key"`
 }
 
-// spawnProfileInput is the delegation tool's input when profiles are set.
+// spawnProfileInput is the delegation tool's input when it must name a
+// profile (profiles set, AllowUnnamed off).
 // It has no model field: each profile's model is chosen by the app, not by
 // the model making the call, so the schema does not offer one. A model
 // that sends one anyway has it dropped when the input is decoded.

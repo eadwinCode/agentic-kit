@@ -815,10 +815,12 @@ type SubagentsConfig struct {
 	// allows. Zero keeps the step's limit.
 	Timeout time.Duration
 	// Profiles are named specialists (§2.7). When set, spawnSubagent must
-	// name one of them (unless AllowUnnamed): the child takes the profile's persona, model, tools
-	// and step cap instead of the shared defaults above. The model still
-	// writes the brief; the profile says who reads it. The tool then has no
-	// model field, so the calling model cannot pick the child's model.
+	// name one of them (unless AllowUnnamed): the child takes the profile's
+	// persona, model, tools and step cap instead of the shared defaults
+	// above. The model still writes the brief; the profile says who reads
+	// it. Without AllowUnnamed the tool has no model field, so the calling
+	// model cannot pick the child's model; a profile's child never runs on
+	// a model the call asks for.
 	Profiles map[string]SubagentProfile
 	// AllowUnnamed lets spawnSubagent take a name that is not a profile.
 	// Such a child runs as a plain subagent, on the shared Tools and Model
