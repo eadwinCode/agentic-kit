@@ -152,6 +152,10 @@ runtime.events.sse(threadId, { cursor, lastMessageId: query.lastMessageId, signa
 A bare number is read as a record `seq` alone, which is what an older client
 sends. Offsets are opaque: only the store compares them.
 
+What is left of a segment's stream always comes before its `RUN_ENDED`, so a
+client that comes back late gets the end of a step before the answer to it, and
+before the next segment.
+
 ### When the stream is gone
 
 A tab that comes back after the grace window names a stream that no longer

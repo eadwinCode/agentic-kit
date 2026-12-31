@@ -2,11 +2,14 @@ package agentenkit_test
 
 import (
 	"context"
+	"iter"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	agentenkit "github.com/eadwinCode/agentic-kit/packages/go-agentenkit"
+	"github.com/eadwinCode/agentic-kit/packages/go-agentenkit/adapters/memory"
 	"github.com/eadwinCode/agentic-kit/packages/go-agentenkit/core"
 	"github.com/eadwinCode/agentic-kit/packages/go-agentenkit/ports"
 )
@@ -58,7 +61,156 @@ func frameEnds(frames []core.FollowFrame) int {
 	return n
 }
 
+// stalledStreams holds up the read of one stream: it gives `gives` items,
+// then nothing until the read is stopped, as a slow store does.
+type stalledStreams struct {
+	*memory.RunStreams
+	streamID string
+	gives    int
+}
+
+func (s stalledStreams) Read(ctx context.Context, streamID, after string) iter.Seq2[ports.StreamItem, error] {
+	read := s.RunStreams.Read(ctx, streamID, after)
+	if streamID != s.streamID {
+		return read
+	}
+	return func(yield func(ports.StreamItem, error) bool) {
+		n := 0
+		for item, err := range read {
+			if n == s.gives {
+				<-ctx.Done()
+				return
+			}
+			n++
+			if !yield(item, err) {
+				return
+			}
+		}
+	}
+}
+
 func TestRunFollow(t *testing.T) {
+	// The client dropped inside a segment, and came back after the next one
+	// ran: the rest of the first is still being read when the second starts.
+	for _, gives := range []int{0, 1} {
+		t.Run("the next segment's start waits for the rest of the last one", func(t *testing.T) {
+			streams := memory.NewRunStreams()
+			h := makeRuntimeOpts(t, scripted(step{text: "x"}), func(o *agentenkit.RuntimeOptions) {
+				o.Streams = stalledStreams{RunStreams: streams, streamID: "run1:1", gives: gives}
+			}, func(c *agentenkit.AgentConfig) { c.StreamFlush = 0 })
+			seg := core.OpenSegment(h.ctx, h.rt.Ports(nil), "t1", "run1")
+			seg.Push(h.ctx, &ports.TextMessageContentEvent{MessageID: "m1", Delta: "seen "})
+			seen := streamItems(t, streams, "run1:1")[1]
+			seg.Push(h.ctx,
+				&ports.TextMessageContentEvent{MessageID: "m1", Delta: "a "},
+				&ports.TextMessageContentEvent{MessageID: "m1", Delta: "b "})
+			seg.Close(h.ctx, &ports.RunFinishedEvent{Status: "parked"})
+			next := core.OpenSegment(h.ctx, h.rt.Ports(nil), "t1", "run1")
+			next.Push(h.ctx, &ports.TextMessageContentEvent{MessageID: "m2", Delta: "c"})
+			next.Close(h.ctx, &ports.RunFinishedEvent{Status: "finished"})
+
+			ctx, cancel := context.WithCancel(h.ctx)
+			defer cancel()
+			stream, err := h.rt.Events.Follow(ctx, "t1", agentenkit.FollowStateOptions{Cursor: "1 run1:1 " + seen.Offset})
+			must(t, err)
+			frames := readUntil(t, stream, func(f []core.FollowFrame) bool {
+				return len(f) > 0 && f[len(f)-1].StreamID == "run1:2" && ports.IsStreamEnd(f[len(f)-1].Item.Event)
+			})
+			mustStrings(t, frameTexts(frames), []string{"a ", "b ", "c"}, "nothing lost, nothing twice")
+			mustEqual(t, frameEnds(frames), 2, "both ends")
+			end := slices.IndexFunc(frames, func(f core.FollowFrame) bool {
+				return f.StreamID == "run1:1" && ports.IsStreamEnd(f.Item.Event)
+			})
+			start := slices.IndexFunc(frames, func(f core.FollowFrame) bool {
+				return f.Kind == core.FrameKindThread && f.Event.Type == "RUN_STARTED"
+			})
+			mustEqual(t, end < start, true, "the start comes after the last segment's end")
+		})
+	}
+
+	t.Run("the rest of an incomplete segment ends in a SNAPSHOT", func(t *testing.T) {
+		streams := memory.NewRunStreams()
+		h := makeRuntimeOpts(t, scripted(step{text: "x"}), func(o *agentenkit.RuntimeOptions) {
+			o.Streams = stalledStreams{RunStreams: streams, streamID: "lost:1"}
+		}, func(c *agentenkit.AgentConfig) { c.StreamFlush = 0 })
+		chat := h.rt.CreateStreamTextAgent(agentenkit.StreamTextAgentSpec{Name: "chat", Model: "gpt-4o"})
+		ran := h.run(t, chat, agentenkit.RunInput{Prompt: "hi"})
+		h.handleNext(t)
+		core.OpenSegment(h.ctx, h.rt.Ports(nil), ran.ThreadID, "lost")
+		core.CloseLostSegment(h.ctx, h.rt.Ports(nil), ran.ThreadID, "lost", "worker died")
+		logged, err := h.rt.Events.Since(h.ctx, ran.ThreadID, -1, nil)
+		must(t, err)
+		// The client has the record up to RUN_ENDED, so it is not told
+		// again that the stream is incomplete.
+		cursor := core.FormatCursor(core.ThreadCursor{Seq: logged[len(logged)-1].Seq, StreamID: "lost:1"})
+		core.OpenSegment(h.ctx, h.rt.Ports(nil), ran.ThreadID, "run2")
+
+		ctx, cancel := context.WithCancel(h.ctx)
+		defer cancel()
+		stream, err := h.rt.Events.Follow(ctx, ran.ThreadID, agentenkit.FollowStateOptions{Cursor: cursor})
+		must(t, err)
+		frames := readUntil(t, stream, func(f []core.FollowFrame) bool {
+			return len(f) > 0 && f[len(f)-1].Kind == core.FrameKindSnapshot
+		})
+		for _, f := range frames {
+			mustEqual(t, f.Kind == core.FrameKindThread && f.Event.Type == "RUN_STARTED", false, "the SNAPSHOT holds the start")
+		}
+	})
+
+	t.Run("the rest of a segment comes before what the record holds after its end", func(t *testing.T) {
+		streams := memory.NewRunStreams()
+		h := makeRuntimeOpts(t, scripted(step{text: "x"}), func(o *agentenkit.RuntimeOptions) {
+			o.Streams = stalledStreams{RunStreams: streams, streamID: "run1:1"}
+		}, func(c *agentenkit.AgentConfig) { c.StreamFlush = 0 })
+		deps := h.rt.Ports(nil)
+		seg := core.OpenSegment(h.ctx, deps, "t1", "run1")
+		seen := streamItems(t, streams, "run1:1")[0]
+		_, err := core.Publish(h.ctx, deps, "t1", "INPUT_REQUIRED", map[string]any{"toolCallId": "c1", "toolName": "send", "arguments": map[string]any{}})
+		must(t, err)
+		seg.Close(h.ctx, &ports.RunFinishedEvent{Status: "parked"})
+		_, err = core.Publish(h.ctx, deps, "t1", "HITL_RESPONSE", map[string]any{"toolCallId": "c1", "approved": true})
+		must(t, err)
+		core.OpenSegment(h.ctx, deps, "t1", "run1")
+
+		ctx, cancel := context.WithCancel(h.ctx)
+		defer cancel()
+		stream, err := h.rt.Events.Follow(ctx, "t1", agentenkit.FollowStateOptions{Cursor: "1 run1:1 " + seen.Offset})
+		must(t, err)
+		frames := readUntil(t, stream, func(f []core.FollowFrame) bool { return len(f) > 0 && f[len(f)-1].StreamID == "run1:2" })
+		asked := slices.IndexFunc(frames, func(f core.FollowFrame) bool {
+			return f.StreamID == "run1:1" && f.Item.Event.StreamEventType() == "INPUT_REQUIRED"
+		})
+		answered := slices.IndexFunc(frames, func(f core.FollowFrame) bool {
+			return f.Kind == core.FrameKindThread && f.Event.Type == "HITL_RESPONSE"
+		})
+		mustEqual(t, asked >= 0 && asked < answered, true, "the question comes before its answer")
+	})
+
+	t.Run("a client with no stream gets each segment it missed once, in order", func(t *testing.T) {
+		h, _ := streamRuntime(t, scripted(step{text: "x"}))
+		deps := h.rt.Ports(nil)
+		for _, run := range []string{"a", "b"} {
+			seg := core.OpenSegment(h.ctx, deps, "t1", run)
+			seg.Push(h.ctx, &ports.TextMessageContentEvent{MessageID: run, Delta: run})
+			seg.Close(h.ctx, &ports.RunFinishedEvent{Status: "finished"})
+		}
+
+		// The client's page had no stream: its last one was long over.
+		ctx, cancel := context.WithCancel(h.ctx)
+		defer cancel()
+		stream, err := h.rt.Events.Follow(ctx, "t1", agentenkit.FollowStateOptions{Cursor: "0 - -"})
+		must(t, err)
+		// b's end and the record's last entry come in either order.
+		frames := readUntil(t, stream, func(f []core.FollowFrame) bool {
+			ended := slices.ContainsFunc(f, func(f core.FollowFrame) bool {
+				return f.Kind == core.FrameKindThread && f.Event.Type == "RUN_ENDED" && f.Event.RunID == "b"
+			})
+			return ended && len(frameTexts(f)) >= 2 && frameEnds(f) >= 2
+		})
+		mustStrings(t, frameTexts(frames), []string{"a", "b"}, "each segment's text once")
+		mustEqual(t, frameEnds(frames), 2, "each segment's end once")
+	})
+
 	t.Run("follow moves to the next run's stream on its start notice", func(t *testing.T) {
 		h, _ := streamRuntime(t, scripted(step{text: "first"}, step{text: "second"}))
 		chat := h.rt.CreateStreamTextAgent(agentenkit.StreamTextAgentSpec{Name: "chat", Model: "gpt-4o"})
