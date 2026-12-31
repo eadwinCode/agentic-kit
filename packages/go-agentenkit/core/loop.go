@@ -125,9 +125,10 @@ func ExecuteStep(ctx context.Context, agent *RegisteredAgent, call StepCall) (*S
 		opts = append(opts, goai.WithSystem(system))
 	}
 
+	cut := &outputCut{}
 	tools := make([]goai.Tool, 0, len(call.Tools))
 	for _, t := range call.Tools {
-		tools = append(tools, t.Tool)
+		tools = append(tools, cut.guard(t.Tool))
 	}
 	toolsStarted := func() {}
 	if call.ToolsStarted != nil {
@@ -139,6 +140,7 @@ func ExecuteStep(ctx context.Context, agent *RegisteredAgent, call StepCall) (*S
 		goai.WithTools(tools...),
 		goai.WithMaxSteps(2), // the loop owns continuation
 		goai.WithStopWhen(func([]goai.StepResult) bool { return true }),
+		goai.WithOnStepFinish(cut.finished),
 	)
 	if call.ProviderOptions != nil {
 		opts = append(opts, goai.WithProviderOptions(map[string]any(call.ProviderOptions)))
@@ -209,6 +211,8 @@ func ExecuteStep(ctx context.Context, agent *RegisteredAgent, call StepCall) (*S
 			// the SDK's 'unknown' the same way).
 			if (chunk.Type == provider.ChunkFinish || chunk.Type == provider.ChunkStepFinish) && chunk.FinishReason != "" {
 				sawReason = true
+				// goai's OpenAI stream gives the reason only here.
+				cut.saw(chunk.FinishReason)
 			}
 			if chunk.Type == provider.ChunkFinish {
 				sawFinish = true
@@ -261,6 +265,9 @@ func ExecuteStep(ctx context.Context, agent *RegisteredAgent, call StepCall) (*S
 	}
 
 	step := stepFrom(result)
+	if cut.hit.Load() {
+		closeCutStep(step)
+	}
 	step.StreamedText, step.Finished = streamedText, true
 	if step.StreamedText == "" {
 		step.StreamedText = step.Text
@@ -690,6 +697,10 @@ func RunLoop(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 	// finish never reports one, and its prompt was the same size as the
 	// previous step's plus a little, so this is the honest floor to bill.
 	lastInput := 0
+	// Replies cut off at the output limit (cutoff.go): how often the run went
+	// on, and the text so far of an answer cut off half way.
+	var retries outputRetries
+	cutText := cutTextSoFar(ctx, deps, threadID, input)
 
 	checkTokens := deps.CheckTokenBudgetExhausted
 	if checkTokens == nil {
@@ -966,7 +977,8 @@ func RunLoop(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 		lastInput = u.InputTokens
 		out.Attribution.Add(a)
 		out.TokensUsed += a.TotalTokens
-		out.Text = step.Text
+		out.Text = cutText + step.Text
+		cutText = ""
 		out.FinishReason = step.FinishReason
 		out.Steps++
 
@@ -1016,9 +1028,26 @@ func RunLoop(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 			break
 		}
 
-		willContinue := step.FinishReason == provider.FinishToolCalls
+		// A reply cut off at the output limit goes on, a few times in a run.
+		goOn := step.FinishReason == provider.FinishLength && stepsLeft > 0 && !aborted() &&
+			retries.left(ctx, deps, threadID, input)
+		willContinue := step.FinishReason == provider.FinishToolCalls || goOn
 		if capHit(marker, willContinue) {
 			break
+		}
+		if goOn {
+			note, err := addHostNote(ctx, deps, threadID, input, outputLimitNote, OutputLimitSource)
+			if err != nil {
+				return out, err
+			}
+			messages = append(messages, note)
+			promptTokens += EstimateMessages([]provider.Message{note})
+			retries.done++
+			// Every call of ours has a tool message by now; one the provider
+			// ran has none.
+			if !slices.ContainsFunc(step.ResponseMessages, func(m provider.Message) bool { return m.Role == provider.RoleTool }) {
+				cutText = out.Text
+			}
 		}
 
 		// A message that came while the step ran goes in now, after the
@@ -1039,7 +1068,7 @@ func RunLoop(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 		if !willContinue && step.FinishReason == provider.FinishStop && stepsLeft > 0 && !aborted() {
 			// The hook runs on genCtx, so a stop cancels it.
 			note := input.FinishCheck.note(ctx, genCtx, deps, ports.FinishCheckInfo{
-				ThreadID: threadID, RunID: input.RunID, State: input.State, Text: step.Text, Steps: out.Steps,
+				ThreadID: threadID, RunID: input.RunID, State: input.State, Text: out.Text, Steps: out.Steps,
 			})
 			if note != "" && !aborted() {
 				// The caps again, now that another step would follow. No
@@ -1048,29 +1077,20 @@ func RunLoop(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 				if capHit(marker, true) {
 					out.TokenExhausted, out.CostExhausted = false, false
 				} else {
-					if input.Fenced != nil && input.Fenced() {
-						return out, ErrRunLockLost
-					}
-					// Stored so the next request and any replay carry it, on
-					// a host-note part a client hides.
-					content := hostNoteContent(note, FinishCheckSource, input.RunID)
-					row, err := deps.Storage.Messages.Append(ctx, threadID, ports.NewMessage{Role: ports.RoleUser, Content: content, AgentID: input.AgentID})
+					added, err := addHostNote(ctx, deps, threadID, input, note, FinishCheckSource)
 					if err != nil {
 						return out, err
 					}
-					if err := publishAppended(ctx, deps, threadID, row, ""); err != nil {
-						return out, err
-					}
-					messages = append(messages, provider.Message{Role: provider.RoleUser, Content: []provider.Part{{Type: provider.PartText, Text: note}}})
-					promptTokens += contentTokens(content)
+					messages = append(messages, added)
+					promptTokens += EstimateMessages([]provider.Message{added})
 					willContinue = true
 				}
 			}
 		}
 
 		// tool-calls → goai executed the step's tools; the loop feeds the
-		// results back. Anything else (stop, length, …) ends the run, unless
-		// a message was just taken.
+		// results back. Anything else (stop, …) ends the run, unless a note or
+		// a message was just added.
 		if !willContinue {
 			break
 		}
@@ -1115,6 +1135,25 @@ func RunLoop(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 
 	out.Aborted = aborted()
 	return out, nil
+}
+
+// addHostNote stores a host note and returns it as the model reads it: a
+// short user turn. It is stored so the next request and any replay carry it,
+// on a part a client hides.
+func addHostNote(ctx context.Context, deps ports.RuntimePorts, threadID string, input LoopInput, text, source string) (provider.Message, error) {
+	if input.Fenced != nil && input.Fenced() {
+		return provider.Message{}, ErrRunLockLost
+	}
+	row, err := deps.Storage.Messages.Append(ctx, threadID, ports.NewMessage{
+		Role: ports.RoleUser, Content: hostNoteContent(text, source, input.RunID), AgentID: input.AgentID,
+	})
+	if err != nil {
+		return provider.Message{}, err
+	}
+	if err := publishAppended(ctx, deps, threadID, row, ""); err != nil {
+		return provider.Message{}, err
+	}
+	return provider.Message{Role: provider.RoleUser, Content: []provider.Part{{Type: provider.PartText, Text: text}}}, nil
 }
 
 // usageOf is one finished model call as a usage row, ready to be priced (§4).

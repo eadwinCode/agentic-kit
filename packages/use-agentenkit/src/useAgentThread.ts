@@ -209,6 +209,8 @@ function runFromStateChange(prev: ThreadRun | null, state: AgentState, p: any, a
   if (state === 'COMPLETED' || state === 'FAILED' || state === 'CANCELLED') {
     const endedAt = clock('endedAt', true);
     if (endedAt) next.endedAt = endedAt;
+    const stopReason = typeof p.stopReason === 'string' ? p.stopReason : same ? prev?.stopReason : undefined;
+    if (stopReason) next.stopReason = stopReason;
   }
   return next;
 }
@@ -227,6 +229,7 @@ function latestRun(runs: readonly ThreadSnapshot['runs'][number][] | undefined):
   // the enqueue time until a worker picks it up.
   if (latest.startedAt && latest.state !== 'QUEUED') run.startedAt = latest.startedAt;
   if (latest.endedAt) run.endedAt = latest.endedAt;
+  if (latest.stopReason) run.stopReason = latest.stopReason;
   return run;
 }
 
@@ -527,7 +530,7 @@ export function useAgentThread(options: UseAgentThreadOptions = {}): UseAgentThr
   const loadSessions = useCallback(async () => {
     const cfg = cfgRef.current;
     const target = threadRef.current;
-    if (!target) return;
+    if (!target || !cfg.routes.sessions) return;
     try {
       const res = await request(routeUrl(cfg.routes.sessions, { threadId: target }, cfg.baseUrl));
       if (!res.ok) return;

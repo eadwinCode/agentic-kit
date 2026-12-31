@@ -22,6 +22,8 @@ export type LanguageModelV1StreamPart =
       toolCallId: string;
       toolName: string;
       args: string;
+      /** A call the provider ran itself, such as a web search. */
+      providerExecuted?: boolean;
       providerMetadata?: Record<string, Record<string, unknown>>;
     }
   | { type: 'source'; source: Record<string, unknown> }
@@ -157,6 +159,7 @@ function v4Stream(stream: ReadableStream<any>): ReadableStream<any> {
               toolCallId: p.toolCallId,
               toolName: p.toolName,
               input: typeof p.args === 'string' ? p.args : JSON.stringify(p.args ?? {}),
+              ...(p.providerExecuted ? { providerExecuted: true, dynamic: true } : {}),
               ...(p.providerMetadata ? { providerMetadata: p.providerMetadata } : {}),
             });
             return;
@@ -194,6 +197,7 @@ function v4Generate(r: any): any {
       toolCallId: c.toolCallId,
       toolName: c.toolName,
       input: typeof c.args === 'string' ? c.args : JSON.stringify(c.args ?? {}),
+      ...(c.providerExecuted ? { providerExecuted: true, dynamic: true } : {}),
     });
   }
   return {

@@ -40,6 +40,10 @@ const HostNoteType = "host-note"
 // FinishCheckSource is the Source of a host note the finish check wrote.
 const FinishCheckSource = "finish-check"
 
+// OutputLimitSource is the Source of the host note the loop writes after a
+// reply that hit its output limit (cutoff.go).
+const OutputLimitSource = "output-limit"
+
 // ContentPart is one element of a stored parts array.
 type ContentPart struct {
 	Type string `json:"type"`

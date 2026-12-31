@@ -376,6 +376,7 @@ const (
 	ContextTokenCeiling = core.ContextTokenCeiling
 	ContextSummaryType  = core.ContextSummaryType
 	HostNoteType        = core.HostNoteType
+	OutputLimitSource   = core.OutputLimitSource
 	ImageTokenEstimate  = core.ImageTokenEstimate
 	DefaultModel        = core.DefaultModel
 )

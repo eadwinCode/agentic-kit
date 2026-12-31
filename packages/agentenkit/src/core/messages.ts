@@ -55,6 +55,10 @@ export const HOST_NOTE_TYPE = 'host-note';
 /** The `source` of a host note the finish check wrote. */
 export const FINISH_CHECK_SOURCE = 'finish-check';
 
+/** The `source` of the host note the loop writes after a reply that hit its
+ *  output limit (cutoff.ts). */
+export const OUTPUT_LIMIT_SOURCE = 'output-limit';
+
 /** A host note as it is stored: one part on a user turn. */
 export interface HostNotePart {
   type: 'host-note';

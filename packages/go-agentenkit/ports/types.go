@@ -196,8 +196,8 @@ type RunRecord struct {
 	Agent string         `json:"agent"`
 	Model string         `json:"model"`
 	State ExecutionState `json:"state"`
-	// StopReason is 'completed' | 'cancelled' | 'token_budget' | 'max_steps',
-	// set at finalize.
+	// StopReason is 'completed' | 'cancelled' | 'token_budget' | 'cost_budget' |
+	// 'output_limit' | 'max_steps', set at finalize.
 	StopReason string `json:"stopReason,omitempty"`
 	// Error is why it failed, when it did.
 	Error string `json:"error,omitempty"`

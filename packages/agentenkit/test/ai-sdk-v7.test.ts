@@ -163,6 +163,10 @@ describe('SDK stream parts → published chunks', () => {
       error: new NoSuchToolError({ toolName: 'nope' }),
     })).toMatchObject({ type: 'tool-result', toolCallId: 'c1', result: { error: expect.any(String) } });
     expect(m.map({ type: 'tool-error', toolCallId: 'c2', toolName: 'x', input: {}, error: new Error('stopped') })).toBeNull();
+    // The SDK reports a call it could not read as the bare message.
+    const unread = { type: 'tool-error', toolCallId: 'c4', toolName: 'x', input: '{"a', error: 'Invalid input for tool x' };
+    expect(m.map(unread)).toMatchObject({ type: 'tool-result', toolCallId: 'c4', result: { error: 'Invalid input for tool x' } });
+    expect(thrownByTool([unread])).toBeUndefined();
   });
 
   // A tool the provider ran itself failed on the provider's side: nothing of

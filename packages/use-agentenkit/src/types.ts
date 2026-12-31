@@ -322,6 +322,8 @@ export interface SnapshotRun {
   startedAt?: string;
   /** ISO time it ended, once it has. */
   endedAt?: string;
+  /** Why it ended, once it has: 'completed', 'output_limit', … */
+  stopReason?: string | null;
 }
 
 /** The thread's latest run and its clocks, kept from `STATE_CHANGE` alone:
@@ -336,6 +338,10 @@ export interface ThreadRun {
   startedAt?: string;
   /** Set once the run ended; absent while it is running or waiting. */
   endedAt?: string;
+  /** Why the run ended, set with `endedAt`: 'completed', 'cancelled',
+   *  'token_budget', 'cost_budget', 'max_steps', or 'output_limit' when the
+   *  model's reply was cut off and it could not finish. */
+  stopReason?: string;
 }
 
 /** An item from a run stream, as the server sends it: a typed event (see the

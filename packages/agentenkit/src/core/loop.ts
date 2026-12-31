@@ -5,7 +5,8 @@ import type { AgentKind, ProviderOptions } from './types.js';
 import type { AgentRunState } from './state.js';
 import type { FinishCheckFn, FinishCheckInfo, PrepareStepFn, SystemFn } from '../ports/runtime.js';
 import { DEFAULT_MAX_FINISH_CHECKS } from '../ports/runtime.js';
-import { FINISH_CHECK_SOURCE, hostNoteContent } from './messages.js';
+import { FINISH_CHECK_SOURCE, hostNoteContent, OUTPUT_LIMIT_SOURCE } from './messages.js';
+import { countHostNotes, cutStep, cutTextSoFar, type CutResult, MAX_OUTPUT_RETRIES, OUTPUT_LIMIT_NOTE } from './cutoff.js';
 import type { RegisteredAgent } from './agent.js';
 import { systemCacheMessage } from './cache.js';
 import {
@@ -67,6 +68,11 @@ export interface StepResult {
   /** False when no finish ever arrived: the stream was cut off by a stop or a
    *  provider failure, and the counters are not the provider's own. */
   finished: boolean;
+  /** The model was writing, or had written, a tool call in this reply. One
+   *  the provider runs itself, such as a web search, does not count. */
+  hasToolCall: boolean;
+  /** Results written for the calls of a reply cut off at its output limit. */
+  cutResults: CutResult[];
 }
 
 export async function executeStep(
@@ -123,6 +129,7 @@ export async function executeStep(
     call.cacheSystemPrompt === true && typeof system === 'string' && system.length > 0;
 
   const chunks = new ChunkMapper();
+  let hasToolCall = false;
   const onStep = userOnStepEnd ?? userOnStepFinish;
   const shared = {
     ...userArgs,
@@ -149,6 +156,7 @@ export async function executeStep(
     // Provider-specific options (§3.1).
     ...(call.providerOptions ? { providerOptions: call.providerOptions } : {}),
     onChunk: async ({ chunk }: any) => {
+      if ((chunk?.type === 'tool-input-start' || chunk?.type === 'tool-call') && !chunk.providerExecuted) hasToolCall = true;
       const platform = chunks.map(chunk);
       // Accumulated first, so the text is already banked if the call is
       // stopped before its finish arrives (§4).
@@ -180,12 +188,13 @@ export async function executeStep(
       text,
       finishReason: step.finishReason,
       usage: step.usage as any,
-      responseMessages: toStoredMessages(responseMessages as any) as any,
+      ...stepMessages(step, responseMessages),
       toolResults: storedToolResults(step.toolResults as any),
       providerMetadata: step.providerMetadata as any,
       response: { id: step.response?.id, headers: step.response?.headers },
       streamedText: call.partial?.text || text,
       finished: finishedByProvider(step.finishReason, step.rawFinishReason),
+      hasToolCall,
     };
   }
 
@@ -197,13 +206,25 @@ export async function executeStep(
     text: result.text,
     finishReason: step.finishReason,
     usage: step.usage as any,
-    responseMessages: toStoredMessages(result.responseMessages as any) as any,
+    ...stepMessages(step, result.responseMessages),
     toolResults: storedToolResults(step.toolResults as any),
     providerMetadata: step.providerMetadata as any,
     response: { id: step.response?.id, headers: step.response?.headers },
     streamedText: result.text,
     finished: true,
+    hasToolCall: step.toolCalls.some((c) => !c.providerExecuted),
   };
+}
+
+/** The messages a step adds to the conversation, in the stored shape. */
+function stepMessages(
+  step: { finishReason: string; toolCalls: ReadonlyArray<any> },
+  messages: unknown,
+): Pick<StepResult, 'responseMessages' | 'cutResults'> {
+  const stored = toStoredMessages(messages as any) as any;
+  if (step.finishReason !== 'length') return { responseMessages: stored, cutResults: [] };
+  const cut = cutStep(stored, step.toolCalls);
+  return { responseMessages: cut.messages as any, cutResults: cut.added };
 }
 
 /** Keep a recorded value small: one oversized tool result should not be able
@@ -508,6 +529,34 @@ export async function runLoop(
   // finish never reports one, and its prompt was the same size as the
   // previous step's plus a little, so this is the honest floor to bill.
   let lastInput = 0;
+  // Replies cut off at the output limit (cutoff.ts): how often the run went
+  // on, counted from the notes in the history so it holds across a park or a
+  // retry, and the text so far of an answer cut off half way.
+  let outputRetries: number | undefined;
+  let cutText = await cutTextSoFar(deps, threadId, input);
+
+  // Stores a host note, so the next request and any replay carry it, on a
+  // part a client hides. The model reads it as a short user turn.
+  const addHostNote = async (text: string, source: string) => {
+    if (input.fenced?.()) throw new RunLockLostError();
+    const content = hostNoteContent(text, source, input.runId);
+    const row = await deps.storage.messages.append(threadId, { role: 'user', content, agentId: input.agentId });
+    await publish(deps, threadId, 'MESSAGE_APPENDED', {
+      id: row.id, role: row.role, content: row.content, agentId: row.agentId ?? null, createdAt: row.createdAt,
+    });
+    input.messages.push({ role: 'user', content });
+    promptTokens += contentTokens(content);
+  };
+  // Whether the run may go on once more after a cut-off reply.
+  const outputRetryLeft = async () => {
+    try {
+      outputRetries ??= await countHostNotes(deps, threadId, input.agentId, input.runId, OUTPUT_LIMIT_SOURCE);
+    } catch (err) {
+      (deps.log ?? console).error('cut-off reply not retried: could not count the run\'s notes', { run: input.runId, err });
+      return false;
+    }
+    return outputRetries < MAX_OUTPUT_RETRIES;
+  };
 
   // Budget checks BETWEEN steps (§2.1, §4): tokens, then money. The
   // defaults check the run's own caps; a host can give its own, such as
@@ -792,6 +841,9 @@ export async function runLoop(
     // already be there.
     const priced = await ledger.record(deps, threadId, stepUsage);
 
+    // The clients see those calls end, before the step is committed.
+    for (const r of step.cutResults) await input.publishChunk?.(r);
+
     // A replay boundary (§2.2). Everything this step produced is now durable
     // history, so a reconnecting client must NOT also replay its chunks — it
     // would render the same text twice, once from the message and once from
@@ -816,7 +868,8 @@ export async function runLoop(
     lastInput = priced.inputTokens;
     addAttribution(attribution, priced);
     tokensUsed += priced.totalTokens;
-    lastText = step.text ?? '';
+    lastText = cutText + (step.text ?? '');
+    cutText = '';
     lastFinishReason = step.finishReason;
     stepsRun += 1;
     if (input.progress) input.progress.steps = stepsRun;
@@ -864,8 +917,16 @@ export async function runLoop(
     }
 
     // Budget checks BETWEEN steps (§2.1, §4).
-    let willContinue = step.finishReason === 'tool-calls';
+    // A reply cut off at the output limit goes on, a few times in a run.
+    const goOn = step.finishReason === 'length' && stepsLeft > 0 && !input.abortSignal.aborted
+      && await outputRetryLeft();
+    let willContinue = step.finishReason === 'tool-calls' || goOn;
     if (await capHit(marker, willContinue)) break;
+    if (goOn) {
+      await addHostNote(OUTPUT_LIMIT_NOTE, OUTPUT_LIMIT_SOURCE);
+      outputRetries = (outputRetries ?? 0) + 1;
+      if (!step.hasToolCall) cutText = lastText;
+    }
 
     // What the user sent while the step ran goes in now, after the step's
     // tool results. Taken, it keeps the run going even past a final answer:
@@ -880,7 +941,7 @@ export async function runLoop(
       // The hook gets the run's abort signal, so a stop reaches it.
       const note = await input.finishCheck.note(deps, {
         threadId, ...(input.runId ? { runId: input.runId } : {}), state: input.state ?? {},
-        text: step.text ?? '', steps: stepsRun, abortSignal: input.abortSignal,
+        text: lastText, steps: stepsRun, abortSignal: input.abortSignal,
       });
       if (note && !input.abortSignal.aborted) {
         // The caps again, now that another step would follow. No budget for
@@ -890,24 +951,15 @@ export async function runLoop(
           tokenExhausted = false;
           costExhausted = false;
         } else {
-          if (input.fenced?.()) throw new RunLockLostError();
-          // Stored so the next request and any replay carry it, on a
-          // host-note part a client hides.
-          const content = hostNoteContent(note, FINISH_CHECK_SOURCE, input.runId);
-          const row = await deps.storage.messages.append(threadId, { role: 'user', content, agentId: input.agentId });
-          await publish(deps, threadId, 'MESSAGE_APPENDED', {
-            id: row.id, role: row.role, content: row.content, agentId: row.agentId ?? null, createdAt: row.createdAt,
-          });
-          input.messages.push({ role: 'user', content });
-          promptTokens += contentTokens(content);
+          await addHostNote(note, FINISH_CHECK_SOURCE);
           willContinue = true;
         }
       }
     }
 
     // 'tool-calls' → the SDK executed the step's tools; the loop feeds the
-    // results back. Anything else ('stop', 'length', …) ends the run, unless
-    // a message was just taken.
+    // results back. Anything else ('stop', …) ends the run, unless a note or
+    // a message was just added.
     if (!willContinue && took === 0) break;
 
     // The next step's prompt is past the line: compact before sending it.

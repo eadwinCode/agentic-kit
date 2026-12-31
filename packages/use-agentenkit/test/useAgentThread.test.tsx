@@ -582,6 +582,29 @@ describe('the current run and its clocks', () => {
     expect(fetched()).toBe(before);
   });
 
+  it('says why the run ended, live and from the snapshot', async () => {
+    const live = await mount({ snapshot: runningSnapshot });
+    await act(async () => {
+      live.emit({ seq: 5, type: 'STATE_CHANGE', payload: { state: 'COMPLETED', runId: 'r1', endedAt: '2026-09-05T10:00:30Z', stopReason: 'output_limit' } });
+    });
+    expect(live.view.result.current.currentRun?.stopReason).toBe('output_limit');
+    // The next run starts with no reason of its own.
+    await act(async () => {
+      live.emit({ seq: 6, type: 'STATE_CHANGE', payload: { state: 'RUNNING', runId: 'r2', startedAt: '2026-09-05T10:05:00Z' } });
+    });
+    expect(live.view.result.current.currentRun).toEqual({ id: 'r2', startedAt: '2026-09-05T10:05:00Z' });
+    live.view.unmount();
+
+    const { view } = await mount({
+      snapshot: {
+        ...runningSnapshot,
+        thread: { id: 't1', state: 'COMPLETED' as const },
+        runs: [{ id: 'r1', agent: 'chat', depth: 0, state: 'COMPLETED' as const, startedAt: '2026-09-05T10:00:00Z', endedAt: '2026-09-05T10:00:30Z', stopReason: 'output_limit' }],
+      },
+    });
+    expect(view.result.current.currentRun?.stopReason).toBe('output_limit');
+  });
+
   it('starts a fresh clock when a new run begins', async () => {
     const { view, emit } = await mount({ snapshot: runningSnapshot });
     await act(async () => {

@@ -114,7 +114,8 @@ export interface RunRecord {
   agent: string;
   model: string;
   state: ExecutionState;
-  /** 'completed' | 'cancelled' | 'token_budget' | 'max_steps', set at finalize. */
+  /** 'completed' | 'cancelled' | 'token_budget' | 'cost_budget' |
+   *  'output_limit' | 'max_steps', set at finalize. */
   stopReason?: string | null;
   /** Why it failed, when it did. Previously dropped on the floor (§2.8). */
   error?: string | null;
