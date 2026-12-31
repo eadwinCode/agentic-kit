@@ -131,8 +131,9 @@ func (s *FrameStream) Err() error {
 // record entries and notices (subscribe first, replay after the cursor,
 // never skip a seq; see FollowEvents), and its run streams. The stream the
 // cursor names is read on from its offset; a RUN_STARTED moves the read to
-// the new segment's stream; a stream that is gone becomes one SNAPSHOT
-// frame, after which the follow carries on from the snapshot's stream. A
+// the new segment's stream. What is left of a segment's stream goes out
+// before its RUN_ENDED. A stream that is gone becomes one SNAPSHOT frame,
+// after which the follow carries on from the snapshot's stream. A
 // stream whose end says it is incomplete (it was full, so events are
 // missing) is followed by a SNAPSHOT too, so the client gets the
 // segment's saved messages. Cancel ctx, or the follow outlives the client.
@@ -221,10 +222,11 @@ func FollowThread(ctx context.Context, deps ports.RuntimePorts, threadID string,
 		return true
 	}
 
-	// The stream being read, whether its end item was sent, and the
-	// read's own stop. readMu guards them; take it after sendMu.
+	// The stream being read, the offset of its last item sent, whether its
+	// end item was sent, and the read's own stop. readMu guards them; take
+	// it after sendMu.
 	var readMu sync.Mutex
-	var readingID string
+	var readingID, readingAt string
 	var readingEnded bool
 	var stopRead context.CancelFunc
 	// stopReadLocked stops the read in flight. readMu is held.
@@ -232,7 +234,7 @@ func FollowThread(ctx context.Context, deps ports.RuntimePorts, threadID string,
 		if stopRead != nil {
 			stopRead()
 		}
-		readingID, readingEnded, stopRead = "", false, nil
+		readingID, readingAt, readingEnded, stopRead = "", "", false, nil
 	}
 
 	// sendItem sends a stream item, and after an incomplete end, a SNAPSHOT
@@ -247,13 +249,11 @@ func FollowThread(ctx context.Context, deps ports.RuntimePorts, threadID string,
 		if !sendLocked(FollowFrame{Kind: FrameKindStream, StreamID: streamID, Item: item}) {
 			return false
 		}
-		if ports.IsStreamEnd(item.Event) {
-			readMu.Lock()
-			if readingID == streamID {
-				readingEnded = true
-			}
-			readMu.Unlock()
+		readMu.Lock()
+		if readingID == streamID {
+			readingAt, readingEnded = item.Offset, ports.IsStreamEnd(item.Event)
 		}
+		readMu.Unlock()
 		return !ports.IsIncompleteEnd(item.Event) || cutSnapshotLocked()
 	}
 
@@ -265,7 +265,7 @@ func FollowThread(ctx context.Context, deps ports.RuntimePorts, threadID string,
 		}
 		stopReadLocked()
 		rctx, stop := context.WithCancel(ctx)
-		readingID, stopRead = streamID, stop
+		readingID, readingAt, stopRead = streamID, after, stop
 		readMu.Unlock()
 		senders.Add(1)
 		go func() {
@@ -296,6 +296,42 @@ func FollowThread(ctx context.Context, deps ports.RuntimePorts, threadID string,
 				}
 			}
 		}()
+	}
+
+	// sendRestLocked ends the read in flight when e says its segment is
+	// over: its own RUN_ENDED, or the RUN_STARTED of the next one. It stops
+	// the read and sends the items it had not come to, up to the end item,
+	// so they come before what the record holds next (the answer to a
+	// question the segment asked, say). It takes what the stream holds now
+	// and never waits, so a stream its worker did not close holds nothing
+	// up. sendMu is held.
+	sendRestLocked := func(e *ports.AgentEvent) bool {
+		if e.Seq <= 0 || (e.Type != "RUN_ENDED" && e.Type != "RUN_STARTED") {
+			return true
+		}
+		readMu.Lock()
+		streamID, at := readingID, readingAt
+		over := (startedStream(e) == streamID) == (e.Type == "RUN_ENDED")
+		if streamID == "" || readingEnded || !over {
+			readMu.Unlock()
+			return true
+		}
+		stopReadLocked()
+		readMu.Unlock()
+		rest, err := deps.Streams.Snapshot(ctx, streamID, at)
+		if err != nil {
+			fail(err)
+			return false
+		}
+		if rest == nil {
+			return true
+		}
+		for i := range rest.Items {
+			if !sendLocked(FollowFrame{Kind: FrameKindStream, StreamID: streamID, Item: &rest.Items[i]}) {
+				return false
+			}
+		}
+		return !ports.IsIncompleteEnd(rest.End) || cutSnapshotLocked()
 	}
 
 	// cutEnded are the streams whose RUN_ENDED says incomplete. sendMu
@@ -331,6 +367,12 @@ func FollowThread(ctx context.Context, deps ports.RuntimePorts, threadID string,
 		readMu.Unlock()
 		if cutUnread {
 			return cutSnapshotLocked()
+		}
+		if !sendRestLocked(e) {
+			return false
+		}
+		if coveredLocked(e) {
+			return true // the rest ended in a SNAPSHOT, which holds it
 		}
 		if !sendLocked(FollowFrame{Kind: FrameKindThread, Event: e}) {
 			return false
@@ -384,11 +426,23 @@ func FollowThread(ctx context.Context, deps ports.RuntimePorts, threadID string,
 			}
 		} else {
 			// No stream cursor: start from what the messages lack, as a
-			// snapshot would.
+			// snapshot would. A segment that started after the cursor is left
+			// to the record, which has its RUN_STARTED: sent here too, it
+			// would come twice, and before the segments it follows.
 			current, err := SnapshotStreamOf(ctx, deps, threadID)
 			if err != nil {
 				cancel()
 				return nil, err
+			}
+			if opts.Cursor != nil && current != nil {
+				started, err := deps.Storage.Events.Latest(ctx, threadID, "RUN_STARTED")
+				if err != nil {
+					cancel()
+					return nil, err
+				}
+				if started != nil && started.Seq > since {
+					current = nil
+				}
 			}
 			if current != nil {
 				senders.Add(1)

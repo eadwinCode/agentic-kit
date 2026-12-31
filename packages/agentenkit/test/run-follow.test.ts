@@ -6,8 +6,10 @@ import { setupAgentCore } from '../src/runtime.js';
 import { MemoryAdminStore } from '../src/admin/memory.js';
 import { MemoryBus, MemoryKv, MemoryQueue, MemoryRunStreams, MemoryStorage } from '../src/adapters/memory.js';
 import { followFrame, formatCursor, parseCursor, type FollowFrame } from '../src/core/follow.js';
-import { openSegment } from '../src/core/segment.js';
+import { publish } from '../src/core/publish.js';
+import { closeLostSegment, openSegment } from '../src/core/segment.js';
 import { resolveConfig } from '../src/core/types.js';
+import { isStreamEnd } from '../src/core/stream-events.js';
 
 // Workstream S6: a follow reads the thread record and its run streams as one
 // sequence. The Go package runs the same cases under the same names
@@ -28,10 +30,9 @@ function textModel(...replies: string[]) {
   });
 }
 
-async function makeRuntime(model: any) {
+async function makeRuntime(model: any, streams = new MemoryRunStreams()) {
   const queue = new MemoryQueue();
   const bus = new MemoryBus();
-  const streams = new MemoryRunStreams();
   const runtime = await setupAgentCore({
     storage: new MemoryStorage(), admin: new MemoryAdminStore(), bus, queue, kv: new MemoryKv(), streams,
     resolveModel: () => ({ instance: () => model, contextWindow: 128_000 }),
@@ -59,7 +60,106 @@ const texts = (frames: FollowFrame[]) =>
 const ends = (frames: FollowFrame[]) =>
   frames.filter((f) => f.kind === 'stream' && f.item.type === 'RUN_FINISHED').length;
 
+/** Holds up the read of one stream: it gives `gives` items, then nothing
+ *  until the read is stopped, as a slow store does. */
+class StalledStreams extends MemoryRunStreams {
+  constructor(
+    private readonly stalled: string,
+    private readonly gives: number,
+  ) {
+    super();
+  }
+  override async *read(streamId: string, after: string | null, signal?: AbortSignal) {
+    let n = 0;
+    for await (const item of super.read(streamId, after, signal)) {
+      if (streamId === this.stalled && n++ === this.gives) {
+        await new Promise((resolve) => signal?.addEventListener('abort', resolve, { once: true }));
+        return;
+      }
+      yield item;
+    }
+  }
+}
+
 describe('run follow', () => {
+  // The client dropped inside a segment, and came back after the next one
+  // ran: the rest of the first is still being read when the second starts.
+  it.each([0, 1])("the next segment's start waits for the rest of the last one (%d read)", async (gives) => {
+    const r = await makeRuntime(textModel('x'), new StalledStreams('run1:1', gives));
+    const text = (delta: string) => ({ type: 'TEXT_MESSAGE_CONTENT' as const, messageId: 'm1', delta });
+    const seg = (await openSegment(r.runtime.ports(), 't1', 'run1'))!;
+    await seg.push([text('seen ')]);
+    const seen = (await r.streams.snapshot('run1:1'))!.items[1]!;
+    await seg.push([text('a '), text('b ')]);
+    await seg.close({ type: 'RUN_FINISHED', status: 'parked' });
+    const next = (await openSegment(r.runtime.ports(), 't1', 'run1'))!;
+    await next.push([text('c')]);
+    await next.close({ type: 'RUN_FINISHED', status: 'finished' });
+
+    const gen = r.runtime.events.follow('t1', { cursor: `1 run1:1 ${seen.offset}` });
+    const endOf = (streamId: string) => (f: FollowFrame) =>
+      f.kind === 'stream' && f.streamId === streamId && isStreamEnd(f.item);
+    const frames = await readUntil(gen, (f) => f.some(endOf('run1:2')));
+    expect(texts(frames)).toEqual(['a ', 'b ', 'c']); // nothing lost, nothing twice
+    expect(ends(frames)).toBe(2);
+    const start = frames.findIndex((f) => f.kind === 'thread' && f.event.type === 'RUN_STARTED');
+    expect(frames.findIndex(endOf('run1:1'))).toBeLessThan(start);
+  });
+
+  it('the rest of an incomplete segment ends in a SNAPSHOT', async () => {
+    const r = await makeRuntime(textModel('x'), new StalledStreams('lost:1', 0));
+    const ran = await r.chat.run({ prompt: 'hi' });
+    await r.runtime.worker.handleJob(r.queue.items.shift()!);
+    await openSegment(r.runtime.ports(), ran.threadId, 'lost');
+    await closeLostSegment(r.runtime.ports(), ran.threadId, 'lost', 'worker died');
+    // The client has the record up to RUN_ENDED, so it is not told again
+    // that the stream is incomplete.
+    const logged = await r.runtime.events.since(ran.threadId, -1);
+    const cursor = formatCursor({ seq: logged.at(-1)!.seq, streamId: 'lost:1' });
+    await openSegment(r.runtime.ports(), ran.threadId, 'run2');
+
+    const gen = r.runtime.events.follow(ran.threadId, { cursor });
+    const frames = await readUntil(gen, (f) => f.at(-1)?.kind === 'snapshot');
+    expect(frames.at(-1)?.kind).toBe('snapshot');
+    // The SNAPSHOT holds the next segment's start.
+    expect(frames.some((f) => f.kind === 'thread' && f.event.type === 'RUN_STARTED')).toBe(false);
+  });
+
+  it('the rest of a segment comes before what the record holds after its end', async () => {
+    const r = await makeRuntime(textModel('x'), new StalledStreams('run1:1', 0));
+    const deps = r.runtime.ports();
+    const seg = (await openSegment(deps, 't1', 'run1'))!;
+    const seen = (await r.streams.snapshot('run1:1'))!.items[0]!;
+    await publish(deps, 't1', 'INPUT_REQUIRED', { toolCallId: 'c1', toolName: 'send', arguments: {} });
+    await seg.close({ type: 'RUN_FINISHED', status: 'parked' });
+    await publish(deps, 't1', 'HITL_RESPONSE', { toolCallId: 'c1', approved: true });
+    await openSegment(deps, 't1', 'run1');
+
+    const gen = r.runtime.events.follow('t1', { cursor: `1 run1:1 ${seen.offset}` });
+    const frames = await readUntil(gen, (f) => f.some((x) => x.kind === 'stream' && x.streamId === 'run1:2'));
+    const asked = frames.findIndex((f) => f.kind === 'stream' && f.streamId === 'run1:1' && f.item.type === 'INPUT_REQUIRED');
+    const answered = frames.findIndex((f) => f.kind === 'thread' && f.event.type === 'HITL_RESPONSE');
+    expect(asked).toBeGreaterThanOrEqual(0);
+    expect(asked).toBeLessThan(answered); // the question comes before its answer
+  });
+
+  it('a client with no stream gets each segment it missed once, in order', async () => {
+    const r = await makeRuntime(textModel('x'));
+    for (const run of ['a', 'b']) {
+      const seg = (await openSegment(r.runtime.ports(), 't1', run))!;
+      await seg.push([{ type: 'TEXT_MESSAGE_CONTENT', messageId: run, delta: run }]);
+      await seg.close({ type: 'RUN_FINISHED', status: 'finished' });
+    }
+
+    // The client's page had no stream: its last one was long over.
+    const gen = r.runtime.events.follow('t1', { cursor: '0 - -' });
+    // b's end and the record's last entry come in either order.
+    const recorded = (f: FollowFrame) => f.kind === 'thread' && f.event.type === 'RUN_ENDED' && f.event.runId === 'b';
+    const frames = await readUntil(gen, (f) => f.some(recorded) && texts(f).length >= 2 && ends(f) >= 2);
+    expect(texts(frames)).toEqual(['a', 'b']); // each segment's text once
+    expect(ends(frames)).toBe(2); // each segment's end once
+  });
+
   it("follow moves to the next run's stream on its start notice", async () => {
     const r = await makeRuntime(textModel('first', 'second'));
     const ran = await r.chat.run({ prompt: 'a' });
