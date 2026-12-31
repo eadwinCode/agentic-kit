@@ -527,13 +527,13 @@ func finishedEarlier(ctx context.Context, deps ports.RuntimePorts, threadID, run
 	return text, true
 }
 
-// countFinishNotes counts the notes the finish check already added in a run,
-// in its earlier segments (a park, a retry). A run with no id has none.
-func countFinishNotes(ctx context.Context, deps ports.RuntimePorts, threadID, runID string) (int, error) {
+// countHostNotes counts the notes from one source already added in a run, in
+// its earlier segments (a park, a retry). A run with no id has none.
+func countHostNotes(ctx context.Context, deps ports.RuntimePorts, threadID, agentID, runID, source string) (int, error) {
 	if runID == "" {
 		return 0, nil
 	}
-	msgs, err := deps.Storage.Messages.List(ctx, threadID, ports.MainAgent)
+	msgs, err := deps.Storage.Messages.List(ctx, threadID, ports.AgentScope(agentID))
 	if err != nil {
 		return 0, err
 	}
@@ -543,7 +543,7 @@ func countFinishNotes(ctx context.Context, deps ports.RuntimePorts, threadID, ru
 			continue
 		}
 		for _, p := range ParseContent(m.Content) {
-			if p.Type == HostNoteType && p.Source == FinishCheckSource && p.RunID == runID {
+			if p.Type == HostNoteType && p.Source == source && p.RunID == runID {
 				n++
 			}
 		}
@@ -1290,7 +1290,9 @@ func Execute(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 		if agent.Args.BeforeFinish != nil {
 			finishCheck = &FinishCheck{
 				Check: agent.Args.BeforeFinish, Max: agent.Args.MaxFinishChecks,
-				Count: func(c context.Context) (int, error) { return countFinishNotes(c, deps, threadID, runID) },
+				Count: func(c context.Context) (int, error) {
+					return countHostNotes(c, deps, threadID, "", runID, FinishCheckSource)
+				},
 			}
 		}
 		runLoop := func(force bool, steps int) (*LoopOutcome, error) {
@@ -1407,6 +1409,8 @@ func Execute(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 		stopReason = "cost_budget" // the money cap (§4)
 	case loop.TokenExhausted:
 		stopReason = "token_budget"
+	case loop.FinishReason == provider.FinishLength:
+		stopReason = "output_limit" // still cut off after its retries (cutoff.go)
 	case loop.FinishReason == provider.FinishToolCalls:
 		stopReason = "max_steps" // step ceiling hit (§2.1)
 	}
@@ -1459,7 +1463,8 @@ func Execute(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 // FinalizeInput is how a run ended.
 type FinalizeInput struct {
 	State ports.ExecutionState
-	// StopReason is 'completed' | 'token_budget' | 'max_steps' | 'cancelled' | 'timeout'.
+	// StopReason is 'completed' | 'token_budget' | 'cost_budget' | 'output_limit' |
+	// 'max_steps' | 'cancelled' | 'timeout'.
 	StopReason  string
 	TokensUsed  int
 	Attribution TokenAttribution

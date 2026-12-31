@@ -7,7 +7,7 @@ require (
 	github.com/jackc/pgx/v5 v5.7.5
 	github.com/lib/pq v1.10.9
 	github.com/redis/go-redis/v9 v9.22.0
-	github.com/zendev-sh/goai v0.10.0
+	github.com/zendev-sh/goai v0.10.8
 	modernc.org/sqlite v1.57.0
 )
 

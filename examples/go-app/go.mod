@@ -5,7 +5,7 @@ go 1.27
 require (
 	github.com/eadwinCode/agentic-kit/packages/go-agentenkit v0.0.0
 	github.com/redis/go-redis/v9 v9.22.0
-	github.com/zendev-sh/goai v0.10.0
+	github.com/zendev-sh/goai v0.10.8
 	modernc.org/sqlite v1.57.0
 )
 

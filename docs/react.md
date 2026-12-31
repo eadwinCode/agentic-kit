@@ -56,7 +56,7 @@ is assumed.
 | `subagents` | nested runs, with status and text |
 | `threads`, `threadsLoading` | the thread list, for a sidebar |
 | `usage` | tokens spent, money spent, and context load |
-| `currentRun` | the thread's latest run: `{ id, startedAt?, endedAt? }`, or `null` before the first |
+| `currentRun` | the thread's latest run: `{ id, startedAt?, endedAt?, stopReason? }`, or `null` before the first |
 | `connection` | the live stream: `connecting` · `open` · `reconnecting` · `closed` |
 | `error` | why the last send did not go through, or why the server refused the run (`RUN_REFUSED`); `null` otherwise |
 | `queuedMessages` | messages sent while a run is going, waiting for the run to take them — see [Steering](#steering) |
@@ -304,7 +304,7 @@ that name, not as the user. It never shows in `queued`.
 | `history` | GET | `/api/agent/history` |
 | `usage` | GET | `/api/agent/usage` |
 | `threads` | GET | `/api/threads` |
-| `sessions` | GET | `/api/agent/sessions` — params `{ threadId }`, answers `{ sessions }` |
+| `sessions` | GET | `/api/agent/sessions` — params `{ threadId }`, answers `{ sessions }`; `null` when the server has none |
 | `deleteThread` | DELETE | `/api/threads` |
 
 Override any subset. A route is either a path the hook appends its own query to,

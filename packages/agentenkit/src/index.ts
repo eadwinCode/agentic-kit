@@ -204,7 +204,7 @@ export {
 } from './core/publish.js';
 export { stop } from './core/stop.js';
 export { isPermanentError } from './core/permanent.js';
-export { repairDanglingToolCalls, DANGLING_CALL_RESULT, parkResultText, type ParkResultPart, HOST_NOTE_TYPE, FINISH_CHECK_SOURCE, isHostNote, type HostNotePart } from './core/messages.js';
+export { repairDanglingToolCalls, DANGLING_CALL_RESULT, parkResultText, type ParkResultPart, HOST_NOTE_TYPE, FINISH_CHECK_SOURCE, OUTPUT_LIMIT_SOURCE, isHostNote, type HostNotePart } from './core/messages.js';
 
 // types
 export {

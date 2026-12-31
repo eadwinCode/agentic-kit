@@ -40,8 +40,9 @@ export interface AgentRoutes {
   /** GET → { threads: ThreadListItem[] } */
   threads: string;
   /** GET → { sessions: SessionView[] }: the sessions started on a thread
-   *  (`runtime.listSessions(threadId)` on the server). */
-  sessions: Route<{ threadId: string }>;
+   *  (`runtime.listSessions(threadId)` on the server). Null when the server has
+   *  no such route: the hook then never asks. */
+  sessions: Route<{ threadId: string }> | null;
   /** DELETE — remove a thread and everything under it */
   deleteThread: Route<{ threadId: string }>;
 }

@@ -271,6 +271,8 @@ export function propagates(part: { error?: unknown; providerExecuted?: boolean }
   // A tool the provider ran itself never passed through the platform's
   // wrapper: its failure is the provider's report, for the model to read.
   if (part.providerExecuted) return false;
+  // The SDK's own report of a call the model got wrong is only its message.
+  if (typeof part.error === 'string') return false;
   return !NoSuchToolError.isInstance(part.error) && !InvalidToolInputError.isInstance(part.error);
 }
 

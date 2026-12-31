@@ -5,7 +5,8 @@ import { wireId } from './types.js';
 import { compactContext, compactionLine, historyTokens, isContextOverflow } from './context.js';
 import type { TokenAttribution } from './usage.js';
 import { markPromptCaching } from './cache.js';
-import { FINISH_CHECK_SOURCE, HOST_NOTE_TYPE, promptMessages, repairDanglingToolCalls } from './messages.js';
+import { countHostNotes } from './cutoff.js';
+import { FINISH_CHECK_SOURCE, promptMessages, repairDanglingToolCalls } from './messages.js';
 import { mergeProviderOptions } from './types.js';
 import type { RegisteredAgent } from './agent.js';
 import type { RunDeltas } from '../ports/admin.js';
@@ -437,21 +438,6 @@ async function failRun(
   });
   // onFinish fires on every end, a failure included, once.
   if (reached) await callOnFinish(deps, agent, info);
-}
-
-/** The notes the finish check already added in a run, in its earlier
- *  segments (a park, a retry). A run with no id has none. */
-async function countFinishNotes(deps: RuntimePorts, threadId: string, runId: string | undefined): Promise<number> {
-  if (!runId) return 0;
-  const messages = await deps.storage.messages.list(threadId, { agentId: null });
-  let n = 0;
-  for (const m of messages) {
-    if (m.role !== 'user' || !Array.isArray(m.content)) continue;
-    for (const p of m.content as Array<{ type?: unknown; source?: unknown; runId?: unknown }>) {
-      if (p?.type === HOST_NOTE_TYPE && p.source === FINISH_CHECK_SOURCE && p.runId === runId) n += 1;
-    }
-  }
-  return n;
 }
 
 /** Whether this run already made its last step in an earlier delivery
@@ -1018,7 +1004,7 @@ export async function execute(
         // The check before the run ends on a final answer, shared by both
         // tries below so they count its notes together.
         const finishCheck = typeof userArgs.beforeFinish === 'function'
-          ? new FinishCheck(userArgs.beforeFinish, userArgs.maxFinishChecks, () => countFinishNotes(deps, threadId, runId))
+          ? new FinishCheck(userArgs.beforeFinish, userArgs.maxFinishChecks, () => countHostNotes(deps, threadId, null, runId, FINISH_CHECK_SOURCE))
           : undefined;
         const compactAndRun = async (force: boolean, steps: number) => {
           const { messages, tokens } = await compact({ force });
@@ -1139,9 +1125,11 @@ export async function execute(
           ? 'cost_budget' // the money cap (§4)
           : loop.tokenExhausted
             ? 'token_budget'
-            : lastFinishReason === 'tool-calls'
-              ? 'max_steps' // step ceiling hit (§2.1)
-              : 'completed';
+            : lastFinishReason === 'length'
+              ? 'output_limit' // still cut off after its retries (cutoff.ts)
+              : lastFinishReason === 'tool-calls'
+                ? 'max_steps' // step ceiling hit (§2.1)
+                : 'completed';
 
       let state: ExecutionState = segmentTimedOut ? 'FAILED' : abort.signal.aborted ? 'CANCELLED' : 'COMPLETED';
       let error: string | undefined = segmentTimedOut
@@ -1241,7 +1229,7 @@ export interface FinalizeInput {
   /** Why the run ended. 'failed' for a failure; 'replaced', 'orphaned' and
    *  'deleted' close a record that can never be worked on again. */
   stopReason:
-    | 'completed' | 'token_budget' | 'cost_budget' | 'max_steps' | 'cancelled'
+    | 'completed' | 'token_budget' | 'cost_budget' | 'output_limit' | 'max_steps' | 'cancelled'
     | 'failed' | 'timeout' | 'replaced' | 'orphaned' | 'deleted';
   tokensUsed: number;
   attribution: TokenAttribution;

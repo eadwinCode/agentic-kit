@@ -48,6 +48,11 @@ type step struct {
 	// callMeta is put on every tool call of the step, the way goai's Google
 	// adapter puts a thought signature on one.
 	callMeta map[string]any
+	// finish is the reason the step ends with; empty is a normal one.
+	finish provider.FinishReason
+	// openCall is a tool call the model began and never finished, the way
+	// goai's Anthropic adapter leaves one: in the reply, with no input.
+	openCall *call
 	// hang, streamed only, sends the text and then waits this long before it
 	// goes on: a call that is cut part way through its answer.
 	hang time.Duration
@@ -100,6 +105,9 @@ func usageOf(s step) provider.Usage {
 }
 
 func finishOf(s step) provider.FinishReason {
+	if s.finish != "" {
+		return s.finish
+	}
 	if len(s.calls) > 0 {
 		return provider.FinishToolCalls
 	}
@@ -163,6 +171,9 @@ func (m *scriptedModel) DoStream(ctx context.Context, p provider.GenerateParams)
 		for _, c := range s.calls {
 			ch <- provider.StreamChunk{Type: provider.ChunkToolCall, ToolCallID: c.id, ToolName: c.name, ToolInput: c.args, Metadata: s.callMeta}
 		}
+		if s.openCall != nil {
+			ch <- provider.StreamChunk{Type: provider.ChunkToolCallStreamStart, ToolCallID: s.openCall.id, ToolName: s.openCall.name}
+		}
 		if s.noFinish {
 			return
 		}
@@ -173,9 +184,25 @@ func (m *scriptedModel) DoStream(ctx context.Context, p provider.GenerateParams)
 			ch <- provider.StreamChunk{Type: provider.ChunkFinish, Usage: usageOf(s)}
 			return
 		}
-		ch <- provider.StreamChunk{Type: provider.ChunkFinish, FinishReason: finishOf(s), Usage: usageOf(s)}
+		ch <- provider.StreamChunk{Type: provider.ChunkFinish, FinishReason: finishOf(s), Usage: usageOf(s), Content: contentOf(s)}
 	}()
 	return &provider.StreamResult{Stream: ch}, nil
+}
+
+// contentOf is the reply's parts in order, set only for a step with an open
+// call: goai keeps such a call nowhere else.
+func contentOf(s step) []provider.Part {
+	if s.openCall == nil {
+		return nil
+	}
+	var parts []provider.Part
+	if s.text != "" {
+		parts = append(parts, provider.Part{Type: provider.PartText, Text: s.text})
+	}
+	for _, c := range s.calls {
+		parts = append(parts, provider.Part{Type: provider.PartToolCall, ToolCallID: c.id, ToolName: c.name, ToolInput: json.RawMessage(c.args)})
+	}
+	return append(parts, provider.Part{Type: provider.PartToolCall, ToolCallID: s.openCall.id, ToolName: s.openCall.name})
 }
 
 // harness is one assembled runtime over the memory adapters.

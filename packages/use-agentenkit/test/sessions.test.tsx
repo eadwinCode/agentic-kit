@@ -57,6 +57,15 @@ describe('sessions', () => {
     expect(s.approvals?.[0]?.toolName).toBe('deploy');
   });
 
+  it('asks for none when the server has no sessions route', async () => {
+    const h = harness({ snapshot: running });
+    const view = renderHook(() => useAgentThread({
+      initialThreadId: 't1', ...h.config, routes: { ...h.config.routes, sessions: null },
+    }));
+    await waitFor(() => expect(view.result.current.historyLoading).toBe(false));
+    expect(h.calls.some((c) => c.url.includes('sessions') || c.url.includes('null'))).toBe(false);
+  });
+
   it('keeps the list live from SESSION_* events', async () => {
     const { view, emit } = await mount();
     act(() => {
