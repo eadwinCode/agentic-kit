@@ -416,6 +416,9 @@ already produced. That call is recorded rather than dropped:
 - The output count is an estimate over the text that actually streamed.
 - `estimated` is `true`, and each line counts how many of its calls are guesses.
 
+A call the provider refused before it answered, for example because it was
+overloaded, cost nothing. It is not recorded.
+
 The estimate is the same one compaction measures context fill with, so the
 context budget and the cost of a cut-off step can never disagree.
 

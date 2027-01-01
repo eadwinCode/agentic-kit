@@ -31,16 +31,14 @@ func TestMarkPromptCaching_StampsTheSystemAndTheTail(t *testing.T) {
 	mustEqual(t, msgs[0].Content[0].CacheControl, "", "input not mutated")
 }
 
-func TestPromptCaching_HoistsTheSystemPromptIntoAStampedMessage(t *testing.T) {
+func TestPromptCaching_StampsTheTailAndSendsThePlainSystemString(t *testing.T) {
 	h := makeRuntime(t, scripted(step{text: "ok"}))
 	chat := h.rt.CreateStreamTextAgent(agentenkit.StreamTextAgentSpec{Name: "chat", System: "You are terse."})
 	h.run(t, chat, agentenkit.RunInput{Prompt: "hi"})
 	h.handleNext(t)
 	p := h.model.Params()[0]
-	mustEqual(t, p.System, "", "not sent as the bare system string")
-	mustEqual(t, p.Messages[0].Role, provider.RoleSystem, "hoisted first")
-	mustEqual(t, p.Messages[0].Content[0].Text, "You are terse.", "text")
-	mustEqual(t, p.Messages[0].Content[0].CacheControl, "ephemeral", "carries the breakpoint")
+	mustEqual(t, p.System, "You are terse.", "system string")
+	mustEqual(t, len(p.Messages), 1, "the user turn only")
 	last := p.Messages[len(p.Messages)-1]
 	mustEqual(t, last.Content[len(last.Content)-1].CacheControl, "ephemeral", "tail stamped")
 }
@@ -69,9 +67,7 @@ func TestNested_CachesTheChildsPromptToo(t *testing.T) {
 	h.run(t, chat, agentenkit.RunInput{Prompt: "go"})
 	h.handleNext(t)
 	child := h.model.Params()[1]
-	mustEqual(t, child.Messages[0].Role, provider.RoleSystem, "child persona hoisted")
-	mustEqual(t, child.Messages[0].Content[0].CacheControl, "ephemeral", "persona stamped")
-	mustEqual(t, child.Messages[0].Content[0].Text, `You are the "researcher" subagent. Complete the task, then stop.`, "persona")
+	mustEqual(t, child.System, `You are the "researcher" subagent. Complete the task, then stop.`, "persona")
 	tail := child.Messages[len(child.Messages)-1]
 	mustEqual(t, tail.Content[len(tail.Content)-1].CacheControl, "ephemeral", "child tail stamped")
 }

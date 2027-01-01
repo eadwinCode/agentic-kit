@@ -14,6 +14,12 @@ import (
 // of a prompt: the system message and the tail message of the conversation
 // so far. The stamp is goai's per-part CacheControl field, which the
 // Anthropic provider turns into cache_control and the others ignore.
+//
+// The system prompt needs no stamp of its own. It goes as goai's System
+// string, and a breakpoint caches everything before it, so the one on the
+// tail covers the tools and the system prompt too. An app that wants Claude to
+// share them between threads passes goai.WithPromptCaching(true) in Options.
+// The kit does not set it: most other providers print a warning on every call.
 
 const cacheControlEphemeral = "ephemeral"
 
@@ -25,17 +31,6 @@ func stampLastPart(m provider.Message) provider.Message {
 	parts[len(parts)-1].CacheControl = cacheControlEphemeral
 	m.Content = parts
 	return m
-}
-
-// SystemCacheMessage is a system prompt in the one shape that can carry a
-// cache breakpoint: a message with a stamped part. As goai's WithSystem
-// string it reaches the provider with no metadata channel and never caches,
-// and it is usually the largest, most stable part of the prompt.
-func SystemCacheMessage(system string) provider.Message {
-	return provider.Message{
-		Role:    provider.RoleSystem,
-		Content: []provider.Part{{Type: provider.PartText, Text: system, CacheControl: cacheControlEphemeral}},
-	}
 }
 
 // MarkPromptCaching marks the stable prefix of a prompt for provider-side

@@ -52,10 +52,10 @@ nested run's own bill line (its `agentId` and `agentName`), and the
 `CONTEXT_COMPACTED` entry carries its `agentId`. If the summary call fails, the
 nested run logs a warning and goes on with its whole history.
 
-When the kept tail opens on an assistant turn, the summary is sent as a user
-turn (starting "Summary of the conversation so far"), because Anthropic and
-Google refuse a message list that opens on the model's own turn. Before a user
-turn it stays a system message.
+The summary is sent as a user turn that starts "Summary of the conversation so
+far". It is not a system message, because some providers refuse those among the
+messages and some leave them out. Anthropic and Google also refuse a message
+list that opens on the model's own turn.
 
 When the kept tail has no user turn, the summary also keeps the latest user
 turn word for word (as `userTurn` in the stored summary), and sends it right
@@ -170,8 +170,7 @@ start and end.
 ## Prompt caching
 
 On by default. The engine stamps cache breakpoints on the stable prefix of the
-prompt — the system prompt and the tail of the compacted history — so a provider
-that supports marking serves the prefix from its cache.
+prompt, so a provider that supports marking serves the prefix from its cache.
 
 ```ts
 config: { promptCaching: true }
@@ -179,18 +178,26 @@ config: { promptCaching: true }
 
 Three details worth knowing, because each was a bug before it was a feature:
 
-- **The system prompt is carried as a stamped message, not the SDK's
-  `instructions` string.** That string reaches the provider with no metadata channel, so a
-  system prompt passed that way can never hold a breakpoint — and it is usually
-  the largest, most stable part of the prompt.
+- **The system prompt is part of the cached prefix.** In TypeScript it is
+  carried as a stamped message, because the SDK's `instructions` string cannot
+  hold a breakpoint. In Go it goes as goai's `System` string, and the breakpoint
+  on the last message covers everything before it. To let Claude share the
+  tools and the prompt between threads too, pass `goai.WithPromptCaching(true)`
+  in the agent's `Options`. Use it for Claude only: most other providers print a
+  warning on every call.
 - **Nested runs are stamped too.** A child re-sends its whole brief and history
   on every step, which is exactly the shape caching rewards.
 - **OpenAI models ignore the markers** and cache automatically at ≥1024 prompt
   tokens. The markers are for providers that require them, Anthropic in
   particular.
 
-Turning it off (`promptCaching: false`) sends the system prompt as the SDK's
-plain `instructions` parameter.
+Turning it off (`promptCaching: false`) sends no breakpoints. In TypeScript the
+system prompt then goes as the SDK's plain `instructions` parameter.
+
+A system message that `prepareStep` (Go: `PrepareStep`) adds does not stay one,
+for the same reason as the summary. It goes as a user message, in its place, and
+opens with "(A note from the app, not from the user.)". Rules the
+model must follow belong in the system prompt.
 
 ## Token attribution
 

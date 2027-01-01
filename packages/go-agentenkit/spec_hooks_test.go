@@ -17,8 +17,7 @@ import (
 	"github.com/eadwinCode/agentic-kit/packages/go-agentenkit/ports"
 )
 
-// noCaching keeps the system prompt in GenerateParams.System, where a test
-// can read it; with caching on it is hoisted into the messages.
+// noCaching leaves the cache stamps out of the prompts a test reads.
 func noCaching(c *agentenkit.AgentConfig) { c.PromptCaching = false }
 
 func TestSystemFn_BuildsThePromptPerStepFromTheRunState(t *testing.T) {

@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zendev-sh/goai/provider"
+
 	agentenkit "github.com/eadwinCode/agentic-kit/packages/go-agentenkit"
 	"github.com/eadwinCode/agentic-kit/packages/go-agentenkit/adapters/memory"
 	"github.com/eadwinCode/agentic-kit/packages/go-agentenkit/core"
@@ -424,6 +426,65 @@ func TestCost_AStoppedCallIsStillBilled(t *testing.T) {
 	// The prompt was certainly sent, so the previous call's input count is
 	// the floor to bill.
 	mustEqual(t, cut.InputTokens, 10, "input estimated from the last finish")
+}
+
+// A first call that is stopped has no earlier count to go by, so its prompt
+// is estimated, the system prompt with it.
+func TestCost_AStoppedFirstCallCountsTheSystemPrompt(t *testing.T) {
+	h := makeRuntimeOpts(t, scripted(step{text: "cut off", delay: 500 * time.Millisecond}), withPricer(testTable),
+		func(c *agentenkit.AgentConfig) { c.StopPoll = 5 * time.Millisecond })
+	chat := h.rt.CreateStreamTextAgent(agentenkit.StreamTextAgentSpec{
+		Name: "chat", Model: "gpt-4o", System: strings.Repeat("rule ", 800), // about 1,000 tokens
+	})
+	ran := h.run(t, chat, agentenkit.RunInput{Prompt: "hi"})
+	job, _ := h.queue.Shift()
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() { defer wg.Done(); _, _ = h.rt.Worker.HandleJob(h.ctx, job) }()
+	waitFor(t, func() bool { return h.model.Calls() == 1 })
+	if _, err := chat.Stop(h.ctx, ran.ThreadID, nil); err != nil {
+		t.Fatal(err)
+	}
+	wg.Wait()
+	rows := h.storage.UsageRows()
+	mustEqual(t, len(rows), 1, "one usage row")
+	mustEqual(t, string(rows[0].Outcome), "aborted", "outcome")
+	mustEqual(t, rows[0].InputTokens > 1_000, true, "the system prompt is counted")
+}
+
+// A call the provider refused before it answered cost nothing, so no usage is
+// recorded, on the first step or a later one. One that failed part way through
+// its answer is still billed, and so is one that ran past its time.
+func TestCost_ARefusedCallIsNotBilled(t *testing.T) {
+	probe := step{calls: []call{{"c1", "probe", `{}`}}, usage: &[2]int{60_000, 5}}
+	for name, tc := range map[string]struct {
+		steps []step
+		want  []string
+	}{
+		"refused at once":               {[]step{{err: errors.New("overloaded")}}, nil},
+		"refused on step two":           {[]step{probe, {err: errors.New("overloaded")}}, []string{"finished"}},
+		"failed while writing":          {[]step{probe, {failAfter: &provider.StreamChunk{Type: provider.ChunkText, Text: "half an ans"}, err: errors.New("connection lost")}}, []string{"finished", "error"}},
+		"failed during hidden thinking": {[]step{probe, {failAfter: &provider.StreamChunk{Type: provider.ChunkReasoning}, err: errors.New("connection lost")}}, []string{"finished", "error"}},
+		"failed as a tool call began":   {[]step{probe, {failAfter: &provider.StreamChunk{Type: provider.ChunkToolCallStreamStart, ToolCallID: "c2", ToolName: "probe"}, err: errors.New("connection lost")}}, []string{"finished", "error"}},
+		"ran past its time":             {[]step{probe, {text: "late", delay: time.Second}}, []string{"finished", "error"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := makeRuntimeOpts(t, scripted(tc.steps...), withPricer(testTable),
+				func(c *agentenkit.AgentConfig) { c.StepTimeout = 100 * time.Millisecond })
+			chat := h.rt.CreateStreamTextAgent(agentenkit.StreamTextAgentSpec{
+				Name: "chat", Model: "gpt-4o",
+				Tools: []agentenkit.Tool{tool("probe", func(context.Context, map[string]any) (string, error) { return `{}`, nil })},
+			})
+			h.run(t, chat, agentenkit.RunInput{Prompt: "hi"})
+			job, _ := h.queue.Shift()
+			_, _ = h.rt.Worker.HandleJob(h.ctx, job)
+			var got []string
+			for _, r := range h.storage.UsageRows() {
+				got = append(got, string(r.Outcome))
+			}
+			mustEqual(t, strings.Join(got, ","), strings.Join(tc.want, ","), "usage rows")
+		})
+	}
 }
 
 func TestCost_CompactionIsBilledUnderItsOwnKind(t *testing.T) {

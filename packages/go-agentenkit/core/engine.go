@@ -1311,8 +1311,7 @@ func Execute(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 				SystemFn: runSystemFn(agent, link), PrepareStep: prepareStep, State: input.State,
 				CostBudgetMicros: costBudget, BillingRunID: billingRunID,
 				ModelKey: input.Model, ModelID: model.WireID(input.Model), AgentName: agent.Name,
-				CacheSystemPrompt: deps.Config.PromptCaching,
-				FinishCheck:       finishCheck,
+				FinishCheck: finishCheck,
 				// One canonical path for every client: durable log + live bus (§2.1,
 				// §2.2), with token deltas merged (see chunkBatcher).
 				PublishChunk: func(p map[string]any) {
