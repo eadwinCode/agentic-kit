@@ -464,9 +464,8 @@ var (
 	ContextWithRunState = core.ContextWithRunState
 	WithRunState        = core.WithRunState
 
-	MarkPromptCaching  = core.MarkPromptCaching
-	SystemCacheMessage = core.SystemCacheMessage
-	ChunkPayload       = core.ChunkPayload
+	MarkPromptCaching = core.MarkPromptCaching
+	ChunkPayload      = core.ChunkPayload
 
 	ContentFromMessage      = core.ContentFromMessage
 	MessageFromDTO          = core.MessageFromDTO

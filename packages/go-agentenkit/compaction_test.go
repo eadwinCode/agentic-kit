@@ -148,8 +148,10 @@ func TestCompaction_TheKeptTailNeverOpensOnAToolResult(t *testing.T) {
 	// user turn: Anthropic and Google refuse a list that opens on the model.
 	prompt := agentenkit.MessagesFromDTOs(out)
 	mustEqual(t, prompt[0].Role, provider.RoleUser, "the summary goes as a user turn")
-	// Followed by a user turn, it stays a system message, as before.
-	mustEqual(t, agentenkit.MessagesFromDTOs([]ports.MessageDTO{out[0], out[2]})[0].Role, provider.RoleSystem, "a summary before a user turn")
+	// Followed by a user turn, it goes the same way.
+	before := agentenkit.MessagesFromDTOs([]ports.MessageDTO{out[0], out[2]})[0]
+	mustEqual(t, before.Role, provider.RoleUser, "a summary before a user turn")
+	mustEqual(t, strings.HasPrefix(before.Content[0].Text, "Summary of the conversation so far"), true, "it says it is a summary")
 }
 
 func TestCompaction_ASummaryFromBeforeTheCoverMarkIsLeftOut(t *testing.T) {

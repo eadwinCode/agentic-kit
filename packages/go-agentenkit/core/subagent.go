@@ -586,16 +586,15 @@ func RunNestedAgent(genCtx context.Context, sctx *SubagentCtx, d ports.NestedDes
 		// Money is capped and billed at the RUN, not per child (§2.7, §4):
 		// the cap is the parent's, and every call a child makes lands on the
 		// parent's bill under its own AgentID.
-		CostBudgetMicros:  sctx.CostBudgetMicros,
-		BillingRunID:      sctx.BillingRunID,
-		ModelKey:          modelKey,
-		ModelID:           model.WireID(modelKey),
-		AgentName:         d.Name,
-		System:            system,
-		SystemFn:          systemFn,
-		PrepareStep:       prepareStep,
-		State:             sctx.State,
-		CacheSystemPrompt: deps.Config.PromptCaching,
+		CostBudgetMicros: sctx.CostBudgetMicros,
+		BillingRunID:     sctx.BillingRunID,
+		ModelKey:         modelKey,
+		ModelID:          model.WireID(modelKey),
+		AgentName:        d.Name,
+		System:           system,
+		SystemFn:         systemFn,
+		PrepareStep:      prepareStep,
+		State:            sctx.State,
 		PublishChunk: func(p map[string]any) {
 			// Namespaced into the shared thread event log → same multi-user pipeline (§2.2)
 			_, _ = Publish(io, deps, threadID, "SUBAGENT_CHUNK", map[string]any{

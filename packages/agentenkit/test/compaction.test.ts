@@ -111,8 +111,10 @@ describe('compaction (§2.6)', () => {
     // Sent to a provider, a summary followed by an assistant turn goes as a
     // user turn: Anthropic and Google refuse a list that opens on the model.
     expect(promptMessages(out)[0]!.role).toBe('user');
-    // Followed by a user turn, it stays a system message, as before.
-    expect(promptMessages([out[0]!, out[2]!])[0]!.role).toBe('system');
+    // Followed by a user turn, it goes the same way.
+    const before = promptMessages([out[0]!, out[2]!])[0]!;
+    expect(before.role).toBe('user');
+    expect((before.content as any[])[0].text).toStartWith('Summary of the conversation so far');
   });
 
   it('a summary from before the cover mark is left out', () => {

@@ -1,6 +1,7 @@
 package core
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -51,6 +52,10 @@ type StepResult struct {
 	// Set even when the call failed or was stopped mid-stream, so the tokens
 	// of a cut-off call can still be estimated and billed.
 	StreamedText string
+	// Answered is true once the model sent anything at all, text or not:
+	// hidden thinking and a tool call that only just began have no text. A
+	// call that failed without it was refused, and cost nothing (§4).
+	Answered bool
 	// Finished is false when no finish ever arrived: the stream was cut off
 	// by a stop or a provider failure, and the counters are not the
 	// provider's own.
@@ -92,9 +97,6 @@ type StepCall struct {
 	// System overrides the spec's persona: a nested run brings its own and
 	// must not inherit the parent's (§2.7). Empty keeps the spec's.
 	System string
-	// CacheSystemPrompt moves the system prompt into Messages as a stamped
-	// message so it can carry a cache breakpoint (§2.6).
-	CacheSystemPrompt bool
 	// ToolsStarted is called once the model is done talking and the step's
 	// tools are about to run. Nil means nobody needs to know.
 	ToolsStarted func()
@@ -115,13 +117,7 @@ func ExecuteStep(ctx context.Context, agent *RegisteredAgent, call StepCall) (*S
 	if system == "" {
 		system = agent.Args.System
 	}
-	hoist := call.CacheSystemPrompt && system != ""
-	messages := call.Messages
-	if hoist {
-		// Hoisted, the system prompt leads the messages and carries the
-		// breakpoint; a fresh slice leaves the loop's own alone.
-		messages = append([]provider.Message{SystemCacheMessage(system)}, call.Messages...)
-	} else if system != "" {
+	if system != "" {
 		opts = append(opts, goai.WithSystem(system))
 	}
 
@@ -136,7 +132,7 @@ func ExecuteStep(ctx context.Context, agent *RegisteredAgent, call StepCall) (*S
 		toolsStarted = func() { once.Do(call.ToolsStarted) }
 	}
 	opts = append(opts,
-		goai.WithMessages(messages...),
+		goai.WithMessages(systemAsUser(call.Messages)...),
 		goai.WithTools(tools...),
 		goai.WithMaxSteps(2), // the loop owns continuation
 		goai.WithStopWhen(func([]goai.StepResult) bool { return true }),
@@ -181,13 +177,18 @@ func ExecuteStep(ctx context.Context, agent *RegisteredAgent, call StepCall) (*S
 		// The text is accumulated as it goes, so a call cut off half way still
 		// knows how much it produced and can be billed for it (§4).
 		var streamed strings.Builder
-		var sawFinish, sawReason, sawToolDelta bool
+		var sawFinish, sawReason, sawToolDelta, answered bool
 		drainErr := drainStream(stream, func(chunk provider.StreamChunk) {
 			// Everything the model produced counts as output when a call is
 			// cut off: the answer, its thinking, and the tool arguments,
 			// which for a code-writing agent are most of the tokens. Tool
 			// input arrives as deltas when the provider streams it, or as
 			// one complete call when it does not; never both for one call.
+			switch chunk.Type {
+			case provider.ChunkText, provider.ChunkReasoning, provider.ChunkToolCallStreamStart,
+				provider.ChunkToolCallDelta, provider.ChunkToolCall:
+				answered = true
+			}
 			switch chunk.Type {
 			case provider.ChunkText, provider.ChunkReasoning:
 				streamed.WriteString(chunk.Text)
@@ -237,7 +238,7 @@ func ExecuteStep(ctx context.Context, agent *RegisteredAgent, call StepCall) (*S
 			// Result() must not be read here. goai writes the result up to the
 			// moment it sends that chunk, so a stream that never sent one may
 			// still have a goroutine writing, and reading it races.
-			return &StepResult{StreamedText: streamedText}, drainErr
+			return &StepResult{StreamedText: streamedText, Answered: answered}, drainErr
 		}
 		// Safe now: the finish chunk arrived, so goai has stopped writing.
 		result = stream.Result()
@@ -268,7 +269,7 @@ func ExecuteStep(ctx context.Context, agent *RegisteredAgent, call StepCall) (*S
 	if cut.hit.Load() {
 		closeCutStep(step)
 	}
-	step.StreamedText, step.Finished = streamedText, true
+	step.StreamedText, step.Answered, step.Finished = streamedText, true, true
 	if step.StreamedText == "" {
 		step.StreamedText = step.Text
 	}
@@ -521,8 +522,7 @@ type LoopInput struct {
 	// PrepareStep edits the prompt per step; what it adds is never persisted.
 	PrepareStep ports.PrepareStepFunc
 	// State is the run's state, handed to SystemFn (§2.10).
-	State             ports.AgentRunState
-	CacheSystemPrompt bool
+	State ports.AgentRunState
 	// Compaction keeps the prompt under the compaction line between steps
 	// (§2.6). Nil never compacts inside the loop.
 	Compaction *StepCompaction
@@ -828,7 +828,7 @@ func RunLoop(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 		step, err := ExecuteStep(stepCtx, agent, StepCall{
 			Kind: input.Kind, Model: input.Model, Messages: prompt, Tools: withStepLimit(input.Tools, limit),
 			ProviderOptions: input.ProviderOptions, OnChunk: onChunk,
-			System: system, CacheSystemPrompt: input.CacheSystemPrompt, ToolsStarted: toolsStarted,
+			System: system, ToolsStarted: toolsStarted,
 		})
 		expired, ranPast := limit.stop()
 		endCall()
@@ -855,6 +855,10 @@ func RunLoop(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 			// failing part way. Either way the provider billed for what it had
 			// already produced, so the call is recorded rather than dropped —
 			// with estimated counters where it never reported real ones (§4).
+			// A call the provider refused before it answered cost nothing, so
+			// it is not recorded. One we cut off ourselves is not refused.
+			refused := err != nil && !step.Answered && !aborted() && !cut &&
+				!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
 			outcome := ports.UsageErrored
 			if aborted() || cut {
 				outcome = ports.UsageAborted
@@ -862,9 +866,9 @@ func RunLoop(ctx context.Context, deps ports.RuntimePorts, agent *RegisteredAgen
 			if lastInput == 0 {
 				// Nothing finished on this run yet, so estimate the prompt that
 				// was certainly sent rather than billing the call as free.
-				lastInput = EstimateMessages(prompt)
+				lastInput = EstimateMessages(prompt) + estimateTokens([]byte(cmp.Or(system, agent.Args.System)))
 			}
-			if u := unfinishedUsage(input, out.Steps+1, step, outcome, lastInput); u.TotalTokens() > 0 {
+			if u := unfinishedUsage(input, out.Steps+1, step, outcome, lastInput); !refused && u.TotalTokens() > 0 {
 				u = ledger.Record(ctx, deps, threadID, u)
 				out.Attribution.Add(u.Totals())
 				out.TokensUsed += u.TotalTokens()

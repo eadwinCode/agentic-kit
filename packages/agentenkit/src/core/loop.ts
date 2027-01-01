@@ -5,7 +5,7 @@ import type { AgentKind, ProviderOptions } from './types.js';
 import type { AgentRunState } from './state.js';
 import type { FinishCheckFn, FinishCheckInfo, PrepareStepFn, SystemFn } from '../ports/runtime.js';
 import { DEFAULT_MAX_FINISH_CHECKS } from '../ports/runtime.js';
-import { FINISH_CHECK_SOURCE, hostNoteContent, OUTPUT_LIMIT_SOURCE } from './messages.js';
+import { FINISH_CHECK_SOURCE, hostNoteContent, OUTPUT_LIMIT_SOURCE, systemAsUser } from './messages.js';
 import { countHostNotes, cutStep, cutTextSoFar, type CutResult, MAX_OUTPUT_RETRIES, OUTPUT_LIMIT_NOTE } from './cutoff.js';
 import type { RegisteredAgent } from './agent.js';
 import { systemCacheMessage } from './cache.js';
@@ -97,8 +97,9 @@ export async function executeStep(
      *  reaches the provider with no metadata channel and never caches. */
     cacheSystemPrompt?: boolean;
     /** Filled as the stream runs, so a call cut off half way still knows how
-     *  much it produced and can be billed for it (§4). */
-    partial?: { text: string };
+     *  much it produced and can be billed for it (§4). `answered` is true
+     *  once the model sent anything at all: text, thinking or a tool call. */
+    partial?: { text: string; answered: boolean };
   },
 ): Promise<StepResult> {
   // Ownership rule (§3.1): user args spread FIRST, platform keys LAST. The
@@ -139,10 +140,10 @@ export async function executeStep(
     // The stored shape is turned into the SDK's here, at the call, so the
     // loop and storage never see the SDK's.
     messages: toModelMessages(
-      hoistSystem ? [systemCacheMessage(system), ...call.messages] : call.messages,
+      hoistSystem ? [systemCacheMessage(system), ...systemAsUser(call.messages)] : systemAsUser(call.messages),
     ),
-    // History carries system turns: the hoisted persona and the compaction
-    // summary. The SDK refuses them in `messages` unless told otherwise.
+    // The hoisted persona is a system message. The SDK refuses one in
+    // `messages` unless told otherwise.
     allowSystemInMessages: true,
     tools: call.tools,
     // Every agent has view_image; an app's own activeTools list must not hide
@@ -174,7 +175,9 @@ export async function executeStep(
     // let a provider failure throw here rather than hanging on promises that
     // never settle (see drainOrThrow).
     await drainOrThrow(result.stream, (part) => {
-      if ((part as { type?: string } | null)?.type === 'finish-step') call.onModelDone?.();
+      const type = (part as { type?: string } | null)?.type ?? '';
+      if (call.partial && /^(text|reasoning|tool)-/.test(type)) call.partial.answered = true;
+      if (type === 'finish-step') call.onModelDone?.();
     });
 
     const [text, step, responseMessages] = await Promise.all([
@@ -199,6 +202,7 @@ export async function executeStep(
   }
 
   const result = await generateText(shared as any);
+  if (call.partial) call.partial.answered = true;
   const step = result.finalStep;
   const thrown = thrownByTool(step.content as any);
   if (thrown !== undefined) throw thrown;
@@ -662,6 +666,11 @@ export async function runLoop(
     const prompt = input.prepareStep
       ? await input.prepareStep(threadId, input.state ?? {}, viewed)
       : viewed;
+    // What a call that was cut off is billed for its input: the last count on
+    // this run or, when nothing finished yet, an estimate of what was sent.
+    const spec = agent.args as Record<string, any>;
+    const sentTokens = () =>
+      lastInput || contentTokens(prompt) + contentTokens(system ?? spec.instructions ?? spec.system);
     // One round trip is bounded in wall time when stepTimeoutMs is set: a
     // model that accepts the call and never answers ends this step like any
     // failed step, and the run takes the retry policy (§2.8). A tool with its
@@ -675,7 +684,7 @@ export async function runLoop(
     // cause: the message stays the same.
     const timeoutError = (cause?: unknown) =>
       new Error(`step ${stepsRun + 1} ran longer than ${limit.limit}ms`, cause === undefined ? undefined : { cause });
-    const partial = { text: '' };
+    const partial = { text: '', answered: false };
     let step: StepResult;
     const batcher = input.publishChunk ? new ChunkBatcher(input.publishChunk) : null;
     // An interrupt cuts this call; the step's own limit still applies.
@@ -717,14 +726,17 @@ export async function runLoop(
       // with estimated counters where it never reported real ones (§4).
       // Nothing finished on this run yet, so estimate the prompt that was
       // certainly sent rather than billing the call as free.
+      // A call the provider refused before it answered cost nothing, so it is
+      // not recorded. One we cut off ourselves is not refused.
+      const refused = !partial.answered && !input.abortSignal.aborted && !steered() && !limit.expired;
       const cut = unfinishedUsage(
         input,
         stepsRun + 1,
         partial.text,
         input.abortSignal.aborted || steered() ? 'aborted' : 'error',
-        lastInput || contentTokens(prompt),
+        sentTokens(),
       );
-      if (cut.totalTokens > 0) {
+      if (!refused && cut.totalTokens > 0) {
         const priced = await ledger.record(deps, threadId, cut);
         addAttribution(attribution, priced);
         tokensUsed += priced.totalTokens;
@@ -743,7 +755,7 @@ export async function runLoop(
     if (limit.expired && !step.finished && !input.abortSignal.aborted && !steered()) {
       // The step's own deadline cut the stream: billed like any cut call,
       // then a failure for the retry policy.
-      const cut = unfinishedUsage(input, stepsRun + 1, partial.text, 'error', lastInput || contentTokens(prompt));
+      const cut = unfinishedUsage(input, stepsRun + 1, partial.text, 'error', sentTokens());
       if (cut.totalTokens > 0) {
         const priced = await ledger.record(deps, threadId, cut);
         addAttribution(attribution, priced);
@@ -760,7 +772,7 @@ export async function runLoop(
         stepsRun + 1,
         partial.text,
         input.abortSignal.aborted || steered() ? 'aborted' : 'error',
-        lastInput || contentTokens(prompt),
+        sentTokens(),
       );
       if (cut.totalTokens > 0) {
         const priced = await ledger.record(deps, threadId, cut);

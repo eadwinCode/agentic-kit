@@ -33,6 +33,8 @@ type step struct {
 	usage     *[2]int // prompt, completion; default 10, 5
 	delay     time.Duration
 	err       error
+	// failAfter, streamed only, is sent before the call fails with err.
+	failAfter *provider.StreamChunk
 	// noFinish ends the stream after the text with no finish chunk and no
 	// error: a provider that cut the stream short without saying so.
 	noFinish bool
@@ -149,6 +151,9 @@ func (m *scriptedModel) DoStream(ctx context.Context, p provider.GenerateParams)
 		if err := wait(ctx, s.delay); err != nil {
 			ch <- provider.StreamChunk{Type: provider.ChunkError, Error: err}
 			return
+		}
+		if s.failAfter != nil {
+			ch <- *s.failAfter
 		}
 		if s.err != nil {
 			ch <- provider.StreamChunk{Type: provider.ChunkError, Error: s.err}

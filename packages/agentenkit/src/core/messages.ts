@@ -111,37 +111,34 @@ export function promptHistory<T extends { id: string; content: unknown }>(histor
   return coveredAt >= 0 ? [history[latest]!, ...rest] : rest;
 }
 
-/** `promptMessage` over a whole history.
- *
- *  A compaction summary goes as a system message when a user turn follows it.
- *  When the kept tail opens on an assistant turn instead (a cut in the middle
- *  of a run), the summary goes as a user turn: Anthropic and Google take
- *  system text out of the message list, and both refuse a list that opens on
- *  the model's own turn. */
+/** `promptMessage` over a whole history. */
 export const promptMessages = (messages: Array<{ role: string; content: unknown }>) =>
   messages.map((m, i) => {
     if (!summaryOf(m)) return promptMessage(m);
-    // A host note is not a user turn: the summary must not go as a system
-    // message before one, or the kept request is lost.
-    const next = messages[i + 1];
-    const asUser = next?.role !== 'user' || isHostNote(next);
     // The kept user turn is the latest request only while no newer one
     // follows; after that it is history, and the summary has it.
-    const keep = asUser && !messages.slice(i + 1).some((n) => n.role === 'user' && !isHostNote(n));
-    return summaryMessage(m, asUser, keep);
+    return summaryMessage(m, !messages.slice(i + 1).some((n) => n.role === 'user' && !isHostNote(n)));
   });
 
-/** Renders a stored summary: a system message, or a user turn marked so the
- *  model reads it as a record of the past, not a new request. `keep` adds the
- *  user turn the summary keeps word for word, every part of it, after the
- *  summary text. */
-function summaryMessage(
-  m: { role: string; content: unknown },
-  asUser: boolean,
-  keep: boolean,
-): { role: string; content: unknown } {
+/** Opens a system message that is sent as a user message, so the model does
+ *  not take it for the user's words. The Go package uses the same words. */
+const APP_NOTE = '(A note from the app, not from the user.)';
+
+/** Turns each system message in a prompt into a user message, in its place.
+ *  Providers do not agree on a system message among the others: some refuse
+ *  it, some leave it out. The system prompt is not in this list. */
+export const systemAsUser = (messages: any[]): any[] =>
+  messages.map((m) =>
+    m.role === 'system'
+      ? { ...m, role: 'user', content: [{ type: 'text', text: APP_NOTE }, { type: 'text', text: String(m.content) }] }
+      : m,
+  );
+
+/** Renders a stored summary as a user turn, marked so the model reads it as a
+ *  record of the past, not a new request. `keep` adds the user turn the
+ *  summary keeps word for word, every part of it, after the summary text. */
+function summaryMessage(m: { role: string; content: unknown }, keep: boolean): { role: string; content: unknown } {
   const text = String(promptMessage(m).content);
-  if (!asUser) return { role: 'system', content: text };
   const turn = keep ? summaryUserTurn(m) : undefined;
   const kept: any[] = turn === undefined
     ? []

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'bun:test';
-import { simulateReadableStream } from 'ai';
+import { simulateReadableStream, tool } from 'ai';
+import { z } from 'zod';
 import type { LanguageModelV1StreamPart } from './v1-mock.js';
 import { MockLanguageModelV1 } from './v1-mock.js';
 import { setupAgentCore } from '../src/runtime.js';
@@ -273,4 +274,95 @@ describe('context usage (§2.6)', () => {
       (await contextUsage({ ...deps, storage: scoped } as any, thread.id, 'small')).budgetTokens,
     ).toBe(30_000);
   });
+});
+
+describe('a call that failed', () => {
+  // What one call streams before it fails, if it fails.
+  const failing = (calls: Array<LanguageModelV1StreamPart[] | Error>) => {
+    let n = 0;
+    return new MockLanguageModelV1({
+      provider: 'mock',
+      modelId: 'mock-failing',
+      doStream: async () => {
+        const call = calls[Math.min(n++, calls.length - 1)]!;
+        if (call instanceof Error) throw call;
+        return { stream: simulateReadableStream({ chunks: call }), rawCall: { rawPrompt: null, rawSettings: {} } };
+      },
+    });
+  };
+  const probe: LanguageModelV1StreamPart[] = [
+    { type: 'tool-call', toolCallType: 'function', toolCallId: 'c1', toolName: 'probe', args: '{}' },
+    { type: 'finish', finishReason: 'tool-calls', usage: { promptTokens: 60_000, completionTokens: 5 } },
+  ];
+  const lost: LanguageModelV1StreamPart = { type: 'error', error: new Error('connection lost') };
+  const overloaded = new Error('overloaded');
+
+  const cases: Array<[string, Array<LanguageModelV1StreamPart[] | Error>, string[]]> = [
+    ['refused at once: not recorded', [overloaded], []],
+    ['refused on step two: not recorded', [probe, overloaded], ['finished']],
+    ['failed while writing: recorded', [probe, [{ type: 'text-delta', textDelta: 'half an ans' }, lost]], ['finished', 'error']],
+    ['failed while thinking: recorded', [probe, [{ type: 'reasoning', textDelta: 'hmm' }, lost]], ['finished', 'error']],
+    ['failed during hidden thinking: recorded', [probe, [{ type: 'reasoning', textDelta: '' }, lost]], ['finished', 'error']],
+    ['failed in a tool call: recorded', [probe, [probe[0]!, lost]], ['finished', 'error']],
+  ];
+  for (const [name, calls, want] of cases) {
+    it(name, async () => {
+      const { runtime, store, storage } = await makeRuntime(failing(calls), { runRetryBackoffMs: 0 });
+      const rows: string[] = [];
+      const record = storage.usage.record.bind(storage.usage);
+      storage.usage.record = async (threadId, row) => {
+        rows.push(row.outcome);
+        return record(threadId, row);
+      };
+      const agent = runtime.createStreamTextAgent({
+        name: 'failing',
+        model: 'mock',
+        tools: { probe: tool({ inputSchema: z.object({}), execute: async () => '{}' }) },
+      } as any);
+      const threadId = (await store.threads.create({ model: 'mock' })).id;
+      const started = await agent.run({ threadId, prompt: 'hi' });
+      await runtime.worker.handleJob({ threadId, runId: started.runId, model: 'mock', agent: 'failing' }).catch(() => undefined);
+      expect(rows).toEqual(want);
+    });
+  }
+});
+
+// A first call that is cut off has no earlier count to go by, so its prompt is
+// estimated, the system prompt with it.
+it('a first call that is cut off counts the system prompt', async () => {
+  const model = new MockLanguageModelV1({
+    provider: 'mock',
+    modelId: 'mock-cut',
+    doStream: async () => ({
+      stream: simulateReadableStream({
+        chunks: [{ type: 'text-delta', textDelta: 'half' }, { type: 'error', error: new Error('connection lost') }] as LanguageModelV1StreamPart[],
+      }),
+      rawCall: { rawPrompt: null, rawSettings: {} },
+    }),
+  });
+  const { runtime, store, storage } = await makeRuntime(model, { runRetryBackoffMs: 0 });
+  const agent = runtime.createStreamTextAgent({ name: 'cut', model: 'mock', system: 'rule '.repeat(800) } as any); // about 1,000 tokens
+  const threadId = (await store.threads.create({ model: 'mock' })).id;
+  const started = await agent.run({ threadId, prompt: 'hi' });
+  await runtime.worker.handleJob({ threadId, runId: started.runId, model: 'mock', agent: 'cut' }).catch(() => undefined);
+  expect((await storage.usage.total(threadId, {})).inputTokens).toBeGreaterThan(1_000);
+});
+
+// Providers do not agree on a system message among the others, so what the app
+// adds in prepareStep goes as a user message that says where it comes from.
+it('a system message in the list goes as a user message', async () => {
+  const seen: { prompt?: any } = {};
+  const { runtime, store } = await makeRuntime(capturingModel(seen));
+  const agent = runtime.createStreamTextAgent({
+    name: 'note',
+    model: 'mock',
+    system: 'THE-PROMPT',
+    prepareStep: (_t: string, _s: unknown, messages: any[]) => [...messages, { role: 'system', content: 'THE-NOTE' }],
+  } as any);
+  const threadId = (await store.threads.create({ model: 'mock' })).id;
+  const started = await agent.run({ threadId, prompt: 'hi' });
+  await runtime.worker.handleJob({ threadId, runId: started.runId, model: 'mock', agent: 'note' });
+  expect(seen.prompt.map((m: any) => m.role)).toEqual(['system', 'user', 'user']);
+  expect(seen.prompt[0].content).toContain('THE-PROMPT');
+  expect(seen.prompt[2].content.map((p: any) => p.text)).toEqual(['(A note from the app, not from the user.)', 'THE-NOTE']);
 });

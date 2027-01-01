@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 
 	"github.com/zendev-sh/goai/provider"
@@ -509,13 +510,9 @@ func MessagesFromDTOs(rows []ports.MessageDTO) []provider.Message {
 	out := make([]provider.Message, 0, len(rows))
 	for i, r := range rows {
 		if _, isSummary := summaryOf(r); isSummary {
-			// A host note is not a user turn: the summary must not go as a
-			// system message before one, or the kept request is lost.
-			asUser := i+1 == len(rows) || rows[i+1].Role != ports.RoleUser || isHostNote(rows[i+1])
 			// The kept user turn is the latest request only while no newer
 			// one follows; after that it is history, and the summary has it.
-			keep := asUser && !hasUserTurn(rows[i+1:])
-			out = append(out, summaryMessage(r, asUser, keep))
+			out = append(out, summaryMessage(r, !hasUserTurn(rows[i+1:])))
 			continue
 		}
 		out = append(out, MessageFromDTO(r))
@@ -523,20 +520,18 @@ func MessagesFromDTOs(rows []ports.MessageDTO) []provider.Message {
 	return out
 }
 
-// summaryMessage renders a stored summary: a system message, or a user turn
-// marked so the model reads it as a record of the past, not a new request.
+// summaryMessage renders a stored summary as a user turn, marked so the model
+// reads it as a record of the past, not a new request. It is never a system
+// message: goai's Anthropic and Google providers skip those without an error.
 // keep adds the user turn the summary keeps word for word, every part of
 // it, after the summary text.
-func summaryMessage(r ports.MessageDTO, asUser, keep bool) provider.Message {
+func summaryMessage(r ports.MessageDTO, keep bool) provider.Message {
 	summary := MessageFromDTO(r)
 	text := ""
 	for _, p := range summary.Content {
 		if p.Type == provider.PartText {
 			text += p.Text
 		}
-	}
-	if !asUser {
-		return provider.Message{Role: provider.RoleSystem, Content: []provider.Part{{Type: provider.PartText, Text: text}}}
 	}
 	var kept []provider.Part
 	if turn := summaryUserTurnContent(r); keep && turn != nil {
@@ -557,6 +552,28 @@ const (
 	summaryTurnPrefix = "Summary of the conversation so far (earlier turns were compacted into it):\n\n"
 	userTurnHeading   = "\n\nThe user's latest request, word for word:\n\n"
 )
+
+// appNote opens a system message that is sent as a user message, so the model
+// does not take it for the user's words.
+// The TS package uses the same words.
+const appNote = "(A note from the app, not from the user.)"
+
+// systemAsUser turns each system message in a prompt into a user message, in
+// its place. goai's Anthropic and Google providers skip system messages
+// without an error, so one left here never reaches the model. They do not
+// join the system prompt: the app may have set that one through Options,
+// where the kit cannot see it, and adding to it would change the cached
+// prefix.
+func systemAsUser(messages []provider.Message) []provider.Message {
+	out := slices.Clone(messages)
+	for i, m := range out {
+		if m.Role == provider.RoleSystem {
+			out[i].Role = provider.RoleUser
+			out[i].Content = append([]provider.Part{{Type: provider.PartText, Text: appNote}}, m.Content...)
+		}
+	}
+	return out
+}
 
 // RepairDanglingToolCalls closes every assistant tool call that has no tool
 // result before the next turn, with a synthetic result saying so. It also
